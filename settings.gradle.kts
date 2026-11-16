@@ -27,6 +27,7 @@ include(
     "brainiac-diffusion",
     "brainiac-rl",
     "brainiac-evolve",
+    "brainiac-race",
     "brainiac",
     "brainiac-examples",
     "brainiac-benchmarks",

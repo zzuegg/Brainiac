@@ -38,6 +38,7 @@ public final class Examples {
             case "image" -> ImageExample.main(java.util.Arrays.copyOfRange(args, 1, args.length));
             case "video" -> VideoExample.main(java.util.Arrays.copyOfRange(args, 1, args.length));
             case "wanprobe" -> WanProbeExample.main(java.util.Arrays.copyOfRange(args, 1, args.length));
+            case "race" -> RaceExample.main(java.util.Arrays.copyOfRange(args, 1, args.length));
             default -> System.out.println("""
                     Usage: ./gradlew :brainiac-examples:run --args=<example>
                       xor     learn XOR with a tiny network
@@ -60,7 +61,8 @@ public final class Examples {
                       image   generate images with Stable Diffusion: image <diffusers folder or .safetensors> <prompt>
                               [--size WxH] [--steps N] [--seed S] [--count N] [--negative text]
                       video   generate a short video with Wan: video <model folder> <prompt>
-                              [--size WxH] [--frames N] [--steps N] [--seed S] [--avi]""");
+                              [--size WxH] [--frames N] [--steps N] [--seed S] [--avi]
+                      race    cars learn to race and overtake: race train | race watch [--model F]""");
         }
     }
 }
