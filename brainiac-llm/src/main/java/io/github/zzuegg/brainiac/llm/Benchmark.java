@@ -191,11 +191,6 @@ public final class Benchmark {
     }
 
     /**
-     * {@code log p(continuation | context)}, tokenized as lm-eval does: the whole text at once,
-     * the context's tokens being the longest prefix it shares with the context alone, so that a
-     * token spanning the boundary counts towards the continuation.
-     */
-    /**
      * {@link #logLikelihood} of {@code " " + choice} for each choice, the context the choices
      * share read once: each choice is scored from the end of its own context tokens, as alone.
      */
@@ -236,6 +231,11 @@ public final class Benchmark {
         return out;
     }
 
+    /**
+     * {@code log p(continuation | context)}, tokenized as lm-eval does: the whole text at once,
+     * the context's tokens being the longest prefix it shares with the context alone, so that a
+     * token spanning the boundary counts towards the continuation.
+     */
     static double logLikelihood(Generator generator, String context, String continuation) {
         int[] whole = generator.encode(context + continuation);
         int[] ctx = generator.encode(context);
