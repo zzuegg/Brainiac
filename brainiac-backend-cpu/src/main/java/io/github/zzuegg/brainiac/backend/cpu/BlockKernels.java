@@ -20,15 +20,33 @@ final class BlockKernels {
     private BlockKernels() {
     }
 
+    /** Whether {@link #matmul} multiplies straight from the blocks. */
+    static boolean fused(GgmlBlocks w, int m, boolean simd) {
+        return simd && m <= FUSED_ROWS && VectorBlockKernels.reads(w.format());
+    }
+
     /**
-     * Outputs {@code [j0, j1)} of {@code z = x * w}, {@code x} {@code [m, k]} and {@code z}
-     * {@code [m, n]}, row-major.
+     * The left matrix as {@link #matmul} reads it: {@code x} itself, or reordered once for
+     * every output when the kernel for {@code w}'s format reads its inputs in another order
+     * (see {@code VectorBlockKernels.reorder}).
+     */
+    static float[] inputs(float[] x, GgmlBlocks w, int m, boolean simd) {
+        if (fused(w, m, simd) && VectorBlockKernels.reordered(w.format())) {
+            return VectorBlockKernels.reorder(w.format(), x, m, w.rows());
+        }
+        return x;
+    }
+
+    /**
+     * Outputs {@code [j0, j1)} of {@code z = x * w}, {@code x} {@code [m, k]} (as {@link
+     * #inputs} gives it) and {@code z} {@code [m, n]}, row-major.
      */
     static void matmul(float[] x, GgmlBlocks w, float[] z, int m, int j0, int j1, boolean simd) {
         int k = w.rows();
         int n = w.cols();
-        if (simd && m <= FUSED_ROWS && VectorBlockKernels.reads(w.format())) {
+        if (fused(w, m, simd)) {
             // multiplied straight from the blocks: no row of floats written and read back
+            // (x as inputs(..) gives it)
             java.lang.foreign.MemorySegment data = w.data();
             long rowBytes = w.rowBytes();
             String format = w.format();

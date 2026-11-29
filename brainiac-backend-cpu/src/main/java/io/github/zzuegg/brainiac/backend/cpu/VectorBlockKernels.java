@@ -46,7 +46,7 @@ final class VectorBlockKernels {
     /** @return whether {@link #dot(String, MemorySegment, long, float[], int, int)} reads this format directly */
     static boolean reads(String format) {
         return fused() && switch (format) {
-            case "MXFP4", "Q8_0", "Q4_K", "Q6_K", "IQ4_XS" -> true;
+            case "MXFP4", "Q8_0", "Q4_K", "Q6_K", "IQ4_XS", "TQ1_0", "TQ2_0", "Q1_0", "Q2_0", "PQ2_0", "PTQ1_0" -> true;
             default -> false;
         };
     }
@@ -62,8 +62,196 @@ final class VectorBlockKernels {
             case "Q4_K" -> q4k(m, row, x, at, k);
             case "Q6_K" -> q6k(m, row, x, at, k);
             case "IQ4_XS" -> iq4xs(m, row, x, at, k);
+            case "TQ2_0" -> tq20(m, row, x, at, k);
+            case "TQ1_0" -> trits(m, row, x, at, k, 256, 48, 4);
+            case "PTQ1_0" -> trits(m, row, x, at, k, 128, 24, 2);
+            case "Q2_0" -> twoBit(m, row, x, at, k, 64);
+            case "PQ2_0" -> twoBit(m, row, x, at, k, 128);
+            case "Q1_0" -> q10(m, row, x, at, k);
             default -> throw new IllegalArgumentException(format);
         };
+    }
+
+    /**
+     * Whether the format's kernel reads the inputs reordered by {@link #reorder}: Q2_0 and PQ2_0
+     * keep four neighbouring values in a byte, Q1_0 eight, so the codes for 8 adjacent bytes
+     * shifted alike are values 4 (or 8) apart.
+     */
+    static boolean reordered(String format) {
+        return switch (format) {
+            case "Q2_0", "PQ2_0", "Q1_0" -> true;
+            default -> false;
+        };
+    }
+
+    /**
+     * Rows {@code [0, m)} of {@code x} {@code [m, k]}, reordered for a {@linkplain #reordered
+     * reordered} format: in every 32 inputs (Q2_0, PQ2_0) position {@code 8 l + i} takes input
+     * {@code 4 i + l}; in every 64 (Q1_0) position {@code 8 b + i} takes input {@code 8 i + b}.
+     */
+    static float[] reorder(String format, float[] x, int m, int k) {
+        int per = format.equals("Q1_0") ? 8 : 4;   // values in a byte
+        int span = 8 * per;
+        float[] y = new float[m * k];
+        for (int r = 0; r < m; r++) {
+            for (int c = 0; c < k; c += span) {
+                int o = r * k + c;
+                for (int i = 0; i < 8; i++) {
+                    for (int l = 0; l < per; l++) {
+                        y[o + 8 * l + i] = x[o + per * i + l];
+                    }
+                }
+            }
+        }
+        return y;
+    }
+
+    /**
+     * TQ2_0: per 32 bytes, byte {@code m} holds values {@code m}, {@code 32 + m}, {@code 64 +
+     * m} and {@code 96 + m} in its four 2-bit codes (value = code - 1), so 8 bytes shifted alike
+     * give 8 adjacent values.
+     */
+    private static float tq20(MemorySegment m, long row, float[] x, int at, int k) {
+        byte[] q = row(m, row, 66 * (k / 256));
+        float sum = 0;
+        for (int b = 0; b < k / 256; b++) {
+            int o = 66 * b;
+            sum += f16(q, o + 64) * tq20Block(q, o, x, at + 256 * b);
+        }
+        return sum;
+    }
+
+    /** One TQ2_0 block's 256 levels times x, unscaled; written out, as {@link #q6kGroup}. */
+    private static float tq20Block(byte[] q, int o, float[] x, int xo) {
+        FloatVector s = FloatVector.zero(F8);
+        for (int j = 0; j < 64; j += 32) {
+            for (int c = 0; c < 32; c += 8) {
+                ByteVector v = ByteVector.fromArray(B8, q, o + j + c);
+                int xb = xo + 4 * j + c;
+                s = ((FloatVector) v.and((byte) 3).sub((byte) 1).convertShape(VectorOperators.B2F, F8, 0))
+                        .fma(FloatVector.fromArray(F8, x, xb), s);
+                s = ((FloatVector) v.lanewise(VectorOperators.LSHR, 2).and((byte) 3).sub((byte) 1)
+                        .convertShape(VectorOperators.B2F, F8, 0)).fma(FloatVector.fromArray(F8, x, xb + 32), s);
+                s = ((FloatVector) v.lanewise(VectorOperators.LSHR, 4).and((byte) 3).sub((byte) 1)
+                        .convertShape(VectorOperators.B2F, F8, 0)).fma(FloatVector.fromArray(F8, x, xb + 64), s);
+                s = ((FloatVector) v.lanewise(VectorOperators.LSHR, 6).and((byte) 3).sub((byte) 1)
+                        .convertShape(VectorOperators.B2F, F8, 0)).fma(FloatVector.fromArray(F8, x, xb + 96), s);
+            }
+        }
+        return s.reduceLanes(VectorOperators.ADD);
+    }
+
+    /**
+     * Q2_0 (blocks of 64) and PQ2_0 (128): the scale, then value {@code j}'s code (value = code -
+     * 1) in bits {@code 2 (j % 4)} of byte {@code j / 4}. Reads {@linkplain #reorder reordered} x.
+     */
+    private static float twoBit(MemorySegment m, long row, float[] x, int at, int k, int block) {
+        int bytes = 2 + block / 4;
+        byte[] q = row(m, row, bytes * (k / block));
+        float sum = 0;
+        for (int b = 0; b < k / block; b++) {
+            int o = bytes * b;
+            sum += f16(q, o) * twoBitBlock(q, o + 2, block / 4, x, at + block * b);
+        }
+        return sum;
+    }
+
+    /** {@code n} bytes of 2-bit codes at {@code o} times the reordered x, unscaled. */
+    private static float twoBitBlock(byte[] q, int o, int n, float[] x, int xo) {
+        FloatVector s = FloatVector.zero(F8);
+        for (int c = 0; c < n; c += 8) {
+            ByteVector v = ByteVector.fromArray(B8, q, o + c);
+            int xb = xo + 4 * c;
+            s = ((FloatVector) v.and((byte) 3).sub((byte) 1).convertShape(VectorOperators.B2F, F8, 0))
+                    .fma(FloatVector.fromArray(F8, x, xb), s);
+            s = ((FloatVector) v.lanewise(VectorOperators.LSHR, 2).and((byte) 3).sub((byte) 1)
+                    .convertShape(VectorOperators.B2F, F8, 0)).fma(FloatVector.fromArray(F8, x, xb + 8), s);
+            s = ((FloatVector) v.lanewise(VectorOperators.LSHR, 4).and((byte) 3).sub((byte) 1)
+                    .convertShape(VectorOperators.B2F, F8, 0)).fma(FloatVector.fromArray(F8, x, xb + 16), s);
+            s = ((FloatVector) v.lanewise(VectorOperators.LSHR, 6).and((byte) 3).sub((byte) 1)
+                    .convertShape(VectorOperators.B2F, F8, 0)).fma(FloatVector.fromArray(F8, x, xb + 24), s);
+        }
+        return s.reduceLanes(VectorOperators.ADD);
+    }
+
+    /** Q1_0: the scale, then 16 bytes of signs, value {@code j} in bit {@code j % 8} of byte {@code j / 8}. */
+    private static float q10(MemorySegment m, long row, float[] x, int at, int k) {
+        byte[] q = row(m, row, 18 * (k / 128));
+        float sum = 0;
+        for (int b = 0; b < k / 128; b++) {
+            int o = 18 * b;
+            sum += f16(q, o) * q10Block(q, o + 2, x, at + 128 * b);
+        }
+        return sum;
+    }
+
+    /** One Q1_0 block's 128 signs (bit 1: +1, 0: -1) times the reordered x, unscaled. */
+    private static float q10Block(byte[] q, int o, float[] x, int xo) {
+        FloatVector s = FloatVector.zero(F8);
+        for (int c = 0; c < 16; c += 8) {
+            ByteVector v = ByteVector.fromArray(B8, q, o + c);
+            int xb = xo + 8 * c;
+            for (int bit = 0; bit < 8; bit++) {
+                ByteVector sign = v.lanewise(VectorOperators.LSHR, bit).and((byte) 1).lanewise(VectorOperators.LSHL, 1)
+                        .sub((byte) 1);
+                s = ((FloatVector) sign.convertShape(VectorOperators.B2F, F8, 0))
+                        .fma(FloatVector.fromArray(F8, x, xb + 8 * bit), s);
+            }
+        }
+        return s.reduceLanes(VectorOperators.ADD);
+    }
+
+    /** 3^n, for the trits of {@link #trits}. */
+    private static final byte[] POW3 = {1, 3, 9, 27, (byte) 81};
+
+    /**
+     * TQ1_0 (blocks of 256: 48 bytes of five trits, 4 of four, the scale) and PrismML's PTQ1_0
+     * (128: 24, 2, the scale). In runs of 32, 16 and 8 bytes, trit {@code n} of the run's bytes
+     * are adjacent values; llama.cpp reads trit {@code n} of byte {@code b} as {@code q = b 3^n}
+     * (mod 256) and then {@code (3 q) >> 8} less 1, which is -1, 0 or 1 for {@code q} up to 85,
+     * up to 170 and above: two byte compares. The last bytes' 4 trits each go one at a time.
+     */
+    private static float trits(MemorySegment m, long row, float[] x, int at, int k, int block, int qs, int qh) {
+        int bytes = qs + qh + 2;
+        byte[] q = row(m, row, bytes * (k / block));
+        float sum = 0;
+        for (int b = 0; b < k / block; b++) {
+            int o = bytes * b;
+            int xo = at + block * b;
+            float dot = 0;
+            int j = 0;
+            for (int c = 32; c >= 8; c /= 2) {
+                for (; j + c <= qs; j += c) {
+                    dot += tritRun(q, o + j, c, x, xo + 5 * j);
+                }
+            }
+            for (int n = 0; n < 4; n++) {
+                for (int h = 0; h < qh; h++) {
+                    int t = ((q[o + qs + h] * POW3[n]) & 0xFF) * 3 >>> 8;
+                    dot += (t - 1) * x[xo + 5 * qs + n * qh + h];
+                }
+            }
+            sum += f16(q, o + qs + qh) * dot;
+        }
+        return sum;
+    }
+
+    /** The five trits of the {@code c} bytes at {@code o}, values {@code n c + i} of x from {@code xo}. */
+    private static float tritRun(byte[] q, int o, int c, float[] x, int xo) {
+        FloatVector s = FloatVector.zero(F8);
+        ByteVector minus = ByteVector.broadcast(B8, (byte) -1);
+        for (int i = 0; i < c; i += 8) {
+            ByteVector v = ByteVector.fromArray(B8, q, o + i);
+            for (int n = 0; n < 5; n++) {
+                // unsigned compares as signed ones of the values with the top bit flipped
+                ByteVector t = v.mul(POW3[n]).lanewise(VectorOperators.XOR, (byte) 0x80);
+                ByteVector level = minus.blend((byte) 0, t.compare(VectorOperators.GT, (byte) (85 - 128)))
+                        .blend((byte) 1, t.compare(VectorOperators.GT, (byte) (170 - 128)));
+                s = ((FloatVector) level.convertShape(VectorOperators.B2F, F8, 0))
+                        .fma(FloatVector.fromArray(F8, x, xo + n * c + i), s);
+            }
+        }
+        return s.reduceLanes(VectorOperators.ADD);
     }
 
     /**

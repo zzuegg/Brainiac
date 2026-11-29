@@ -25,7 +25,9 @@ import org.junit.jupiter.params.provider.ValueSource;
 
 /**
  * Reads fixture.gguf, written by llama.cpp's own gguf-py (make_fixture_gguf.py): random
- * blocks of every quantized format next to gguf-py's dequantization of them.
+ * blocks of every quantized format next to gguf-py's dequantization of them; and lowbit.gguf
+ * (make_lowbit_gguf.py), the same for the ternary and 1-bit formats, with values from ports of
+ * llama.cpp's decoders.
  */
 class GgufTest {
 
@@ -33,6 +35,15 @@ class GgufTest {
     static Path dir;
 
     private static Path file;
+    private static Path lowBit;
+
+    /** The ternary and 1-bit formats, which are in lowbit.gguf. */
+    private static final java.util.Set<String> LOW_BIT = java.util.Set.of("TQ1_0", "TQ2_0", "Q1_0", "Q2_0", "PQ2_0",
+            "PTQ1_0");
+
+    private static Path fileFor(String format) {
+        return LOW_BIT.contains(format) ? lowBit : file;
+    }
     private static final Device DEVICE = TestDevice.get();
 
     @BeforeAll
@@ -40,6 +51,10 @@ class GgufTest {
         file = dir.resolve("fixture.gguf");
         try (InputStream in = GgufTest.class.getResourceAsStream("fixture.gguf")) {
             Files.copy(in, file);
+        }
+        lowBit = dir.resolve("lowbit.gguf");
+        try (InputStream in = GgufTest.class.getResourceAsStream("lowbit.gguf")) {
+            Files.copy(in, lowBit);
         }
     }
 
@@ -61,9 +76,9 @@ class GgufTest {
 
     @ParameterizedTest
     @ValueSource(strings = {"Q4_0", "Q4_1", "Q5_0", "Q5_1", "Q8_0", "Q2_K", "Q3_K", "Q4_K", "Q5_K", "Q6_K", "Q8_K", "IQ4_NL",
-        "IQ4_XS", "MXFP4", "IQ2_XXS", "IQ2_XS", "IQ2_S", "IQ3_XXS", "IQ3_S", "IQ1_S", "IQ1_M"})
+        "IQ4_XS", "MXFP4", "IQ2_XXS", "IQ2_XS", "IQ2_S", "IQ3_XXS", "IQ3_S", "IQ1_S", "IQ1_M", "TQ1_0", "TQ2_0", "Q1_0", "Q2_0", "PQ2_0", "PTQ1_0"})
     void decodesQuantizedFormatsLikeLlamaCpp(String format) {
-        try (WeightSource g = WeightSource.open(file)) {
+        try (WeightSource g = WeightSource.open(fileFor(format))) {
             String name = "q." + format;
             assertEquals(format, g.format(name));
             Tensor expected = g.tensor("expected." + format, DEVICE);
@@ -89,9 +104,9 @@ class GgufTest {
 
     @ParameterizedTest
     @ValueSource(strings = {"Q8_0", "Q4_0", "Q4_1", "Q5_0", "Q5_1", "Q2_K", "Q3_K", "Q4_K", "Q5_K", "Q6_K", "IQ4_NL", "IQ4_XS",
-        "MXFP4", "IQ2_XXS", "IQ2_XS", "IQ2_S", "IQ3_XXS", "IQ3_S", "IQ1_S", "IQ1_M"})
+        "MXFP4", "IQ2_XXS", "IQ2_XS", "IQ2_S", "IQ3_XXS", "IQ3_S", "IQ1_S", "IQ1_M", "TQ1_0", "TQ2_0", "Q1_0", "Q2_0", "PQ2_0", "PTQ1_0"})
     void keepsQuantizedMatricesPacked(String format) {
-        try (Gguf g = Gguf.open(file)) {
+        try (Gguf g = Gguf.open(fileFor(format))) {
             String name = "q." + format;
             assertTrue(g.packable(name));
             Tensor packed = g.packedTransposed(name, DEVICE);
@@ -112,18 +127,20 @@ class GgufTest {
             }
             // sums in another order: rounding grows with the values
             assertArrayEquals(expected, x.matmul(packed).toArray(), 1e-5f * largest, format);
-            assertFalse(g.packable("q.Q8_K"));
-            assertFalse(g.packable("plain.f32"));
-            assertThrows(IllegalArgumentException.class, () -> g.packedTransposed("q.Q8_K", DEVICE));
+            if (!LOW_BIT.contains(format)) {
+                assertFalse(g.packable("q.Q8_K"));
+                assertFalse(g.packable("plain.f32"));
+                assertThrows(IllegalArgumentException.class, () -> g.packedTransposed("q.Q8_K", DEVICE));
+            }
         }
     }
 
     @ParameterizedTest
     @ValueSource(strings = {"Q8_0", "Q4_0", "Q4_1", "Q5_0", "Q5_1", "Q2_K", "Q3_K", "Q4_K", "Q5_K", "Q6_K", "Q8_K", "IQ4_NL",
-        "IQ4_XS", "MXFP4", "IQ2_XXS", "IQ2_XS", "IQ2_S", "IQ3_XXS", "IQ3_S", "IQ1_S", "IQ1_M"})
+        "IQ4_XS", "MXFP4", "IQ2_XXS", "IQ2_XS", "IQ2_S", "IQ3_XXS", "IQ3_S", "IQ1_S", "IQ1_M", "TQ1_0", "TQ2_0", "Q1_0", "Q2_0", "PQ2_0", "PTQ1_0"})
     void readsMatricesInPlace(String format) {
         Device cpu = Device.cpu();
-        try (Gguf g = Gguf.open(file)) {
+        try (Gguf g = Gguf.open(fileFor(format))) {
             String name = "q." + format;
             Tensor dense = g.tensor("expected." + format, cpu);
             if (dense.shape().rank() != 2) {

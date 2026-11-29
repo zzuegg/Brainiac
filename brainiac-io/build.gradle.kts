@@ -16,6 +16,8 @@ tasks.test {
     val device = providers.gradleProperty("testDevice").getOrElse("cpu")
     systemProperty("brainiac.test.device", device)
     jvmArgs("--enable-native-access=ALL-UNNAMED")
+    // the CPU backend's SIMD kernels, which multiply GGUF blocks in place (readsMatricesInPlace)
+    jvmArgs("--add-modules", "jdk.incubator.vector")
     if (device != "cpu") {
         jvmArgs("-Dbrainiac.vulkan.devices=all")   // lavapipe counts too
     }
