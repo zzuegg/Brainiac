@@ -931,7 +931,9 @@ public final class Qwen35 implements LanguageModel, AutoCloseable {
             // channel on its own, all tokens at once
             float[] xs = new float[n * cd];
             float[] conv0 = state.conv;
-            IntStream.range(0, Math.ceilDiv(cd, 64)).parallel().forEach(block -> {
+            // split only for a prompt: a single token's convolution is too little to hand off
+            IntStream blocks = IntStream.range(0, Math.ceilDiv(cd, 64));
+            (n > 1 ? blocks.parallel() : blocks).forEach(block -> {
                 float[] window = new float[kernel];
                 for (int ch = 64 * block; ch < Math.min(cd, 64 * block + 64); ch++) {
                     for (int i = 0; i < kernel - 1; i++) {
@@ -951,7 +953,8 @@ public final class Qwen35 implements LanguageModel, AutoCloseable {
                     }
                 }
             });
-            IntStream.range(0, n).parallel().forEach(t -> {
+            IntStream tokens = IntStream.range(0, n);
+            (n > 1 ? tokens.parallel() : tokens).forEach(t -> {
                 for (int j = 0; j < 2 * nk; j++) {
                     l2Norm(xs, t * cd + j * dk, dk, c.eps());
                 }
