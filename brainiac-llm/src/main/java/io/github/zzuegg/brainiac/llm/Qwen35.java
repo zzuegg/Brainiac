@@ -46,7 +46,7 @@ public final class Qwen35 implements LanguageModel, AutoCloseable {
      * chunk, and up to {@code brainiac.cpu.blockRows} rows stay on the CPU's in-place block
      * kernels.
      */
-    private static final int CHUNK = Integer.getInteger("brainiac.llm.chunk", 256);
+    private static final int CHUNK = Integer.getInteger("brainiac.llm.chunk", 512);
 
     /**
      * The hyperparameters, from the file's {@code qwen35.*} or {@code qwen35moe.*} keys;
