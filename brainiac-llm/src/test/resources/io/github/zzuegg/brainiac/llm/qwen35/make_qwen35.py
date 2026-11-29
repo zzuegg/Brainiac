@@ -5,28 +5,32 @@
 # The Hadamard copy folds PrismML's rotation into every matrix the way prism.hadamard.* says:
 # each stored row is H D P of the original (P only for ssm_out, from llama.cpp's tiled value
 # heads to the grouped order), so x W = (H D P x) W' and the embedding row is D H of its copy.
-#   python make_qwen35.py <llama.cpp checkout> <out dir>
+# With "moe" it writes the same for Qwen3_5MoeForCausalLM (8 experts, 2 used, a shared expert).
+#   python make_qwen35.py <llama.cpp checkout> <out dir> [moe]
 import json, os, sys, tempfile
 import numpy as np
 import torch
 
 LLAMA, OUT = sys.argv[1], sys.argv[2]
+MOE = len(sys.argv) > 3 and sys.argv[3] == "moe"
 sys.path[:0] = [LLAMA, os.path.join(LLAMA, "gguf-py")]
 import gguf
-from transformers import Qwen3_5ForCausalLM, Qwen3_5TextConfig
+from transformers import Qwen3_5ForCausalLM, Qwen3_5TextConfig, Qwen3_5MoeForCausalLM, Qwen3_5MoeTextConfig
 
 TOKENS = [3, 17, 42, 5, 9, 60, 1, 33, 33, 12]
 VOCAB, BLOCK = 64, 16
 
 torch.manual_seed(7)
-cfg = Qwen3_5TextConfig(vocab_size=VOCAB, hidden_size=32, intermediate_size=64, num_hidden_layers=4,
+shape = dict(moe_intermediate_size=16, shared_expert_intermediate_size=32, num_experts=8, num_experts_per_tok=2) \
+    if MOE else dict(intermediate_size=64)
+cfg = (Qwen3_5MoeTextConfig if MOE else Qwen3_5TextConfig)(vocab_size=VOCAB, hidden_size=32, num_hidden_layers=4, **shape,
     num_attention_heads=2, num_key_value_heads=1, head_dim=16, linear_conv_kernel_dim=4,
     linear_key_head_dim=8, linear_value_head_dim=8, linear_num_key_heads=2, linear_num_value_heads=4,
     layer_types=["linear_attention"] * 3 + ["full_attention"], tie_word_embeddings=True,
     rms_norm_eps=1e-6, max_position_embeddings=128,
     rope_parameters={"rope_type": "default", "rope_theta": 10000.0, "partial_rotary_factor": 0.25,
                      "mrope_section": [1, 1, 0], "mrope_interleaved": True})
-model = Qwen3_5ForCausalLM(cfg).float().eval()
+model = (Qwen3_5MoeForCausalLM if MOE else Qwen3_5ForCausalLM)(cfg).float().eval()
 with torch.no_grad():
     for name, p in model.named_parameters():
         p.copy_(torch.randn_like(p) * (0.3 if p.dim() == 1 else 0.25))
@@ -46,6 +50,7 @@ def set_vocab(self):
     w.add_token_types([gguf.TokenType.NORMAL] * VOCAB)
     w.add_token_merges([])
 qwen.Qwen3_5TextModel.set_vocab = set_vocab
+qwen.Qwen3_5MoeTextModel.set_vocab = set_vocab
 plain = os.path.join(OUT, "model.gguf")
 sys.argv = ["convert", hf, "--no-mtp", "--outtype", "f32", "--outfile", plain]
 import convert_hf_to_gguf
@@ -84,7 +89,7 @@ def fold(name, rows):
     rows = rows * signs[width]
     return wht(rows.reshape(rows.shape[0], -1, BLOCK)).reshape(rows.shape).astype(np.float32)
 
-writer = gguf.GGUFWriter(os.path.join(OUT, "hadamard.gguf"), "qwen35")
+writer = gguf.GGUFWriter(os.path.join(OUT, "hadamard.gguf"), "qwen35moe" if MOE else "qwen35")
 for f in reader.fields.values():
     if f.name.startswith("GGUF.") or f.name == "general.architecture":
         continue
@@ -93,8 +98,12 @@ for f in reader.fields.values():
 names = []
 for t in reader.tensors:
     data = np.array(t.data, dtype=np.float32)
-    if data.ndim == 2 and t.name.endswith(".weight") and "conv1d" not in t.name:
-        data = fold(t.name, data)
+    if data.ndim >= 2 and t.name.endswith(".weight") and "conv1d" not in t.name:
+        # a stack of experts folds matrix by matrix
+        data = np.stack([fold(t.name, m) for m in data]) if data.ndim == 3 else fold(t.name, data)
+        names.append(t.name)
+    elif t.name.endswith("ffn_gate_inp_shexp.weight"):
+        data = fold(t.name, data[None, :])[0]   # the shared expert's gate is one row
         names.append(t.name)
     writer.add_tensor(t.name, data, raw_shape=list(reversed([int(d) for d in t.shape])))
 widths = sorted(signs)

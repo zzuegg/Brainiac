@@ -18,29 +18,31 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
 /**
- * Qwen3.5 against a tiny random model (qwen35/make_qwen35.py): transformers' logits for the
- * GGUF llama.cpp's converter writes, and for a copy with PrismML's Hadamard rotation folded into
- * every matrix. It covers three gated delta net layers with two value heads per key head, the
- * gated attention layer with partial rotary positions, the joined qkv-gate and beta-alpha
- * matrices and the tied output.
+ * Qwen3.5 and Qwen3.5-MoE against tiny random models (qwen35/make_qwen35.py): transformers'
+ * logits for the GGUF llama.cpp's converter writes, and for a copy with PrismML's Hadamard
+ * rotation folded into every matrix. They cover three gated delta net layers with two value
+ * heads per key head, the gated attention layer with partial rotary positions, the joined
+ * (dense) and separate (MoE) qkv-gate and beta-alpha matrices, top-2 of 8 experts with a gated
+ * shared expert, and the tied output.
  */
 class Qwen35Test {
 
     static final Device DEVICE = LlamaTest.DEVICE;
     static final int[] TOKENS = {3, 17, 42, 5, 9, 60, 1, 33, 33, 12};
 
-    static float[] expected() throws IOException {
-        byte[] b = Files.readAllBytes(resource("qwen35/logits.f32"));
+    static float[] expected(String file) throws IOException {
+        byte[] b = Files.readAllBytes(resource(file.substring(0, file.indexOf('/')) + "/logits.f32"));
         float[] f = new float[b.length / 4];
         ByteBuffer.wrap(b).order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer().get(f);
         return f;
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"model.gguf", "hadamard.gguf"})
+    @ValueSource(strings = {"qwen35/model.gguf", "qwen35/hadamard.gguf", "qwen35moe/model.gguf",
+        "qwen35moe/hadamard.gguf"})
     void stepByStepMatchesTransformers(String file) throws IOException {
-        float[] expected = expected();
-        try (Qwen35 model = Qwen35.load(resource("qwen35/" + file), DEVICE)) {
+        float[] expected = expected(file);
+        try (Qwen35 model = Qwen35.load(resource(file), DEVICE)) {
             int v = model.vocabSize();
             assertEquals(64, v);
             float[] logits = model.nextAll(model.newState(1), new int[][] {TOKENS}).toArray();
@@ -49,10 +51,11 @@ class Qwen35Test {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"model.gguf", "hadamard.gguf"})
+    @ValueSource(strings = {"qwen35/model.gguf", "qwen35/hadamard.gguf", "qwen35moe/model.gguf",
+        "qwen35moe/hadamard.gguf"})
     void aWholePromptMatchesTransformers(String file) throws IOException {
-        float[] expected = expected();
-        try (Qwen35 model = Qwen35.load(resource("qwen35/" + file), DEVICE)) {
+        float[] expected = expected(file);
+        try (Qwen35 model = Qwen35.load(resource(file), DEVICE)) {
             int v = model.vocabSize();
             LanguageModel.State state = model.newState(1);
             float[] last = model.next(state, new int[][] {Arrays.copyOf(TOKENS, 6)}, null).toArray();
@@ -69,18 +72,21 @@ class Qwen35Test {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"model.gguf", "hadamard.gguf"})
+    @ValueSource(strings = {"qwen35/model.gguf", "qwen35/hadamard.gguf", "qwen35moe/model.gguf",
+        "qwen35moe/hadamard.gguf"})
     void readsTheConfiguration(String file) {
-        try (Gguf g = Gguf.open(resource("qwen35/" + file), true)) {
+        try (Gguf g = Gguf.open(resource(file), true)) {
             assertTrue(Qwen35.reads(g));
         }
-        try (Qwen35 model = Qwen35.load(resource("qwen35/" + file), DEVICE)) {
+        try (Qwen35 model = Qwen35.load(resource(file), DEVICE)) {
             Qwen35.Config c = model.config();
             assertEquals(4, c.layers());
             assertArrayEquals(new boolean[] {true, true, true, false}, c.recurrent());
             assertEquals(4, c.ropeDim());
             assertEquals(2, c.keyHeads());
             assertEquals(4, c.valueHeads());
+            assertEquals(file.startsWith("qwen35moe") ? 8 : 0, c.experts());
+            assertEquals(file.startsWith("qwen35moe") ? 2 : 0, c.expertsUsed());
         }
     }
 }

@@ -35,16 +35,22 @@ import java.util.stream.IntStream;
  */
 public final class Qwen35 implements LanguageModel, AutoCloseable {
 
-    /** The GGUF {@code general.architecture} this reads. */
+    /** The GGUF {@code general.architecture} of the dense models. */
     public static final String ARCHITECTURE = "qwen35";
+
+    /** The GGUF {@code general.architecture} of the mixtures of experts. */
+    public static final String MOE_ARCHITECTURE = "qwen35moe";
 
     /** Prompt tokens per product: up to 64 rows stay on the CPU's in-place block kernels. */
     private static final int CHUNK = 64;
 
-    /** The hyperparameters, from the file's {@code qwen35.*} keys. */
+    /**
+     * The hyperparameters, from the file's {@code qwen35.*} or {@code qwen35moe.*} keys;
+     * {@code experts} is 0 for a dense model.
+     */
     public record Config(int layers, int embd, int ffn, int heads, int kvHeads, int headDim, int ropeDim,
             double ropeBase, float eps, int convKernel, int keyHeads, int keyDim, int valueHeads, int valueDim,
-            boolean[] recurrent, int vocab) {
+            boolean[] recurrent, int vocab, int experts, int expertsUsed, float expertScale) {
 
         /** @return the width of the convolved query, key and value of a delta-net block */
         public int convDim() {
@@ -77,17 +83,17 @@ public final class Qwen35 implements LanguageModel, AutoCloseable {
      * Whether {@link #load} reads this file.
      *
      * @param gguf an open GGUF file
-     * @return {@code true} for the {@code qwen35} architecture
+     * @return {@code true} for the {@code qwen35} and {@code qwen35moe} architectures
      */
     public static boolean reads(Gguf gguf) {
-        return ARCHITECTURE.equals(gguf.architecture());
+        return ARCHITECTURE.equals(gguf.architecture()) || MOE_ARCHITECTURE.equals(gguf.architecture());
     }
 
     /**
      * Whether a path is a {@code .gguf} file of this architecture.
      *
      * @param path any model path
-     * @return {@code true} for a {@code qwen35} GGUF file
+     * @return {@code true} for a {@code qwen35} or {@code qwen35moe} GGUF file
      */
     public static boolean reads(Path path) {
         if (!path.getFileName().toString().endsWith(".gguf") || !java.nio.file.Files.isRegularFile(path)) {
@@ -124,7 +130,7 @@ public final class Qwen35 implements LanguageModel, AutoCloseable {
      */
     public static Qwen35 load(Gguf gguf, Device device) {
         if (!reads(gguf)) {
-            throw new IllegalArgumentException("not a qwen35 model: " + gguf.architecture());
+            throw new IllegalArgumentException("not a qwen35 or qwen35moe model: " + gguf.architecture());
         }
         Config c = config(gguf);
         Rotations rot = Rotations.of(gguf, c);
@@ -219,15 +225,17 @@ public final class Qwen35 implements LanguageModel, AutoCloseable {
         for (boolean r : config.recurrent()) {
             linear += r ? 1 : 0;
         }
-        return "Qwen35[" + config.layers() + " blocks (" + linear + " delta net), width " + config.embd() + ", "
-                + gguf.format("blk.0.ffn_down.weight") + "]";
+        String down = config.experts() > 0 ? "blk.0.ffn_down_exps.weight" : "blk.0.ffn_down.weight";
+        return "Qwen35[" + config.layers() + " blocks (" + linear + " delta net), width " + config.embd()
+                + (config.experts() > 0 ? ", " + config.expertsUsed() + " of " + config.experts() + " experts" : "")
+                + ", " + gguf.format(down) + "]";
     }
 
     // ---------------------------------------------------------------- loading
 
     private static Config config(Gguf g) {
         Map<String, Object> m = g.metadata();
-        String a = ARCHITECTURE + ".";
+        String a = g.architecture() + ".";
         int all = num(m, a + "block_count");
         int layers = all - (m.containsKey(a + "nextn_predict_layers") ? num(m, a + "nextn_predict_layers") : 0);
         int embd = num(m, a + "embedding_length");
@@ -255,8 +263,13 @@ public final class Qwen35 implements LanguageModel, AutoCloseable {
             }
         }
         int vocab = g.shape("token_embd.weight").dim(0);
-        return new Config(layers, embd, num(m, a + "feed_forward_length"), heads, kvHeads, headDim, ropeDim, base, eps,
-                num(m, a + "ssm.conv_kernel"), keyHeads, keyDim, valueHeads, valueDim, recurrent, vocab);
+        int experts = m.containsKey(a + "expert_count") ? num(m, a + "expert_count") : 0;
+        int used = experts > 0 ? num(m, a + "expert_used_count") : 0;
+        float scale = m.get(a + "expert_weights_scale") instanceof Number f ? f.floatValue() : 0;
+        int ffn = m.containsKey(a + "feed_forward_length") ? num(m, a + "feed_forward_length") : 0;
+        return new Config(layers, embd, ffn, heads, kvHeads, headDim, ropeDim, base, eps,
+                num(m, a + "ssm.conv_kernel"), keyHeads, keyDim, valueHeads, valueDim, recurrent, vocab, experts, used,
+                scale);
     }
 
     private static int num(Map<String, Object> m, String key) {
@@ -348,7 +361,8 @@ public final class Qwen35 implements LanguageModel, AutoCloseable {
 
         /** The transform of a weight's input, or null if it has none. */
         Hadamard forward(String name) {
-            if (!weights.contains(name)) {
+            int slice = name.indexOf('[');   // one expert of a stack is rotated as its stack is
+            if (!weights.contains(slice < 0 ? name : name.substring(0, slice))) {
                 return null;
             }
             return make(name);
@@ -489,8 +503,7 @@ public final class Qwen35 implements LanguageModel, AutoCloseable {
 
     // ---------------------------------------------------------------- blocks
 
-    private record Block(float[] attnNorm, float[] postNorm, Proj gate, Proj up, Proj down, Attention attention,
-            DeltaNet delta) {
+    private record Block(float[] attnNorm, float[] postNorm, Ffn ffn, Attention attention, DeltaNet delta) {
 
         static Block load(Gguf g, Config c, int i, Device device, Rotations rot) {
             String p = "blk." + i + ".";
@@ -501,9 +514,11 @@ public final class Qwen35 implements LanguageModel, AutoCloseable {
             } else {
                 attention = Attention.load(g, c, p, device, rot);
             }
-            return new Block(floats(g, p + "attn_norm.weight"), floats(g, p + "post_attention_norm.weight"),
-                    Proj.of(g, p + "ffn_gate.weight", device, rot), Proj.of(g, p + "ffn_up.weight", device, rot),
-                    Proj.of(g, p + "ffn_down.weight", device, rot), attention, delta);
+            Ffn ffn = c.experts() > 0 ? Experts.load(g, c, p, device, rot)
+                    : new Dense(Proj.of(g, p + "ffn_gate.weight", device, rot), Proj.of(g, p + "ffn_up.weight", device, rot),
+                            Proj.of(g, p + "ffn_down.weight", device, rot));
+            return new Block(floats(g, p + "attn_norm.weight"), floats(g, p + "post_attention_norm.weight"), ffn,
+                    attention, delta);
         }
 
         void forward(float[] x, int n, Row row, int layer, Config c) {
@@ -521,15 +536,175 @@ public final class Qwen35 implements LanguageModel, AutoCloseable {
             for (int t = 0; t < n; t++) {
                 rmsNorm(h, t * d, d, postNorm, c.eps());
             }
-            float[] a = gate.apply(h, n);
-            float[] b = up.apply(h, n);
-            for (int i = 0; i < a.length; i++) {
-                a[i] = silu(a[i]) * b[i];
-            }
-            float[] f = down.apply(a, n);
+            float[] f = ffn.apply(h, n, c);
             for (int i = 0; i < x.length; i++) {
                 x[i] += f[i];
             }
+        }
+    }
+
+    /** A block's feed-forward network on {@code n} normalized rows. */
+    private interface Ffn {
+        float[] apply(float[] h, int n, Config c);
+    }
+
+    /** SwiGLU: {@code down(silu(gate x) * up x)}. */
+    private record Dense(Proj gate, Proj up, Proj down) implements Ffn {
+
+        @Override
+        public float[] apply(float[] h, int n, Config c) {
+            return down.apply(swiglu(gate.apply(h, n), up.apply(h, n)), n);
+        }
+    }
+
+    private static float[] swiglu(float[] gate, float[] up) {
+        for (int i = 0; i < gate.length; i++) {
+            gate[i] = silu(gate[i]) * up[i];
+        }
+        return gate;
+    }
+
+    /**
+     * A mixture of SwiGLU experts (llama.cpp's build_moe_ffn for qwen35moe): a softmax over the
+     * router's logits picks the top {@code expertsUsed}, whose weights are renormalized to sum
+     * to one (and scaled by {@code expert_weights_scale} when set); a shared expert, gated per
+     * token by {@code sigmoid(x . gate_inp_shexp)}, adds to every token.
+     */
+    private record Experts(Proj router, Proj[] gate, Proj[] up, Proj[] gateUp, Proj[] down, Dense shared,
+            float[] sharedGate, Hadamard sharedRotation) implements Ffn {
+
+        static Experts load(Gguf g, Config c, String p, Device device, Rotations rot) {
+            int e = c.experts();
+            boolean joined = g.contains(p + "ffn_gate_up_exps.weight");
+            Proj[] gate = joined ? null : new Proj[e];
+            Proj[] up = joined ? null : new Proj[e];
+            Proj[] gateUp = joined ? new Proj[e] : null;
+            Proj[] down = new Proj[e];
+            for (int x = 0; x < e; x++) {
+                if (joined) {
+                    gateUp[x] = Proj.of(g, g.slice(p + "ffn_gate_up_exps.weight", x), device, rot);
+                } else {
+                    gate[x] = Proj.of(g, g.slice(p + "ffn_gate_exps.weight", x), device, rot);
+                    up[x] = Proj.of(g, g.slice(p + "ffn_up_exps.weight", x), device, rot);
+                }
+                down[x] = Proj.of(g, g.slice(p + "ffn_down_exps.weight", x), device, rot);
+            }
+            Dense shared = null;
+            float[] sharedGate = null;
+            Hadamard sharedRotation = null;
+            if (g.contains(p + "ffn_up_shexp.weight")) {
+                shared = new Dense(Proj.of(g, p + "ffn_gate_shexp.weight", device, rot),
+                        Proj.of(g, p + "ffn_up_shexp.weight", device, rot),
+                        Proj.of(g, p + "ffn_down_shexp.weight", device, rot));
+                sharedGate = floats(g, p + "ffn_gate_inp_shexp.weight");
+                sharedRotation = rot.forward(p + "ffn_gate_inp_shexp.weight");
+            }
+            return new Experts(Proj.of(g, p + "ffn_gate_inp.weight", device, rot), gate, up, gateUp, down, shared,
+                    sharedGate, sharedRotation);
+        }
+
+        @Override
+        public float[] apply(float[] h, int n, Config c) {
+            int d = c.embd();
+            int e = c.experts();
+            int k = c.expertsUsed();
+            float[] logits = router.apply(h, n);
+            // each expert's tokens and their weights
+            List<List<Integer>> tokens = new ArrayList<>();
+            List<List<Float>> weights = new ArrayList<>();
+            for (int x = 0; x < e; x++) {
+                tokens.add(new ArrayList<>());
+                weights.add(new ArrayList<>());
+            }
+            float[] p = new float[e];
+            for (int t = 0; t < n; t++) {
+                float max = Float.NEGATIVE_INFINITY;
+                for (int x = 0; x < e; x++) {
+                    max = Math.max(max, logits[t * e + x]);
+                }
+                float sum = 0;
+                for (int x = 0; x < e; x++) {
+                    p[x] = (float) Math.exp(logits[t * e + x] - max);
+                    sum += p[x];
+                }
+                int[] top = new int[k];
+                boolean[] taken = new boolean[e];
+                float chosen = 0;
+                for (int j = 0; j < k; j++) {
+                    int best = -1;
+                    for (int x = 0; x < e; x++) {
+                        if (!taken[x] && (best < 0 || p[x] > p[best])) {
+                            best = x;
+                        }
+                    }
+                    taken[best] = true;
+                    top[j] = best;
+                    chosen += p[best] / sum;
+                }
+                chosen = Math.max(chosen, 6.103515625e-5f);
+                for (int j = 0; j < k; j++) {
+                    float w = p[top[j]] / sum / chosen;
+                    tokens.get(top[j]).add(t);
+                    weights.get(top[j]).add(c.expertScale() != 0 ? w * c.expertScale() : w);
+                }
+            }
+            float[][] each = new float[e][];
+            IntStream.range(0, e).parallel().filter(x -> !tokens.get(x).isEmpty()).forEach(x -> {
+                List<Integer> mine = tokens.get(x);
+                int m = mine.size();
+                float[] rows = new float[m * d];
+                for (int r = 0; r < m; r++) {
+                    System.arraycopy(h, mine.get(r) * d, rows, r * d, d);
+                }
+                float[] act;
+                if (gateUp != null) {
+                    float[] gu = gateUp[x].apply(rows, m);
+                    int ff = gu.length / m / 2;
+                    float[] g = new float[m * ff];
+                    float[] u = new float[m * ff];
+                    for (int r = 0; r < m; r++) {
+                        System.arraycopy(gu, r * 2 * ff, g, r * ff, ff);
+                        System.arraycopy(gu, r * 2 * ff + ff, u, r * ff, ff);
+                    }
+                    act = swiglu(g, u);
+                } else {
+                    act = swiglu(gate[x].apply(rows, m), up[x].apply(rows, m));
+                }
+                each[x] = down[x].apply(act, m);
+            });
+            float[] out = new float[n * d];
+            for (int x = 0; x < e; x++) {
+                if (each[x] == null) {
+                    continue;
+                }
+                List<Integer> mine = tokens.get(x);
+                for (int r = 0; r < mine.size(); r++) {
+                    float w = weights.get(x).get(r);
+                    int o = mine.get(r) * d;
+                    for (int i = 0; i < d; i++) {
+                        out[o + i] += w * each[x][r * d + i];
+                    }
+                }
+            }
+            if (shared != null) {
+                float[] s = shared.apply(h, n, c);
+                float[] in = h;
+                if (sharedRotation != null) {
+                    in = h.clone();
+                    sharedRotation.forward(in, n, d);
+                }
+                for (int t = 0; t < n; t++) {
+                    float dot = 0;
+                    for (int i = 0; i < d; i++) {
+                        dot += in[t * d + i] * sharedGate[i];
+                    }
+                    float gate = sigmoid(dot);
+                    for (int i = 0; i < d; i++) {
+                        out[t * d + i] += gate * s[t * d + i];
+                    }
+                }
+            }
+            return out;
         }
     }
 
