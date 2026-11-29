@@ -41,8 +41,12 @@ public final class Qwen35 implements LanguageModel, AutoCloseable {
     /** The GGUF {@code general.architecture} of the mixtures of experts. */
     public static final String MOE_ARCHITECTURE = "qwen35moe";
 
-    /** Prompt tokens per product: up to 64 rows stay on the CPU's in-place block kernels. */
-    private static final int CHUNK = 64;
+    /**
+     * Prompt tokens per product, {@code -Dbrainiac.llm.chunk}: each weight is decoded once per
+     * chunk, and up to {@code brainiac.cpu.blockRows} rows stay on the CPU's in-place block
+     * kernels.
+     */
+    private static final int CHUNK = Integer.getInteger("brainiac.llm.chunk", 256);
 
     /**
      * The hyperparameters, from the file's {@code qwen35.*} or {@code qwen35moe.*} keys;

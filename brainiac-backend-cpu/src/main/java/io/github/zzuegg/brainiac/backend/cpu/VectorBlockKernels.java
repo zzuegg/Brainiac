@@ -28,6 +28,7 @@ final class VectorBlockKernels {
     private static final VectorSpecies<Float> FLOATS = FloatVector.SPECIES_PREFERRED;
     private static final int LANES = FLOATS.length();
     private static final VectorSpecies<Float> F8 = FloatVector.SPECIES_256;
+    private static final VectorSpecies<Float> F16 = FloatVector.SPECIES_512;
     private static final VectorSpecies<Byte> B8 = ByteVector.SPECIES_64;
     private static final VectorSpecies<Byte> B16 = ByteVector.SPECIES_128;
 
@@ -393,30 +394,51 @@ final class VectorBlockKernels {
         return acc.reduceLanes(VectorOperators.ADD);
     }
 
+    /**
+     * Q8_0: 32 codes and a float16 scale per block. Each block's codes are widened and
+     * multiplied by x in one vector of partial sums, scaled into the running sums without a
+     * reduction per block; with 512-bit vectors 16 at a time (measured 1.9 times the speed of 8
+     * at a time with a reduction per block).
+     */
     private static float q80(MemorySegment m, long row, float[] x, int at, int k) {
         // the row copied to an array first, then read from there: read from the segment, the
         // 2-byte scale and the 8-byte loads of a 34-byte block stayed slow out-of-line accesses
         // on JDK 27 (0.1 GMAC/s; 1.2 with the block in its own method)
-        byte[] q = row(m, row, 34 * (k / 32));
-        float sum = 0;
-        for (int b = 0; b < k / 32; b++) {
-            int o = 34 * b;
-            sum += f16(q, o) * q80Block(q, o + 2, x, at + 32 * b);
-        }
-        return sum;
+        return LANES >= 16 ? q80wide(m, row, x, at, k) : q80narrow(m, row, x, at, k);
     }
 
-    /** One Q8_0 block's 32 codes, at {@code o} in {@code q}, times x, unscaled. */
-    private static float q80Block(byte[] q, int o, float[] x, int xo) {
-        FloatVector s = ((FloatVector) ByteVector.fromArray(B8, q, o).convertShape(VectorOperators.B2F, F8, 0))
-                .mul(FloatVector.fromArray(F8, x, xo));
-        s = ((FloatVector) ByteVector.fromArray(B8, q, o + 8).convertShape(VectorOperators.B2F, F8, 0))
-                .fma(FloatVector.fromArray(F8, x, xo + 8), s);
-        s = ((FloatVector) ByteVector.fromArray(B8, q, o + 16).convertShape(VectorOperators.B2F, F8, 0))
-                .fma(FloatVector.fromArray(F8, x, xo + 16), s);
-        s = ((FloatVector) ByteVector.fromArray(B8, q, o + 24).convertShape(VectorOperators.B2F, F8, 0))
-                .fma(FloatVector.fromArray(F8, x, xo + 24), s);
-        return s.reduceLanes(VectorOperators.ADD);
+    private static float q80wide(MemorySegment m, long row, float[] x, int at, int k) {
+        byte[] q = row(m, row, 34 * (k / 32));
+        FloatVector acc = FloatVector.zero(F16);
+        for (int b = 0; b < k / 32; b++) {
+            int o = 34 * b;
+            int xo = at + 32 * b;
+            FloatVector s = ((FloatVector) ByteVector.fromArray(B16, q, o + 2).convertShape(VectorOperators.B2F, F16, 0))
+                    .mul(FloatVector.fromArray(F16, x, xo));
+            s = ((FloatVector) ByteVector.fromArray(B16, q, o + 18).convertShape(VectorOperators.B2F, F16, 0))
+                    .fma(FloatVector.fromArray(F16, x, xo + 16), s);
+            acc = s.fma(FloatVector.broadcast(F16, f16(q, o)), acc);
+        }
+        return acc.reduceLanes(VectorOperators.ADD);
+    }
+
+    private static float q80narrow(MemorySegment m, long row, float[] x, int at, int k) {
+        byte[] q = row(m, row, 34 * (k / 32));
+        FloatVector acc = FloatVector.zero(F8);
+        for (int b = 0; b < k / 32; b++) {
+            int o = 34 * b;
+            int xo = at + 32 * b;
+            FloatVector s = ((FloatVector) ByteVector.fromArray(B8, q, o + 2).convertShape(VectorOperators.B2F, F8, 0))
+                    .mul(FloatVector.fromArray(F8, x, xo));
+            s = ((FloatVector) ByteVector.fromArray(B8, q, o + 10).convertShape(VectorOperators.B2F, F8, 0))
+                    .fma(FloatVector.fromArray(F8, x, xo + 8), s);
+            s = ((FloatVector) ByteVector.fromArray(B8, q, o + 18).convertShape(VectorOperators.B2F, F8, 0))
+                    .fma(FloatVector.fromArray(F8, x, xo + 16), s);
+            s = ((FloatVector) ByteVector.fromArray(B8, q, o + 26).convertShape(VectorOperators.B2F, F8, 0))
+                    .fma(FloatVector.fromArray(F8, x, xo + 24), s);
+            acc = s.fma(FloatVector.broadcast(F8, f16(q, o)), acc);
+        }
+        return acc.reduceLanes(VectorOperators.ADD);
     }
 
     private static float iq4xs(MemorySegment m, long row, float[] x, int at, int k) {
