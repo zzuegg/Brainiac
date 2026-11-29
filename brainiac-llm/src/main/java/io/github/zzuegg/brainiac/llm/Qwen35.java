@@ -1,0 +1,919 @@
+package io.github.zzuegg.brainiac.llm;
+
+import io.github.zzuegg.brainiac.io.Gguf;
+import io.github.zzuegg.brainiac.tensor.DType;
+import io.github.zzuegg.brainiac.tensor.Device;
+import io.github.zzuegg.brainiac.tensor.Shape;
+import io.github.zzuegg.brainiac.tensor.Tensor;
+import io.github.zzuegg.brainiac.tensor.spi.GgmlBlocks;
+
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.stream.IntStream;
+
+/**
+ * Qwen3.5 and Qwen3.6 dense models (llama.cpp's {@code qwen35} architecture) from a GGUF file,
+ * for inference: three of every four blocks replace attention with a gated delta net (linear
+ * attention with a recurrent state, after a short causal convolution), the fourth is full
+ * attention with a sigmoid output gate, partial rotary positions and normalized queries and
+ * keys. PrismML's Bonsai models are this architecture with ternary or 1-bit weights and a
+ * Hadamard rotation folded into them ({@code prism.hadamard.*}); their inputs are rotated
+ * back here before each such product.
+ *
+ * <p>The products run on {@code device}: on the CPU the weights are read in place from the
+ * file in its formats (see {@link Gguf#blocks}), so the model takes about its file size in
+ * memory. Everything between them (norms, the convolution, the recurrences, attention over
+ * the cache) is computed on the host in float32, one sequence and token at a time, as
+ * llama.cpp's graph for this architecture computes it. The multi-token-prediction block
+ * some files carry is not used.
+ */
+public final class Qwen35 implements LanguageModel, AutoCloseable {
+
+    /** The GGUF {@code general.architecture} this reads. */
+    public static final String ARCHITECTURE = "qwen35";
+
+    /** Prompt tokens per product: up to 64 rows stay on the CPU's in-place block kernels. */
+    private static final int CHUNK = 64;
+
+    /** The hyperparameters, from the file's {@code qwen35.*} keys. */
+    public record Config(int layers, int embd, int ffn, int heads, int kvHeads, int headDim, int ropeDim,
+            double ropeBase, float eps, int convKernel, int keyHeads, int keyDim, int valueHeads, int valueDim,
+            boolean[] recurrent, int vocab) {
+
+        /** @return the width of the convolved query, key and value of a delta-net block */
+        public int convDim() {
+            return 2 * keyHeads * keyDim + valueHeads * valueDim;
+        }
+    }
+
+    private final Gguf gguf;
+    private final Config config;
+    private final Device device;
+    private final GgmlBlocks embed;
+    private final Hadamard embedInverse;
+    private final Proj output;
+    private final float[] outputNorm;
+    private final Block[] blocks;
+
+    private Qwen35(Gguf gguf, Config config, Device device, GgmlBlocks embed, Hadamard embedInverse, Proj output,
+            float[] outputNorm, Block[] blocks) {
+        this.gguf = gguf;
+        this.config = config;
+        this.device = device;
+        this.embed = embed;
+        this.embedInverse = embedInverse;
+        this.output = output;
+        this.outputNorm = outputNorm;
+        this.blocks = blocks;
+    }
+
+    /**
+     * Whether {@link #load} reads this file.
+     *
+     * @param gguf an open GGUF file
+     * @return {@code true} for the {@code qwen35} architecture
+     */
+    public static boolean reads(Gguf gguf) {
+        return ARCHITECTURE.equals(gguf.architecture());
+    }
+
+    /**
+     * Whether a path is a {@code .gguf} file of this architecture.
+     *
+     * @param path any model path
+     * @return {@code true} for a {@code qwen35} GGUF file
+     */
+    public static boolean reads(Path path) {
+        if (!path.getFileName().toString().endsWith(".gguf") || !java.nio.file.Files.isRegularFile(path)) {
+            return false;
+        }
+        try (Gguf g = Gguf.open(path, true)) {
+            return reads(g);
+        }
+    }
+
+    /**
+     * Loads a model. The file stays mapped until {@link #close}.
+     *
+     * @param path the {@code .gguf} file
+     * @param device where the products run
+     * @return the model
+     */
+    public static Qwen35 load(Path path, Device device) {
+        Gguf gguf = Gguf.open(path, true);
+        try {
+            return load(gguf, device);
+        } catch (RuntimeException e) {
+            gguf.close();
+            throw e;
+        }
+    }
+
+    /**
+     * Loads a model from an open file, which must stay open while the model is used.
+     *
+     * @param gguf the file
+     * @param device where the products run
+     * @return the model
+     */
+    public static Qwen35 load(Gguf gguf, Device device) {
+        if (!reads(gguf)) {
+            throw new IllegalArgumentException("not a qwen35 model: " + gguf.architecture());
+        }
+        Config c = config(gguf);
+        Rotations rot = Rotations.of(gguf, c);
+        GgmlBlocks embed = gguf.mapped("token_embd.weight");
+        String outName = gguf.contains("output.weight") ? "output.weight" : "token_embd.weight";
+        Proj output = new Proj(weight(gguf, outName, device), rot.forward(outName), c.embd(), c.vocab(), device);
+        Block[] blocks = new Block[c.layers()];
+        for (int i = 0; i < c.layers(); i++) {
+            blocks[i] = Block.load(gguf, c, i, device, rot);
+        }
+        return new Qwen35(gguf, c, device, embed, rot.inverse("token_embd.weight"), output,
+                floats(gguf, "output_norm.weight"), blocks);
+    }
+
+    /** @return the hyperparameters */
+    public Config config() {
+        return config;
+    }
+
+    @Override
+    public int vocabSize() {
+        return config.vocab();
+    }
+
+    @Override
+    public State newState(int batch) {
+        return new Cache(config, batch);
+    }
+
+    @Override
+    public Tensor next(State state, int[][] tokens, boolean[][] padding) {
+        Cache cache = (Cache) state;
+        if (tokens.length != cache.rows.length) {
+            throw new IllegalArgumentException(tokens.length + " sequences for a state of " + cache.rows.length);
+        }
+        float[] logits = new float[tokens.length * config.vocab()];
+        for (int b = 0; b < tokens.length; b++) {
+            List<Integer> real = new ArrayList<>();
+            for (int t = 0; t < tokens[b].length; t++) {
+                if (padding == null || !padding[b][t]) {
+                    real.add(tokens[b][t]);
+                }
+            }
+            Row row = cache.rows[b];
+            float[] last = null;
+            for (int from = 0; from < real.size(); from += CHUNK) {
+                int[] ids = real.subList(from, Math.min(real.size(), from + CHUNK)).stream().mapToInt(Integer::intValue)
+                        .toArray();
+                last = forward(row, ids);
+            }
+            if (last == null) {
+                last = row.lastLogits == null ? new float[config.vocab()] : row.lastLogits;
+            }
+            row.lastLogits = last;
+            System.arraycopy(last, 0, logits, b * config.vocab(), config.vocab());
+        }
+        cache.length += tokens[0].length;
+        return Tensor.of(Shape.of(tokens.length, config.vocab()), logits, device);
+    }
+
+    /** Reads {@code ids} after what {@code row} read; returns the logits after the last. */
+    private float[] forward(Row row, int[] ids) {
+        int n = ids.length;
+        int d = config.embd();
+        float[] x = new float[n * d];
+        float[] e = new float[d];
+        for (int t = 0; t < n; t++) {
+            embed.decodeRow(ids[t], e);
+            if (embedInverse != null) {
+                embedInverse.inverse(e);
+            }
+            System.arraycopy(e, 0, x, t * d, d);
+        }
+        for (int i = 0; i < blocks.length; i++) {
+            blocks[i].forward(x, n, row, i, config);
+        }
+        float[] h = Arrays.copyOfRange(x, (n - 1) * d, n * d);
+        rmsNorm(h, 0, d, outputNorm, config.eps());
+        float[] out = output.apply(h, 1);
+        row.position += n;
+        return out;
+    }
+
+    @Override
+    public void close() {
+        gguf.close();
+    }
+
+    @Override
+    public String toString() {
+        int linear = 0;
+        for (boolean r : config.recurrent()) {
+            linear += r ? 1 : 0;
+        }
+        return "Qwen35[" + config.layers() + " blocks (" + linear + " delta net), width " + config.embd() + ", "
+                + gguf.format("blk.0.ffn_down.weight") + "]";
+    }
+
+    // ---------------------------------------------------------------- loading
+
+    private static Config config(Gguf g) {
+        Map<String, Object> m = g.metadata();
+        String a = ARCHITECTURE + ".";
+        int all = num(m, a + "block_count");
+        int layers = all - (m.containsKey(a + "nextn_predict_layers") ? num(m, a + "nextn_predict_layers") : 0);
+        int embd = num(m, a + "embedding_length");
+        int heads = num(m, a + "attention.head_count");
+        int kvHeads = m.containsKey(a + "attention.head_count_kv") ? num(m, a + "attention.head_count_kv") : heads;
+        int headDim = m.containsKey(a + "attention.key_length") ? num(m, a + "attention.key_length") : embd / heads;
+        int ropeDim = m.containsKey(a + "rope.dimension_count") ? num(m, a + "rope.dimension_count") : headDim;
+        double base = m.containsKey(a + "rope.freq_base") ? ((Number) m.get(a + "rope.freq_base")).doubleValue() : 1e7;
+        float eps = ((Number) m.get(a + "attention.layer_norm_rms_epsilon")).floatValue();
+        int keyHeads = num(m, a + "ssm.group_count");
+        int keyDim = num(m, a + "ssm.state_size");
+        int valueHeads = num(m, a + "ssm.time_step_rank");
+        int valueDim = num(m, a + "ssm.inner_size") / valueHeads;
+        boolean[] recurrent = new boolean[layers];
+        Object listed = m.get(a + "attention.recurrent_layers");
+        if (listed instanceof List<?> list) {
+            for (int i = 0; i < layers; i++) {
+                Object v = list.get(i);
+                recurrent[i] = v instanceof Boolean bool ? bool : ((Number) v).intValue() != 0;
+            }
+        } else {
+            int interval = m.containsKey(a + "full_attention_interval") ? num(m, a + "full_attention_interval") : 4;
+            for (int i = 0; i < layers; i++) {
+                recurrent[i] = (i + 1) % interval != 0;
+            }
+        }
+        int vocab = g.shape("token_embd.weight").dim(0);
+        return new Config(layers, embd, num(m, a + "feed_forward_length"), heads, kvHeads, headDim, ropeDim, base, eps,
+                num(m, a + "ssm.conv_kernel"), keyHeads, keyDim, valueHeads, valueDim, recurrent, vocab);
+    }
+
+    private static int num(Map<String, Object> m, String key) {
+        Object v = m.get(key);
+        if (v instanceof List<?> list) {
+            v = list.get(0);   // per-layer arrays: dense models repeat one value
+        }
+        if (!(v instanceof Number num)) {
+            throw new IllegalArgumentException("missing " + key);
+        }
+        return num.intValue();
+    }
+
+    /** A weight as {@code [in, out]} on {@code device}: in place over the file on the CPU. */
+    private static Tensor weight(Gguf g, String name, Device device) {
+        if (device.equals(Device.cpu())) {
+            return g.blocks(name);
+        }
+        if (g.packable(name)) {
+            return g.packedTransposed(name, device);
+        }
+        return g.tensor(name, device, DType.FLOAT32).transpose();
+    }
+
+    private static float[] floats(Gguf g, String name) {
+        return g.tensor(name, Device.cpu(), DType.FLOAT32).toArray();
+    }
+
+    // ---------------------------------------------------------------- the Hadamard rotation
+
+    /**
+     * PrismML's folded rotation ({@code prism.hadamard.*}, llama.cpp's load_hparams_hadamard):
+     * a folded weight is {@code W D H}, the signs {@code D} and the normalized Sylvester
+     * Hadamard matrix {@code H} (in blocks along the input) folded in, so its input becomes
+     * {@code H (D x)}; a folded embedding table's rows come back as {@code D (H z)}.
+     */
+    private record Rotations(int block, Map<Integer, float[]> signs, Set<String> weights, Set<String> inverses,
+            boolean grouped, Config config) {
+
+        static Rotations of(Gguf g, Config c) {
+            Map<String, Object> m = g.metadata();
+            if (!m.containsKey("prism.hadamard.version")) {
+                return new Rotations(0, Map.of(), Set.of(), Set.of(), false, c);
+            }
+            int version = ((Number) m.get("prism.hadamard.version")).intValue();
+            if (version != 1 && version != 2) {
+                throw new IllegalArgumentException("unsupported prism.hadamard.version " + version);
+            }
+            String transform = String.valueOf(m.get("prism.hadamard.transform"));
+            if (!transform.equals("normalized-sylvester-walsh-hadamard")) {
+                throw new IllegalArgumentException("unsupported prism.hadamard.transform " + transform);
+            }
+            String axis = String.valueOf(m.get("prism.hadamard.axis"));
+            if (!axis.equals("input-last-dimension")) {
+                throw new IllegalArgumentException("unsupported prism.hadamard.axis " + axis);
+            }
+            int block = ((Number) m.get("prism.hadamard.block_size")).intValue();
+            Map<Integer, float[]> signs = new HashMap<>();
+            if ("explicit".equals(String.valueOf(m.get("prism.hadamard.sign_mode")))) {
+                List<?> widths = (List<?>) m.get("prism.hadamard.sign_widths");
+                List<?> values = (List<?>) m.get("prism.hadamard.sign_values");
+                int off = 0;
+                for (Object w : widths) {
+                    int width = ((Number) w).intValue();
+                    float[] s = new float[width];
+                    for (int i = 0; i < width; i++) {
+                        s[i] = ((Number) values.get(off + i)).floatValue();
+                    }
+                    signs.put(width, s);
+                    off += width;
+                }
+            }
+            Set<String> weights = new HashSet<>();
+            for (Object w : (List<?>) m.get("prism.hadamard.weight_names")) {
+                weights.add(String.valueOf(w));
+            }
+            Set<String> inverses = new HashSet<>();
+            if (m.get("prism.hadamard.inverse_weight_names") instanceof List<?> list) {
+                for (Object w : list) {
+                    inverses.add(String.valueOf(w));
+                }
+            }
+            if (Boolean.TRUE.equals(m.get("prism.hadamard.tied_output"))) {
+                weights.add("token_embd.weight");   // the tied output reads the latent embedding
+            }
+            boolean grouped = Boolean.TRUE.equals(m.get("prism.hadamard.gdn_v_grouped"));
+            return new Rotations(block, signs, weights, inverses, grouped, c);
+        }
+
+        /** The transform of a weight's input, or null if it has none. */
+        Hadamard forward(String name) {
+            if (!weights.contains(name)) {
+                return null;
+            }
+            return make(name);
+        }
+
+        /** The transform of a table's looked-up rows, or null if it has none. */
+        Hadamard inverse(String name) {
+            if (!inverses.contains(name)) {
+                return null;
+            }
+            return make(name);
+        }
+
+        private Hadamard make(String name) {
+            int width = name.equals("token_embd.weight") || name.equals("output.weight") ? config.embd() : -1;
+            return new Hadamard(block, width < 0 ? null : signs.get(width), signs, grouped && name.contains(".ssm_out."),
+                    config);
+        }
+    }
+
+    /** One weight's rotation; the signs are found by the input width when not known up front. */
+    private static final class Hadamard {
+        private final int block;
+        private final float[] fixedSigns;
+        private final Map<Integer, float[]> signs;
+        private final boolean permute;
+        private final Config config;
+
+        Hadamard(int block, float[] fixedSigns, Map<Integer, float[]> signs, boolean permute, Config config) {
+            this.block = block;
+            this.fixedSigns = fixedSigns;
+            this.signs = signs;
+            this.permute = permute;
+            this.config = config;
+        }
+
+        private float[] signs(int width) {
+            if (fixedSigns != null && fixedSigns.length == width) {
+                return fixedSigns;
+            }
+            if (signs.isEmpty()) {
+                return null;
+            }
+            float[] s = signs.get(width);
+            if (s == null) {
+                throw new IllegalStateException("prism.hadamard has no sign vector for width " + width);
+            }
+            return s;
+        }
+
+        /** {@code H (D P x)} for each of {@code rows} rows of {@code width}, in place. */
+        void forward(float[] x, int rows, int width) {
+            float[] s = signs(width);
+            for (int r = 0; r < rows; r++) {
+                int o = r * width;
+                if (permute) {
+                    tiledToGrouped(x, o, width);
+                }
+                if (s != null) {
+                    for (int i = 0; i < width; i++) {
+                        x[o + i] *= s[i];
+                    }
+                }
+                for (int b = 0; b < width; b += block) {
+                    wht(x, o + b, block);
+                }
+            }
+        }
+
+        /** {@code D (H z)} of one looked-up row, in place. */
+        void inverse(float[] z) {
+            for (int b = 0; b < z.length; b += block) {
+                wht(z, b, block);
+            }
+            float[] s = signs(z.length);
+            if (s != null) {
+                for (int i = 0; i < z.length; i++) {
+                    z[i] *= s[i];
+                }
+            }
+        }
+
+        /**
+         * The value heads of a delta net's output from llama.cpp's tiled order {@code [hd, nk,
+         * rep]} to the grouped order {@code [hd, rep, nk]} the rotation was folded in.
+         */
+        private void tiledToGrouped(float[] x, int o, int width) {
+            int nk = config.keyHeads();
+            int rep = config.valueHeads() / nk;
+            int hd = width / config.valueHeads();
+            float[] y = new float[width];
+            for (int c = 0; c < rep; c++) {
+                for (int b = 0; b < nk; b++) {
+                    System.arraycopy(x, o + hd * (b + nk * c), y, hd * (c + rep * b), hd);
+                }
+            }
+            System.arraycopy(y, 0, x, o, width);
+        }
+
+        /** The normalized Walsh-Hadamard transform (Sylvester order) of {@code x[o, o + n)}. */
+        static void wht(float[] x, int o, int n) {
+            for (int h = 1; h < n; h <<= 1) {
+                for (int i = 0; i < n; i += h << 1) {
+                    for (int j = i; j < i + h; j++) {
+                        float a = x[o + j];
+                        float b = x[o + j + h];
+                        x[o + j] = a + b;
+                        x[o + j + h] = a - b;
+                    }
+                }
+            }
+            float scale = (float) (1 / Math.sqrt(n));
+            for (int i = 0; i < n; i++) {
+                x[o + i] *= scale;
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------- products
+
+    /** A projection {@code x W}: {@code x} on the host, the product on the model's device. */
+    private record Proj(Tensor w, Hadamard rotation, int in, int out, Device device) {
+
+        static Proj of(Gguf g, String name, Device device, Rotations rot) {
+            Shape s = g.shape(name);
+            return new Proj(weight(g, name, device), rot.forward(name), s.dim(1), s.dim(0), device);
+        }
+
+        float[] apply(float[] x, int rows) {
+            float[] in = x;
+            if (rotation != null) {
+                in = x.clone();
+                rotation.forward(in, rows, this.in);
+            }
+            return Tensor.of(Shape.of(rows, this.in), in, device).matmul(w).toArray();
+        }
+    }
+
+    // ---------------------------------------------------------------- blocks
+
+    private record Block(float[] attnNorm, float[] postNorm, Proj gate, Proj up, Proj down, Attention attention,
+            DeltaNet delta) {
+
+        static Block load(Gguf g, Config c, int i, Device device, Rotations rot) {
+            String p = "blk." + i + ".";
+            Attention attention = null;
+            DeltaNet delta = null;
+            if (c.recurrent()[i]) {
+                delta = DeltaNet.load(g, c, p, device, rot);
+            } else {
+                attention = Attention.load(g, c, p, device, rot);
+            }
+            return new Block(floats(g, p + "attn_norm.weight"), floats(g, p + "post_attention_norm.weight"),
+                    Proj.of(g, p + "ffn_gate.weight", device, rot), Proj.of(g, p + "ffn_up.weight", device, rot),
+                    Proj.of(g, p + "ffn_down.weight", device, rot), attention, delta);
+        }
+
+        void forward(float[] x, int n, Row row, int layer, Config c) {
+            int d = c.embd();
+            float[] h = x.clone();
+            for (int t = 0; t < n; t++) {
+                rmsNorm(h, t * d, d, attnNorm, c.eps());
+            }
+            float[] y = delta != null ? delta.forward(h, n, row.delta(layer, c), c)
+                    : attention.forward(h, n, row.attention(layer), row.position, c);
+            for (int i = 0; i < x.length; i++) {
+                x[i] += y[i];
+            }
+            h = x.clone();
+            for (int t = 0; t < n; t++) {
+                rmsNorm(h, t * d, d, postNorm, c.eps());
+            }
+            float[] a = gate.apply(h, n);
+            float[] b = up.apply(h, n);
+            for (int i = 0; i < a.length; i++) {
+                a[i] = silu(a[i]) * b[i];
+            }
+            float[] f = down.apply(a, n);
+            for (int i = 0; i < x.length; i++) {
+                x[i] += f[i];
+            }
+        }
+    }
+
+    /** Full attention with an output gate: the query projection gives each head's query and gate. */
+    private record Attention(Proj q, Proj k, Proj v, Proj qkv, Proj o, float[] qNorm, float[] kNorm) {
+
+        static Attention load(Gguf g, Config c, String p, Device device, Rotations rot) {
+            Proj qkv = g.contains(p + "attn_q.weight") ? null : Proj.of(g, p + "attn_qkv.weight", device, rot);
+            return new Attention(qkv == null ? Proj.of(g, p + "attn_q.weight", device, rot) : null,
+                    qkv == null ? Proj.of(g, p + "attn_k.weight", device, rot) : null,
+                    qkv == null ? Proj.of(g, p + "attn_v.weight", device, rot) : null, qkv,
+                    Proj.of(g, p + "attn_output.weight", device, rot), floats(g, p + "attn_q_norm.weight"),
+                    floats(g, p + "attn_k_norm.weight"));
+        }
+
+        float[] forward(float[] h, int n, KvCache cache, int position, Config c) {
+            int hd = c.headDim();
+            int heads = c.heads();
+            int kvHeads = c.kvHeads();
+            int qw = 2 * heads * hd;
+            int kw = kvHeads * hd;
+            float[] qg;
+            float[] ks;
+            float[] vs;
+            if (qkv != null) {
+                float[] all = qkv.apply(h, n);
+                int w = qw + 2 * kw;
+                qg = new float[n * qw];
+                ks = new float[n * kw];
+                vs = new float[n * kw];
+                for (int t = 0; t < n; t++) {
+                    System.arraycopy(all, t * w, qg, t * qw, qw);
+                    System.arraycopy(all, t * w + qw, ks, t * kw, kw);
+                    System.arraycopy(all, t * w + qw + kw, vs, t * kw, kw);
+                }
+            } else {
+                qg = q.apply(h, n);
+                ks = k.apply(h, n);
+                vs = v.apply(h, n);
+            }
+            float[] out = new float[n * heads * hd];
+            float scale = (float) (1 / Math.sqrt(hd));
+            for (int t = 0; t < n; t++) {
+                int pos = position + t;
+                for (int j = 0; j < kvHeads; j++) {
+                    int o = t * kw + j * hd;
+                    rmsNorm(ks, o, hd, kNorm, c.eps());
+                    rope(ks, o, c, pos);
+                }
+                cache.append(ks, t * kw, vs, t * kw, kw);
+                int len = cache.length;
+                int group = heads / kvHeads;
+                int tt = t;
+                IntStream.range(0, heads).parallel().forEach(head -> {
+                    float[] qh = new float[hd];
+                    System.arraycopy(qg, tt * qw + head * 2 * hd, qh, 0, hd);
+                    rmsNorm(qh, 0, hd, qNorm, c.eps());
+                    rope(qh, 0, c, pos);
+                    int kvh = head / group;
+                    float[] s = new float[len];
+                    float max = Float.NEGATIVE_INFINITY;
+                    for (int p2 = 0; p2 < len; p2++) {
+                        float dot = 0;
+                        int ko = p2 * kw + kvh * hd;
+                        for (int i = 0; i < hd; i++) {
+                            dot += qh[i] * cache.keys[ko + i];
+                        }
+                        s[p2] = dot * scale;
+                        max = Math.max(max, s[p2]);
+                    }
+                    double sum = 0;
+                    for (int p2 = 0; p2 < len; p2++) {
+                        s[p2] = (float) Math.exp(s[p2] - max);
+                        sum += s[p2];
+                    }
+                    int oo = tt * heads * hd + head * hd;
+                    for (int p2 = 0; p2 < len; p2++) {
+                        float w = (float) (s[p2] / sum);
+                        int vo = p2 * kw + kvh * hd;
+                        for (int i = 0; i < hd; i++) {
+                            out[oo + i] += w * cache.values[vo + i];
+                        }
+                    }
+                    int go = tt * qw + head * 2 * hd + hd;
+                    for (int i = 0; i < hd; i++) {
+                        out[oo + i] *= sigmoid(qg[go + i]);
+                    }
+                });
+            }
+            return o.apply(out, n);
+        }
+    }
+
+    /** NEOX rotary positions on the first {@code ropeDim} values of a head (the halves pair up). */
+    private static void rope(float[] x, int o, Config c, int pos) {
+        int half = c.ropeDim() / 2;
+        for (int i = 0; i < half; i++) {
+            double theta = pos * Math.pow(c.ropeBase(), -2.0 * i / c.ropeDim());
+            float cos = (float) Math.cos(theta);
+            float sin = (float) Math.sin(theta);
+            float a = x[o + i];
+            float b = x[o + i + half];
+            x[o + i] = a * cos - b * sin;
+            x[o + i + half] = a * sin + b * cos;
+        }
+    }
+
+    /**
+     * A gated delta net (llama.cpp's build_layer_attn_linear and ggml_gated_delta_net): the
+     * query, key and value go through a causal depthwise convolution and SiLU; queries and keys
+     * are L2-normalized; each value head keeps a state {@code S} ({@code valueDim x keyDim}),
+     * per token decayed by {@code exp(g)}, corrected toward the value by {@code beta}, and read
+     * by the query; the output is RMS-normalized and gated by {@code silu(z)}.
+     */
+    private record DeltaNet(Proj qkv, Proj z, Proj beta, Proj alpha, Proj betaAlpha, float[] conv, float[] dtBias,
+            float[] a, float[] norm, Proj out) {
+
+        static DeltaNet load(Gguf g, Config c, String p, Device device, Rotations rot) {
+            // newer converters join [attn_qkv | attn_gate] and [ssm_beta | ssm_alpha] into one matrix each
+            boolean joinedQkvz = g.contains(p + "attn_qkv_gate.weight");
+            boolean joined = g.contains(p + "ssm_beta_alpha.weight");
+            return new DeltaNet(Proj.of(g, p + (joinedQkvz ? "attn_qkv_gate.weight" : "attn_qkv.weight"), device, rot),
+                    joinedQkvz ? null : Proj.of(g, p + "attn_gate.weight", device, rot),
+                    joined ? null : Proj.of(g, p + "ssm_beta.weight", device, rot),
+                    joined ? null : Proj.of(g, p + "ssm_alpha.weight", device, rot),
+                    joined ? Proj.of(g, p + "ssm_beta_alpha.weight", device, rot) : null,
+                    floats(g, p + "ssm_conv1d.weight"),
+                    floats(g, p + "ssm_dt.bias"), floats(g, p + "ssm_a"), floats(g, p + "ssm_norm.weight"),
+                    Proj.of(g, p + "ssm_out.weight", device, rot));
+        }
+
+        float[] forward(float[] h, int n, Recurrent state, Config c) {
+            int nk = c.keyHeads();
+            int dk = c.keyDim();
+            int nv = c.valueHeads();
+            int dv = c.valueDim();
+            int cd = c.convDim();
+            int kernel = c.convKernel();
+            float[] mixed;
+            float[] gate;
+            if (z == null) {
+                int vd = nv * dv;
+                float[] qkvz = qkv.apply(h, n);
+                mixed = new float[n * cd];
+                gate = new float[n * vd];
+                for (int t = 0; t < n; t++) {
+                    System.arraycopy(qkvz, t * (cd + vd), mixed, t * cd, cd);
+                    System.arraycopy(qkvz, t * (cd + vd) + cd, gate, t * vd, vd);
+                }
+            } else {
+                mixed = qkv.apply(h, n);
+                gate = z.apply(h, n);
+            }
+            float[] bs;
+            float[] as;
+            if (betaAlpha != null) {
+                float[] ba = betaAlpha.apply(h, n);
+                bs = new float[n * nv];
+                as = new float[n * nv];
+                for (int t = 0; t < n; t++) {
+                    System.arraycopy(ba, t * 2 * nv, bs, t * nv, nv);
+                    System.arraycopy(ba, t * 2 * nv + nv, as, t * nv, nv);
+                }
+            } else {
+                bs = beta.apply(h, n);
+                as = alpha.apply(h, n);
+            }
+            float[] out = new float[n * nv * dv];
+            float qScale = (float) (1 / Math.sqrt(dv));
+            float[] x = new float[cd];
+            for (int t = 0; t < n; t++) {
+                // the convolution over the last kernel - 1 inputs and this one, then SiLU
+                for (int ch = 0; ch < cd; ch++) {
+                    float s = conv[ch * kernel + kernel - 1] * mixed[t * cd + ch];
+                    for (int i = 0; i < kernel - 1; i++) {
+                        s += conv[ch * kernel + i] * state.conv[i * cd + ch];
+                    }
+                    x[ch] = silu(s);
+                }
+                System.arraycopy(state.conv, cd, state.conv, 0, (kernel - 2) * cd);
+                System.arraycopy(mixed, t * cd, state.conv, (kernel - 2) * cd, cd);
+                for (int j = 0; j < 2 * nk; j++) {
+                    l2Norm(x, j * dk, dk, c.eps());
+                }
+                int tt = t;
+                IntStream.range(0, nv).parallel().forEach(head -> {
+                    int kh = head % nk;   // llama.cpp's tiled order of the value heads
+                    int qo = kh * dk;
+                    int ko = nk * dk + kh * dk;
+                    int vo = 2 * nk * dk + head * dv;
+                    float b = sigmoid(bs[tt * nv + head]);
+                    float decay = (float) Math.exp(softplus(as[tt * nv + head] + dtBias[head]) * a[head]);
+                    float[] m = state.ssm;
+                    int so = head * dv * dk;
+                    int oo = tt * nv * dv + head * dv;
+                    for (int j = 0; j < dv; j++) {
+                        int r = so + j * dk;
+                        float dot = 0;
+                        for (int i = 0; i < dk; i++) {
+                            m[r + i] *= decay;
+                            dot += m[r + i] * x[ko + i];
+                        }
+                        float delta = (x[vo + j] - dot) * b;
+                        float read = 0;
+                        for (int i = 0; i < dk; i++) {
+                            m[r + i] += x[ko + i] * delta;
+                            read += m[r + i] * x[qo + i];
+                        }
+                        out[oo + j] = read * qScale;
+                    }
+                    rmsNorm(out, oo, dv, norm, c.eps());
+                    int zo = tt * nv * dv + head * dv;
+                    for (int j = 0; j < dv; j++) {
+                        out[oo + j] *= silu(gate[zo + j]);
+                    }
+                });
+            }
+            return this.out.apply(out, n);
+        }
+    }
+
+    // ---------------------------------------------------------------- state
+
+    private static final class KvCache {
+        float[] keys = new float[0];
+        float[] values = new float[0];
+        int length;
+
+        void append(float[] k, int ko, float[] v, int vo, int width) {
+            if ((length + 1) * width > keys.length) {
+                int grown = Math.max(16, length * 2) * width;
+                keys = Arrays.copyOf(keys, grown);
+                values = Arrays.copyOf(values, grown);
+            }
+            System.arraycopy(k, ko, keys, length * width, width);
+            System.arraycopy(v, vo, values, length * width, width);
+            length++;
+        }
+
+        KvCache copy() {
+            KvCache c = new KvCache();
+            c.keys = keys.clone();
+            c.values = values.clone();
+            c.length = length;
+            return c;
+        }
+    }
+
+    private static final class Recurrent {
+        final float[] conv;
+        final float[] ssm;
+
+        Recurrent(Config c) {
+            conv = new float[(c.convKernel() - 1) * c.convDim()];
+            ssm = new float[c.valueHeads() * c.valueDim() * c.keyDim()];
+        }
+
+        Recurrent(float[] conv, float[] ssm) {
+            this.conv = conv;
+            this.ssm = ssm;
+        }
+    }
+
+    /** One sequence's caches and recurrent states. */
+    private static final class Row {
+        final Object[] layers;
+        int position;
+        float[] lastLogits;
+
+        Row(int n) {
+            layers = new Object[n];
+        }
+
+        KvCache attention(int layer) {
+            if (layers[layer] == null) {
+                layers[layer] = new KvCache();
+            }
+            return (KvCache) layers[layer];
+        }
+
+        Recurrent delta(int layer, Config c) {
+            if (layers[layer] == null) {
+                layers[layer] = new Recurrent(c);
+            }
+            return (Recurrent) layers[layer];
+        }
+
+        Row copy() {
+            Row r = new Row(layers.length);
+            for (int i = 0; i < layers.length; i++) {
+                if (layers[i] instanceof KvCache k) {
+                    r.layers[i] = k.copy();
+                } else if (layers[i] instanceof Recurrent s) {
+                    r.layers[i] = new Recurrent(s.conv.clone(), s.ssm.clone());
+                }
+            }
+            r.position = position;
+            r.lastLogits = lastLogits;
+            return r;
+        }
+    }
+
+    private static final class Cache implements State {
+        final Row[] rows;
+        int length;
+
+        Cache(Config c, int batch) {
+            rows = new Row[batch];
+            for (int b = 0; b < batch; b++) {
+                rows[b] = new Row(c.layers());
+            }
+        }
+
+        private Cache(Row[] rows, int length) {
+            this.rows = rows;
+            this.length = length;
+        }
+
+        @Override
+        public int length() {
+            return length;
+        }
+
+        @Override
+        public State select(int[] which) {
+            Row[] r = new Row[which.length];
+            for (int i = 0; i < which.length; i++) {
+                r[i] = rows[which[i]].copy();
+            }
+            return new Cache(r, length);
+        }
+
+        @Override
+        public State fork() {
+            Row[] r = new Row[rows.length];
+            for (int i = 0; i < rows.length; i++) {
+                r[i] = rows[i].copy();
+            }
+            return new Cache(r, length);
+        }
+
+        @Override
+        public State truncate(int to) {
+            if (to == length) {
+                return this;
+            }
+            throw new UnsupportedOperationException("a delta net's state cannot go back");
+        }
+    }
+
+    // ---------------------------------------------------------------- arithmetic
+
+    private static void rmsNorm(float[] x, int o, int n, float[] w, float eps) {
+        double ss = 0;
+        for (int i = 0; i < n; i++) {
+            ss += (double) x[o + i] * x[o + i];
+        }
+        float r = (float) (1 / Math.sqrt(ss / n + eps));
+        for (int i = 0; i < n; i++) {
+            x[o + i] = x[o + i] * r * w[i];
+        }
+    }
+
+    /** {@code x / sqrt(sum x^2 + eps)}, as llama.cpp's build_gdn_l2_norm. */
+    private static void l2Norm(float[] x, int o, int n, float eps) {
+        double ss = 0;
+        for (int i = 0; i < n; i++) {
+            ss += (double) x[o + i] * x[o + i];
+        }
+        float r = (float) (1 / Math.sqrt(ss + eps));
+        for (int i = 0; i < n; i++) {
+            x[o + i] *= r;
+        }
+    }
+
+    private static float silu(float v) {
+        return v / (1 + (float) Math.exp(-v));
+    }
+
+    private static float sigmoid(float v) {
+        return 1 / (1 + (float) Math.exp(-v));
+    }
+
+    private static float softplus(float v) {
+        return v > 20 ? v : (float) Math.log1p(Math.exp(v));
+    }
+}

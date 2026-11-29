@@ -1,0 +1,86 @@
+package io.github.zzuegg.brainiac.llm;
+
+import static io.github.zzuegg.brainiac.llm.LlamaTest.resource;
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import io.github.zzuegg.brainiac.io.Gguf;
+import io.github.zzuegg.brainiac.tensor.Device;
+
+import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.nio.file.Files;
+import java.util.Arrays;
+
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
+
+/**
+ * Qwen3.5 against a tiny random model (qwen35/make_qwen35.py): transformers' logits for the
+ * GGUF llama.cpp's converter writes, and for a copy with PrismML's Hadamard rotation folded into
+ * every matrix. It covers three gated delta net layers with two value heads per key head, the
+ * gated attention layer with partial rotary positions, the joined qkv-gate and beta-alpha
+ * matrices and the tied output.
+ */
+class Qwen35Test {
+
+    static final Device DEVICE = LlamaTest.DEVICE;
+    static final int[] TOKENS = {3, 17, 42, 5, 9, 60, 1, 33, 33, 12};
+
+    static float[] expected() throws IOException {
+        byte[] b = Files.readAllBytes(resource("qwen35/logits.f32"));
+        float[] f = new float[b.length / 4];
+        ByteBuffer.wrap(b).order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer().get(f);
+        return f;
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"model.gguf", "hadamard.gguf"})
+    void stepByStepMatchesTransformers(String file) throws IOException {
+        float[] expected = expected();
+        try (Qwen35 model = Qwen35.load(resource("qwen35/" + file), DEVICE)) {
+            int v = model.vocabSize();
+            assertEquals(64, v);
+            float[] logits = model.nextAll(model.newState(1), new int[][] {TOKENS}).toArray();
+            assertArrayEquals(expected, logits, 2e-4f, file);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"model.gguf", "hadamard.gguf"})
+    void aWholePromptMatchesTransformers(String file) throws IOException {
+        float[] expected = expected();
+        try (Qwen35 model = Qwen35.load(resource("qwen35/" + file), DEVICE)) {
+            int v = model.vocabSize();
+            LanguageModel.State state = model.newState(1);
+            float[] last = model.next(state, new int[][] {Arrays.copyOf(TOKENS, 6)}, null).toArray();
+            assertArrayEquals(Arrays.copyOfRange(expected, 5 * v, 6 * v), last, 2e-4f, "prompt");
+            // the rest one at a time, from a copy of the state
+            LanguageModel.State copy = state.fork();
+            for (int t = 6; t < TOKENS.length; t++) {
+                float[] next = model.next(copy, new int[][] {{TOKENS[t]}}, null).toArray();
+                assertArrayEquals(Arrays.copyOfRange(expected, t * v, (t + 1) * v), next, 2e-4f, "token " + t);
+            }
+            assertEquals(6, state.length());
+            assertEquals(TOKENS.length, copy.length());
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"model.gguf", "hadamard.gguf"})
+    void readsTheConfiguration(String file) {
+        try (Gguf g = Gguf.open(resource("qwen35/" + file), true)) {
+            assertTrue(Qwen35.reads(g));
+        }
+        try (Qwen35 model = Qwen35.load(resource("qwen35/" + file), DEVICE)) {
+            Qwen35.Config c = model.config();
+            assertEquals(4, c.layers());
+            assertArrayEquals(new boolean[] {true, true, true, false}, c.recurrent());
+            assertEquals(4, c.ropeDim());
+            assertEquals(2, c.keyHeads());
+            assertEquals(4, c.valueHeads());
+        }
+    }
+}
