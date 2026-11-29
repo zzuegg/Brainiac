@@ -72,6 +72,32 @@ class Qwen35Test {
     }
 
     @ParameterizedTest
+    @ValueSource(strings = {"qwen35/model.gguf", "qwen35moe/model.gguf"})
+    void scoresContinuationsFromACopiedState(String file) throws IOException {
+        float[] expected = expected(file);
+        try (Qwen35 model = Qwen35.load(resource(file), DEVICE)) {
+            int v = model.vocabSize();
+            int[] context = Arrays.copyOf(TOKENS, 4);
+            int[] rest = Arrays.copyOfRange(TOKENS, 4, TOKENS.length);
+            double[][] lp = Evaluation.continuationLogProbs(model, context, rest, new int[] {TOKENS[4]});
+            for (int t = 0; t < rest.length; t++) {
+                // transformers' log-softmax after token 3 + t
+                int row = (3 + t) * v;
+                double max = Double.NEGATIVE_INFINITY;
+                for (int i = 0; i < v; i++) {
+                    max = Math.max(max, expected[row + i]);
+                }
+                double sum = 0;
+                for (int i = 0; i < v; i++) {
+                    sum += Math.exp(expected[row + i] - max);
+                }
+                assertEquals(expected[row + rest[t]] - max - Math.log(sum), lp[0][t], 1e-3, "token " + t);
+            }
+            assertEquals(lp[0][0], lp[1][0], 1e-6);
+        }
+    }
+
+    @ParameterizedTest
     @ValueSource(strings = {"qwen35/model.gguf", "qwen35/hadamard.gguf", "qwen35moe/model.gguf",
         "qwen35moe/hadamard.gguf"})
     void readsTheConfiguration(String file) {

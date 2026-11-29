@@ -119,13 +119,14 @@ public final class Benchmark {
                 throw new IllegalArgumentException("not a multiple-choice question: " + e.question);
             }
             String context = prefix + prompt(e);
+            double[] lls = logLikelihoods(generator, context, e.choices);
             int best = -1;
             int bestNorm = -1;
             double bestScore = Double.NEGATIVE_INFINITY;
             double bestNormScore = Double.NEGATIVE_INFINITY;
             for (int c = 0; c < e.choices.size(); c++) {
                 String cont = " " + e.choices.get(c);
-                double ll = logLikelihood(generator, context, cont);
+                double ll = lls[c];
                 double norm = ll / Math.max(1, cont.getBytes(StandardCharsets.UTF_8).length);
                 if (ll > bestScore) {
                     bestScore = ll;
@@ -194,6 +195,47 @@ public final class Benchmark {
      * the context's tokens being the longest prefix it shares with the context alone, so that a
      * token spanning the boundary counts towards the continuation.
      */
+    /**
+     * {@link #logLikelihood} of {@code " " + choice} for each choice, the context the choices
+     * share read once: each choice is scored from the end of its own context tokens, as alone.
+     */
+    static double[] logLikelihoods(Generator generator, String context, List<String> choices) {
+        int[] ctx = generator.encode(context);
+        int[][] whole = new int[choices.size()][];
+        int[] own = new int[choices.size()];
+        int shared = Integer.MAX_VALUE;
+        for (int c = 0; c < whole.length; c++) {
+            whole[c] = generator.encode(context + " " + choices.get(c));
+            int n = 0;
+            while (n < ctx.length && n < whole[c].length - 1 && ctx[n] == whole[c][n]) {
+                n++;
+            }
+            own[c] = Math.max(1, n);
+            shared = Math.min(shared, own[c]);
+        }
+        int[] start = java.util.Arrays.copyOf(whole[0], shared);
+        int[][] conts = new int[whole.length][];
+        for (int c = 0; c < whole.length; c++) {
+            if (!java.util.Arrays.equals(start, java.util.Arrays.copyOf(whole[c], shared))) {
+                // no context in common (an empty one): each choice alone
+                double[] alone = new double[choices.size()];
+                for (int d = 0; d < alone.length; d++) {
+                    alone[d] = logLikelihood(generator, context, " " + choices.get(d));
+                }
+                return alone;
+            }
+            conts[c] = java.util.Arrays.copyOfRange(whole[c], shared, whole[c].length);
+        }
+        double[][] lp = Evaluation.continuationLogProbs(generator.model(), start, conts);
+        double[] out = new double[whole.length];
+        for (int c = 0; c < whole.length; c++) {
+            for (int t = own[c] - shared; t < lp[c].length; t++) {
+                out[c] += lp[c][t];
+            }
+        }
+        return out;
+    }
+
     static double logLikelihood(Generator generator, String context, String continuation) {
         int[] whole = generator.encode(context + continuation);
         int[] ctx = generator.encode(context);

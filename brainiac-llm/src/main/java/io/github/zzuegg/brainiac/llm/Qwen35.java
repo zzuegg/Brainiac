@@ -191,8 +191,39 @@ public final class Qwen35 implements LanguageModel, AutoCloseable {
         return Tensor.of(Shape.of(tokens.length, config.vocab()), logits, device);
     }
 
+    /**
+     * As {@link #next} without padding, but with the logits after every new token: {@code
+     * [batch, steps, vocab]}, from one pass over the prompt (as scoring a text needs).
+     */
+    @Override
+    public Tensor nextAll(State state, int[][] tokens) {
+        Cache cache = (Cache) state;
+        if (tokens.length != cache.rows.length) {
+            throw new IllegalArgumentException(tokens.length + " sequences for a state of " + cache.rows.length);
+        }
+        int steps = tokens[0].length;
+        int v = config.vocab();
+        float[] logits = new float[tokens.length * steps * v];
+        for (int b = 0; b < tokens.length; b++) {
+            Row row = cache.rows[b];
+            for (int from = 0; from < steps; from += CHUNK) {
+                int[] ids = Arrays.copyOfRange(tokens[b], from, Math.min(steps, from + CHUNK));
+                float[] all = forward(row, ids, true);
+                System.arraycopy(all, 0, logits, (b * steps + from) * v, all.length);
+                row.lastLogits = Arrays.copyOfRange(all, all.length - v, all.length);
+            }
+        }
+        cache.length += steps;
+        return Tensor.of(Shape.of(tokens.length, steps, v), logits, device);
+    }
+
     /** Reads {@code ids} after what {@code row} read; returns the logits after the last. */
     private float[] forward(Row row, int[] ids) {
+        return forward(row, ids, false);
+    }
+
+    /** Reads {@code ids} after what {@code row} read; the logits after the last, or after each. */
+    private float[] forward(Row row, int[] ids, boolean each) {
         int n = ids.length;
         int d = config.embd();
         float[] x = new float[n * d];
@@ -207,9 +238,12 @@ public final class Qwen35 implements LanguageModel, AutoCloseable {
         for (int i = 0; i < blocks.length; i++) {
             blocks[i].forward(x, n, row, i, config);
         }
-        float[] h = Arrays.copyOfRange(x, (n - 1) * d, n * d);
-        rmsNorm(h, 0, d, outputNorm, config.eps());
-        float[] out = output.apply(h, 1);
+        int rows = each ? n : 1;
+        float[] h = Arrays.copyOfRange(x, (n - rows) * d, n * d);
+        for (int t = 0; t < rows; t++) {
+            rmsNorm(h, t * d, d, outputNorm, config.eps());
+        }
+        float[] out = output.apply(h, rows);
         row.position += n;
         return out;
     }

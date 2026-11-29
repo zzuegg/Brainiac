@@ -1,0 +1,242 @@
+package io.github.zzuegg.brainiac.examples;
+
+import io.github.zzuegg.brainiac.io.PretrainedTokenizer;
+import io.github.zzuegg.brainiac.llm.Benchmark;
+import io.github.zzuegg.brainiac.llm.Generator;
+import io.github.zzuegg.brainiac.llm.LanguageModel;
+import io.github.zzuegg.brainiac.llm.Llama;
+import io.github.zzuegg.brainiac.llm.Qwen35;
+import io.github.zzuegg.brainiac.tensor.DType;
+import io.github.zzuegg.brainiac.tensor.Device;
+
+import java.io.IOException;
+import java.io.UncheckedIOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
+import java.util.Locale;
+import java.util.Random;
+import java.util.function.Function;
+
+/**
+ * Measures a language model's speed and knowledge from the command line, in numbers that
+ * line up with llama.cpp's tools:
+ *
+ * <pre>
+ * llmbench model.gguf speed [--pp 512] [--tg 128] [--reps 3] [--threads N]
+ * llmbench model.gguf knowledge [--mmlu mmlu.jsonl] [--arc arc.jsonl] [--hellaswag hs.jsonl]
+ *                               [--limit 300] [--ppl wiki.test.raw] [--ctx 512] [--chunks 40]
+ * </pre>
+ *
+ * <p>{@code speed} is llama-bench's {@code pp} (one prompt of random tokens, read at once)
+ * and {@code tg} (tokens generated one at a time after a one-token prompt), each repeated
+ * after a warm-up, as the mean and standard deviation of tokens per second.
+ *
+ * <p>{@code knowledge} scores multiple-choice benchmarks zero-shot by the log-likelihood of
+ * each answer ({@link Benchmark#multipleChoice}, as lm-evaluation-harness does) on a fixed
+ * random sample of {@code --limit} questions, and perplexity as llama-perplexity computes it:
+ * the text in windows of {@code --ctx} tokens, each scoring the tokens in its second half.
+ */
+public final class LlmBenchExample {
+
+    private LlmBenchExample() {
+    }
+
+    /**
+     * Runs the benchmark.
+     *
+     * @param args the model, {@code speed} or {@code knowledge}, then options
+     */
+    public static void main(String[] args) {
+        if (args.length < 2) {
+            System.out.println("Usage: llmbench <model dir or .gguf> speed|knowledge [options]; see the class docs");
+            return;
+        }
+        Path path = Path.of(args[0]);
+        String what = args[1];
+        String deviceName = "cpu";
+        int[] pp = {512};
+        int tg = 128;
+        int reps = 3;
+        int limit = 300;
+        int ctx = 512;
+        int chunks = 40;
+        List<String[]> sets = new ArrayList<>();
+        Path ppl = null;
+        for (int i = 2; i < args.length; i++) {
+            switch (args[i]) {
+                case "--device" -> deviceName = args[++i];
+                case "--threads" -> System.setProperty("brainiac.cpu.threads", args[++i]);
+                case "--pp" -> pp = java.util.Arrays.stream(args[++i].split(",")).mapToInt(Integer::parseInt).toArray();
+                case "--tg" -> tg = Integer.parseInt(args[++i]);
+                case "--reps" -> reps = Integer.parseInt(args[++i]);
+                case "--limit" -> limit = Integer.parseInt(args[++i]);
+                case "--mmlu", "--arc", "--hellaswag" -> sets.add(new String[] {args[i].substring(2), args[++i]});
+                case "--ppl" -> ppl = Path.of(args[++i]);
+                case "--ctx" -> ctx = Integer.parseInt(args[++i]);
+                case "--chunks" -> chunks = Integer.parseInt(args[++i]);
+                default -> throw new IllegalArgumentException("unknown option " + args[i]);
+            }
+        }
+        String want = deviceName.toLowerCase(Locale.ROOT);
+        Device device = want.equals("cpu") ? Device.cpu() : Device.available().stream()
+                .filter(d -> d.name().toLowerCase(Locale.ROOT).contains(want)).findFirst()
+                .orElseThrow(() -> new IllegalArgumentException("no device matches " + want));
+        long start = System.nanoTime();
+        LanguageModel model = Qwen35.reads(path) ? Qwen35.load(path, device)
+                : Llama.load(path, device, device.kind() == Device.Kind.GPU ? DType.FLOAT16 : DType.FLOAT32);
+        System.out.printf(Locale.ROOT, "%s on %s, %d threads, loaded in %.1f s%n", model, device,
+                Integer.getInteger("brainiac.cpu.threads", Runtime.getRuntime().availableProcessors()),
+                (System.nanoTime() - start) / 1e9);
+        switch (what) {
+            case "speed" -> speed(model, pp, tg, reps);
+            case "knowledge" -> knowledge(model, path, sets, limit, ppl, ctx, chunks);
+            default -> throw new IllegalArgumentException("speed or knowledge, not " + what);
+        }
+    }
+
+    // ---------------------------------------------------------------- speed
+
+    private static void speed(LanguageModel model, int[] pp, int tg, int reps) {
+        Random random = new Random(1);
+        int vocab = model.vocabSize();
+        // warm-up: the JIT compiler and the kernels' first allocations
+        prompt(model, randomTokens(random, vocab, 64));
+        generate(model, randomTokens(random, vocab, 1)[0], 8);
+        System.out.println("| test   |           t/s     |");
+        System.out.println("| ------ | ------------------ |");
+        for (int n : pp) {
+            double[] rates = new double[reps];
+            for (int r = 0; r < reps; r++) {
+                rates[r] = n / prompt(model, randomTokens(random, vocab, n));
+            }
+            row("pp" + n, rates);
+        }
+        double[] rates = new double[reps];
+        for (int r = 0; r < reps; r++) {
+            rates[r] = tg / generate(model, randomTokens(random, vocab, 1)[0], tg);
+        }
+        row("tg" + tg, rates);
+    }
+
+    /** Seconds to read a prompt at once. */
+    private static double prompt(LanguageModel model, int[] ids) {
+        LanguageModel.State state = model.newState(1);
+        long t0 = System.nanoTime();
+        model.next(state, new int[][] {ids}, null).toArray();
+        return (System.nanoTime() - t0) / 1e9;
+    }
+
+    /** Seconds to generate {@code n} tokens one at a time after a one-token prompt, greedily. */
+    private static double generate(LanguageModel model, int first, int n) {
+        LanguageModel.State state = model.newState(1);
+        float[] logits = model.next(state, new int[][] {{first}}, null).toArray();
+        long t0 = System.nanoTime();
+        for (int i = 0; i < n; i++) {
+            logits = model.next(state, new int[][] {{argmax(logits)}}, null).toArray();
+        }
+        return (System.nanoTime() - t0) / 1e9;
+    }
+
+    private static int[] randomTokens(Random random, int vocab, int n) {
+        int[] ids = new int[n];
+        for (int i = 0; i < n; i++) {
+            ids[i] = random.nextInt(Math.min(vocab, 100_000));   // ordinary tokens, not the special ones at the end
+        }
+        return ids;
+    }
+
+    private static void row(String test, double[] rates) {
+        double mean = 0;
+        for (double r : rates) {
+            mean += r;
+        }
+        mean /= rates.length;
+        double var = 0;
+        for (double r : rates) {
+            var += (r - mean) * (r - mean);
+        }
+        double sd = rates.length > 1 ? Math.sqrt(var / (rates.length - 1)) : 0;
+        System.out.printf(Locale.ROOT, "| %-6s | %8.2f +- %6.2f |%n", test, mean, sd);
+    }
+
+    private static int argmax(float[] x) {
+        int best = 0;
+        for (int i = 1; i < x.length; i++) {
+            if (x[i] > x[best]) {
+                best = i;
+            }
+        }
+        return best;
+    }
+
+    // ---------------------------------------------------------------- knowledge
+
+    private static void knowledge(LanguageModel model, Path path, List<String[]> sets, int limit, Path ppl, int ctx,
+            int chunks) {
+        PretrainedTokenizer tok = PretrainedTokenizer.load(path);
+        Generator generator = new Generator(model, tok);
+        for (String[] set : sets) {
+            Function<java.util.Map<String, Object>, Benchmark.Example> reader = switch (set[0]) {
+                case "mmlu" -> Benchmark::mmlu;
+                case "arc" -> Benchmark::arc;
+                default -> Benchmark::hellaswag;
+            };
+            List<Benchmark.Example> all;
+            try {
+                all = new ArrayList<>(Benchmark.load(Path.of(set[1]), reader));
+            } catch (IOException e) {
+                throw new UncheckedIOException(e);
+            }
+            Collections.shuffle(all, new Random(1234));
+            List<Benchmark.Example> sample = all.subList(0, Math.min(limit, all.size()));
+            long t0 = System.nanoTime();
+            Benchmark.Result r = Benchmark.multipleChoice(generator, sample, List.of());
+            System.out.printf(Locale.ROOT,
+                    "%-10s acc %.1f%% +- %.1f, acc_norm %.1f%% +- %.1f (%d of %d questions, %.0f s)%n", set[0], 100 * r.accuracy(), 100 * r.stderr(), 100 * r.normalizedAccuracy(),
+                    100 * r.normalizedStderr(), r.total(), all.size(), (System.nanoTime() - t0) / 1e9);
+        }
+        if (ppl != null) {
+            perplexity(model, tok, ppl, ctx, chunks);
+        }
+    }
+
+    /** As llama-perplexity: windows of {@code ctx} tokens, each scoring its second half. */
+    private static void perplexity(LanguageModel model, PretrainedTokenizer tok, Path file, int ctx, int chunks) {
+        String text;
+        try {
+            text = Files.readString(file, StandardCharsets.UTF_8);
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
+        int[] tokens = tok.encode(text, false);
+        int vocab = model.vocabSize();
+        int windows = Math.min(chunks, tokens.length / ctx);
+        double nll = 0;
+        long count = 0;
+        long t0 = System.nanoTime();
+        for (int w = 0; w < windows; w++) {
+            int[] part = java.util.Arrays.copyOfRange(tokens, w * ctx, (w + 1) * ctx);
+            float[] logits = model.nextAll(model.newState(1), new int[][] {part}).to(DType.FLOAT32).toArray();
+            for (int t = ctx / 2; t < ctx - 1; t++) {
+                int row = t * vocab;   // the logits after token t predict token t + 1
+                double max = Double.NEGATIVE_INFINITY;
+                for (int v = 0; v < vocab; v++) {
+                    max = Math.max(max, logits[row + v]);
+                }
+                double sum = 0;
+                for (int v = 0; v < vocab; v++) {
+                    sum += Math.exp(logits[row + v] - max);
+                }
+                nll -= logits[row + part[t + 1]] - max - Math.log(sum);
+                count++;
+            }
+            System.out.printf(Locale.ROOT, "[%d]%.4f ", w + 1, Math.exp(nll / count));
+        }
+        System.out.printf(Locale.ROOT, "%nperplexity %.4f over %d windows of %d tokens (%d scored, %.0f s)%n",
+                Math.exp(nll / count), windows, ctx, count, (System.nanoTime() - t0) / 1e9);
+    }
+}

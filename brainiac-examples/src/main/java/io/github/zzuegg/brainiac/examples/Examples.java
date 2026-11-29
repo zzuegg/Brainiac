@@ -34,6 +34,7 @@ public final class Examples {
             case "bench" -> BenchmarkExample.main(java.util.Arrays.copyOfRange(args, 1, args.length));
             case "evolve" -> EvolveExample.main(java.util.Arrays.copyOfRange(args, 1, args.length));
             case "chat" -> ChatExample.main(java.util.Arrays.copyOfRange(args, 1, args.length));
+            case "llmbench" -> LlmBenchExample.main(java.util.Arrays.copyOfRange(args, 1, args.length));
             case "image" -> ImageExample.main(java.util.Arrays.copyOfRange(args, 1, args.length));
             case "video" -> VideoExample.main(java.util.Arrays.copyOfRange(args, 1, args.length));
             case "wanprobe" -> WanProbeExample.main(java.util.Arrays.copyOfRange(args, 1, args.length));
@@ -53,6 +54,9 @@ public final class Examples {
                               [--generations G] [--mutate connections,neurons,activations,...]
                       chat    chat with a model downloaded from Hugging Face: chat <model dir or .gguf>
                               [--prompt text] [--device vulkan] [--dtype f16] [--max N] [--temperature T]
+                      llmbench  a language model's speed and knowledge: llmbench <model dir or .gguf> speed
+                              [--pp 512] [--tg 128] [--threads N], or knowledge [--mmlu|--arc|--hellaswag file.jsonl]
+                              [--limit 300] [--ppl wiki.test.raw] [--ctx 512] [--chunks 40]
                       image   generate images with Stable Diffusion: image <diffusers folder or .safetensors> <prompt>
                               [--size WxH] [--steps N] [--seed S] [--count N] [--negative text]
                       video   generate a short video with Wan: video <model folder> <prompt>
