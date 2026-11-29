@@ -597,9 +597,17 @@ public final class Qwen35 implements LanguageModel, AutoCloseable {
     }
 
     private static float[] swiglu(float[] gate, float[] up) {
-        for (int i = 0; i < gate.length; i++) {
-            gate[i] = silu(gate[i]) * up[i];
+        if (gate.length < 1 << 16) {
+            for (int i = 0; i < gate.length; i++) {
+                gate[i] = silu(gate[i]) * up[i];
+            }
+            return gate;
         }
+        IntStream.range(0, Math.ceilDiv(gate.length, 1 << 14)).parallel().forEach(p -> {
+            for (int i = p << 14; i < Math.min(gate.length, (p + 1) << 14); i++) {
+                gate[i] = silu(gate[i]) * up[i];
+            }
+        });
         return gate;
     }
 
@@ -786,53 +794,59 @@ public final class Qwen35 implements LanguageModel, AutoCloseable {
             }
             float[] out = new float[n * heads * hd];
             float scale = (float) (1 / Math.sqrt(hd));
+            int base = cache.length;
             for (int t = 0; t < n; t++) {
-                int pos = position + t;
                 for (int j = 0; j < kvHeads; j++) {
                     int o = t * kw + j * hd;
                     rmsNorm(ks, o, hd, kNorm, c.eps());
-                    rope(ks, o, c, pos);
+                    rope(ks, o, c, position + t);
                 }
                 cache.append(ks, t * kw, vs, t * kw, kw);
-                int len = cache.length;
-                int group = heads / kvHeads;
-                int tt = t;
-                IntStream.range(0, heads).parallel().forEach(head -> {
-                    float[] qh = new float[hd];
-                    System.arraycopy(qg, tt * qw + head * 2 * hd, qh, 0, hd);
-                    rmsNorm(qh, 0, hd, qNorm, c.eps());
-                    rope(qh, 0, c, pos);
-                    int kvh = head / group;
-                    float[] s = new float[len];
-                    float max = Float.NEGATIVE_INFINITY;
-                    for (int p2 = 0; p2 < len; p2++) {
-                        float dot = 0;
-                        int ko = p2 * kw + kvh * hd;
-                        for (int i = 0; i < hd; i++) {
-                            dot += qh[i] * cache.keys[ko + i];
-                        }
-                        s[p2] = dot * scale;
-                        max = Math.max(max, s[p2]);
-                    }
-                    double sum = 0;
-                    for (int p2 = 0; p2 < len; p2++) {
-                        s[p2] = (float) Math.exp(s[p2] - max);
-                        sum += s[p2];
-                    }
-                    int oo = tt * heads * hd + head * hd;
-                    for (int p2 = 0; p2 < len; p2++) {
-                        float w = (float) (s[p2] / sum);
-                        int vo = p2 * kw + kvh * hd;
-                        for (int i = 0; i < hd; i++) {
-                            out[oo + i] += w * cache.values[vo + i];
-                        }
-                    }
-                    int go = tt * qw + head * 2 * hd + hd;
-                    for (int i = 0; i < hd; i++) {
-                        out[oo + i] *= sigmoid(qg[go + i]);
-                    }
-                });
             }
+            int group = heads / kvHeads;
+            float[] keys = cache.keys;
+            float[] values = cache.values;
+            // every token's heads at once, each seeing the cache up to its own position: one
+            // hand-off to the pool per layer rather than one per token
+            IntStream.range(0, n * heads).parallel().forEach(th -> {
+                int tt = th / heads;
+                int head = th % heads;
+                int pos = position + tt;
+                int len = base + tt + 1;
+                float[] qh = new float[hd];
+                System.arraycopy(qg, tt * qw + head * 2 * hd, qh, 0, hd);
+                rmsNorm(qh, 0, hd, qNorm, c.eps());
+                rope(qh, 0, c, pos);
+                int kvh = head / group;
+                float[] s = new float[len];
+                float max = Float.NEGATIVE_INFINITY;
+                for (int p2 = 0; p2 < len; p2++) {
+                    float dot = 0;
+                    int ko = p2 * kw + kvh * hd;
+                    for (int i = 0; i < hd; i++) {
+                        dot += qh[i] * keys[ko + i];
+                    }
+                    s[p2] = dot * scale;
+                    max = Math.max(max, s[p2]);
+                }
+                double sum = 0;
+                for (int p2 = 0; p2 < len; p2++) {
+                    s[p2] = (float) Math.exp(s[p2] - max);
+                    sum += s[p2];
+                }
+                int oo = tt * heads * hd + head * hd;
+                for (int p2 = 0; p2 < len; p2++) {
+                    float w = (float) (s[p2] / sum);
+                    int vo = p2 * kw + kvh * hd;
+                    for (int i = 0; i < hd; i++) {
+                        out[oo + i] += w * values[vo + i];
+                    }
+                }
+                int go = tt * qw + head * 2 * hd + hd;
+                for (int i = 0; i < hd; i++) {
+                    out[oo + i] *= sigmoid(qg[go + i]);
+                }
+            });
             return o.apply(out, n);
         }
     }
@@ -913,54 +927,68 @@ public final class Qwen35 implements LanguageModel, AutoCloseable {
             }
             float[] out = new float[n * nv * dv];
             float qScale = (float) (1 / Math.sqrt(dv));
-            float[] x = new float[cd];
-            for (int t = 0; t < n; t++) {
-                // the convolution over the last kernel - 1 inputs and this one, then SiLU
-                for (int ch = 0; ch < cd; ch++) {
-                    float s = conv[ch * kernel + kernel - 1] * mixed[t * cd + ch];
+            // the convolution over the last kernel - 1 inputs and each one, then SiLU: every
+            // channel on its own, all tokens at once
+            float[] xs = new float[n * cd];
+            float[] conv0 = state.conv;
+            IntStream.range(0, Math.ceilDiv(cd, 64)).parallel().forEach(block -> {
+                float[] window = new float[kernel];
+                for (int ch = 64 * block; ch < Math.min(cd, 64 * block + 64); ch++) {
                     for (int i = 0; i < kernel - 1; i++) {
-                        s += conv[ch * kernel + i] * state.conv[i * cd + ch];
+                        window[i] = conv0[i * cd + ch];
                     }
-                    x[ch] = silu(s);
+                    for (int t = 0; t < n; t++) {
+                        window[kernel - 1] = mixed[t * cd + ch];
+                        float sum = conv[ch * kernel + kernel - 1] * window[kernel - 1];
+                        for (int i = 0; i < kernel - 1; i++) {
+                            sum += conv[ch * kernel + i] * window[i];
+                        }
+                        xs[t * cd + ch] = silu(sum);
+                        System.arraycopy(window, 1, window, 0, kernel - 1);
+                    }
+                    for (int i = 0; i < kernel - 1; i++) {
+                        conv0[i * cd + ch] = window[i];
+                    }
                 }
-                System.arraycopy(state.conv, cd, state.conv, 0, (kernel - 2) * cd);
-                System.arraycopy(mixed, t * cd, state.conv, (kernel - 2) * cd, cd);
+            });
+            IntStream.range(0, n).parallel().forEach(t -> {
                 for (int j = 0; j < 2 * nk; j++) {
-                    l2Norm(x, j * dk, dk, c.eps());
+                    l2Norm(xs, t * cd + j * dk, dk, c.eps());
                 }
-                int tt = t;
-                IntStream.range(0, nv).parallel().forEach(head -> {
-                    int kh = head % nk;   // llama.cpp's tiled order of the value heads
-                    int qo = kh * dk;
-                    int ko = nk * dk + kh * dk;
-                    int vo = 2 * nk * dk + head * dv;
+            });
+            // each value head's state through every token in turn: one hand-off per layer
+            IntStream.range(0, nv).parallel().forEach(head -> {
+                int kh = head % nk;   // llama.cpp's tiled order of the value heads
+                float[] m = state.ssm;
+                int so = head * dv * dk;
+                for (int tt = 0; tt < n; tt++) {
+                    int qo = tt * cd + kh * dk;
+                    int ko = tt * cd + nk * dk + kh * dk;
+                    int vo = tt * cd + 2 * nk * dk + head * dv;
                     float b = sigmoid(bs[tt * nv + head]);
                     float decay = (float) Math.exp(softplus(as[tt * nv + head] + dtBias[head]) * a[head]);
-                    float[] m = state.ssm;
-                    int so = head * dv * dk;
                     int oo = tt * nv * dv + head * dv;
                     for (int j = 0; j < dv; j++) {
                         int r = so + j * dk;
                         float dot = 0;
                         for (int i = 0; i < dk; i++) {
                             m[r + i] *= decay;
-                            dot += m[r + i] * x[ko + i];
+                            dot += m[r + i] * xs[ko + i];
                         }
-                        float delta = (x[vo + j] - dot) * b;
+                        float delta = (xs[vo + j] - dot) * b;
                         float read = 0;
                         for (int i = 0; i < dk; i++) {
-                            m[r + i] += x[ko + i] * delta;
-                            read += m[r + i] * x[qo + i];
+                            m[r + i] += xs[ko + i] * delta;
+                            read += m[r + i] * xs[qo + i];
                         }
                         out[oo + j] = read * qScale;
                     }
                     rmsNorm(out, oo, dv, norm, c.eps());
-                    int zo = tt * nv * dv + head * dv;
                     for (int j = 0; j < dv; j++) {
-                        out[oo + j] *= silu(gate[zo + j]);
+                        out[oo + j] *= silu(gate[oo + j]);
                     }
-                });
-            }
+                }
+            });
             return this.out.apply(out, n);
         }
     }
