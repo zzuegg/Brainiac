@@ -165,7 +165,19 @@ public final class GgmlBlocks implements PackedStorage {
      */
     public void decodeRow(int row, float[] dst) {
         Objects.checkIndex(row, out);
-        decoder.decode(data.asSlice(row * rowBytes, rowBytes), in, dst, 0);
+        decodeRow(row, dst, 0);
+    }
+
+    /**
+     * Decodes stored row {@code row} into {@code dst} from {@code at}.
+     *
+     * @param row the output, 0 to {@link #cols()}
+     * @param dst at least {@code at +} {@link #rows()} floats
+     * @param at where in {@code dst} the row starts
+     */
+    public void decodeRow(int row, float[] dst, int at) {
+        Objects.checkIndex(row, out);
+        decoder.decode(data.asSlice(row * rowBytes, rowBytes), in, dst, at);
     }
 
     /**

@@ -153,8 +153,8 @@ class GgufTest {
             assertEquals(g.raw(name).byteSize(), blocks.bytes(), "takes the file's bytes");
             assertEquals(dense.transpose().shape(), blocks.shape(), format);
             assertArrayEquals(dense.transpose().toArray(), blocks.unpacked().toArray(), 1e-6f, format);
-            // row by row (few left rows) and unpacked first (many)
-            for (int rows : new int[] {1, 3, 70}) {
+            // row by row (few left rows), decoded in chunks (some) and unpacked first (many)
+            for (int rows : new int[] {1, 3, 13, 70}) {
                 Tensor x = Tensor.uniform(Shape.of(rows, blocks.shape().dim(0)), -1, 1,
                         new java.util.SplittableRandom(rows));
                 float[] expected = x.matmul(dense.transpose()).toArray();

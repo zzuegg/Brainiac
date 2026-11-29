@@ -12,6 +12,9 @@ final class BlockKernels {
     /** Left rows up to which the formats the SIMD kernels read are multiplied from the blocks for each row. */
     private static final int FUSED_ROWS = 4;
 
+    /** Left rows from which decoded rows are multiplied in register tiles ({@code VectorBlockKernels.tiles}). */
+    private static final int TILED_ROWS = 8;
+
     /** Outputs per parallel task. */
     static final int CHUNK = 16;
 
@@ -55,6 +58,20 @@ final class BlockKernels {
                     z[i * n + j] = VectorBlockKernels.dot(format, data, j * rowBytes, x, i * k, k);
                 }
             }
+            return;
+        }
+        if (simd && m >= TILED_ROWS) {
+            // decoded a chunk of outputs at a time, then multiplied in register tiles
+            float[] rows = ROW.get();
+            int count = j1 - j0;
+            if (rows.length < count * k) {
+                rows = new float[Math.max(count, CHUNK) * k];
+                ROW.set(rows);
+            }
+            for (int j = j0; j < j1; j++) {
+                w.decodeRow(j, rows, (j - j0) * k);
+            }
+            VectorBlockKernels.tiles(x, m, k, rows, count, z, n, j0);
             return;
         }
         float[] row = ROW.get();
