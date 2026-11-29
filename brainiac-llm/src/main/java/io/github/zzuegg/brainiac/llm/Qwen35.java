@@ -412,7 +412,8 @@ public final class Qwen35 implements LanguageModel, AutoCloseable {
 
         private Hadamard make(String name) {
             int width = name.equals("token_embd.weight") || name.equals("output.weight") ? config.embd() : -1;
-            return new Hadamard(block, width < 0 ? null : signs.get(width), signs, grouped && name.contains(".ssm_out."),
+            return new Hadamard(block, width < 0 ? null : signs.get(width), signs,
+                    grouped && name.contains(".ssm_out."),
                     config);
         }
     }
@@ -549,8 +550,8 @@ public final class Qwen35 implements LanguageModel, AutoCloseable {
                 attention = Attention.load(g, c, p, device, rot);
             }
             Ffn ffn = c.experts() > 0 ? Experts.load(g, c, p, device, rot)
-                    : new Dense(Proj.of(g, p + "ffn_gate.weight", device, rot), Proj.of(g, p + "ffn_up.weight", device, rot),
-                            Proj.of(g, p + "ffn_down.weight", device, rot));
+                    : new Dense(Proj.of(g, p + "ffn_gate.weight", device, rot),
+                            Proj.of(g, p + "ffn_up.weight", device, rot), Proj.of(g, p + "ffn_down.weight", device, rot));
             return new Block(floats(g, p + "attn_norm.weight"), floats(g, p + "post_attention_norm.weight"), ffn,
                     attention, delta);
         }

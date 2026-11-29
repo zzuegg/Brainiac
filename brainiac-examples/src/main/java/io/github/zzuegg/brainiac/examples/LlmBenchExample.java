@@ -196,8 +196,8 @@ public final class LlmBenchExample {
             long t0 = System.nanoTime();
             Benchmark.Result r = Benchmark.multipleChoice(generator, sample, List.of());
             System.out.printf(Locale.ROOT,
-                    "%-10s acc %.1f%% +- %.1f, acc_norm %.1f%% +- %.1f (%d of %d questions, %.0f s)%n", set[0], 100 * r.accuracy(), 100 * r.stderr(), 100 * r.normalizedAccuracy(),
-                    100 * r.normalizedStderr(), r.total(), all.size(), (System.nanoTime() - t0) / 1e9);
+                    "%-10s acc %.1f%% +- %.1f, acc_norm %.1f%% +- %.1f (%d of %d questions, %.0f s)%n", set[0],
+                    100 * r.accuracy(), 100 * r.stderr(), 100 * r.normalizedAccuracy(), 100 * r.normalizedStderr(), r.total(), all.size(), (System.nanoTime() - t0) / 1e9);
         }
         if (ppl != null) {
             perplexity(model, tok, ppl, ctx, chunks);
