@@ -303,27 +303,44 @@ public final class Qwen35 implements LanguageModel, AutoCloseable {
         int d = c.embd();
         Tensor x = Tensor.of(Shape.of(n, d), embedded, device);
         Tensor[] rope = null;
+        // what a block made and no later one reads, given back to the device after each block:
+        // left to the garbage collector, the device's memory pool asks for a full collection
+        // every few tokens
+        List<Tensor> dead = new ArrayList<>();
         for (int i = 0; i < blocks.length; i++) {
             Block b = blocks[i];
             OnDevice w = onDevice[i];
-            Tensor h = rmsNorm(x, w.attnNorm(), c.eps());
+            Tensor h = dead(dead, rmsNorm(x, w.attnNorm(), c.eps()));
             Tensor y;
             if (b.delta() != null) {
-                y = b.delta().forward(h, n, row.deltaOnDevice(i, c, device), w, c);
+                y = b.delta().forward(h, n, row.deltaOnDevice(i, c, device), w, c, dead);
             } else {
                 if (rope == null) {
                     rope = rope(row.position, n, c, device);
                 }
-                y = b.attention().forward(h, n, row.attentionOnDevice(i), rope, w, c);
+                y = b.attention().forward(h, n, row.attentionOnDevice(i), rope, w, c, dead);
             }
+            dead.add(x);
             x = x.add(y);
-            h = rmsNorm(x, w.postNorm(), c.eps());
+            h = dead(dead, rmsNorm(x, w.postNorm(), c.eps()));
             Dense f = (Dense) b.ffn();
-            x = x.add(f.down().apply(f.gate().apply(h).activation(ActivationOp.SILU, 0).mul(f.up().apply(h))));
+            Tensor act = dead(dead, f.gate().apply(h, dead).activation(ActivationOp.SILU, 0));
+            Tensor down = f.down().apply(dead(dead, act.mul(f.up().apply(h, dead))), dead);
+            dead.add(x);
+            x = x.add(down);
+            Tensor.evaluate(List.of(x));   // nothing deferred still reads what is released
+            Tensor.release(dead, List.of(x));
+            dead.clear();
         }
         int rows = each ? n : 1;
-        Tensor last = rows == n ? x : x.slice(0, n - rows, n);
-        float[] out = output.apply(rmsNorm(last, outputNormOnDevice, c.eps())).toArray();
+        Tensor last = rows == n ? x : dead(dead, x.slice(0, n - rows, n));
+        Tensor logits = output.apply(dead(dead, rmsNorm(last, outputNormOnDevice, c.eps())), dead);
+        float[] out = logits.toArray();
+        dead.add(x);
+        if (rope != null) {
+            dead.addAll(List.of(rope));
+        }
+        Tensor.release(dead, List.of());
         row.position += n;
         return out;
     }
@@ -349,6 +366,12 @@ public final class Qwen35 implements LanguageModel, AutoCloseable {
             return x.rmsNorm(w, eps);
         }
         return x.div(x.square().mean(-1, true).add(eps).sqrt()).mul(w);
+    }
+
+    /** {@code t}, noted as released after the block. */
+    private static Tensor dead(List<Tensor> dead, Tensor t) {
+        dead.add(t);
+        return t;
     }
 
     private static Tensor vector(float[] v, Device device) {
@@ -698,9 +721,13 @@ public final class Qwen35 implements LanguageModel, AutoCloseable {
             return Tensor.of(Shape.of(rows, this.in), in, device).matmul(w).toArray();
         }
 
-        /** {@code x W} of rows on the device, left there. */
-        Tensor apply(Tensor x) {
-            return (rotation == null ? x : rotation.forward(x, in)).matmul(w);
+        /** {@code x W} of rows on the device, left there; what it made is noted in {@code dead}. */
+        Tensor apply(Tensor x, List<Tensor> dead) {
+            Tensor in = x;
+            if (rotation != null) {
+                in = dead(dead, rotation.forward(x, this.in));
+            }
+            return dead(dead, in.matmul(w));
         }
     }
 
@@ -1015,7 +1042,7 @@ public final class Qwen35 implements LanguageModel, AutoCloseable {
         }
 
         /** As {@link #forward(float[], int, KvCache, int, Config)} on the device, with the cache there. */
-        Tensor forward(Tensor h, int n, KvOnDevice cache, Tensor[] rope, OnDevice w, Config c) {
+        Tensor forward(Tensor h, int n, KvOnDevice cache, Tensor[] rope, OnDevice w, Config c, List<Tensor> dead) {
             int hd = c.headDim();
             int heads = c.heads();
             int kvHeads = c.kvHeads();
@@ -1030,14 +1057,14 @@ public final class Qwen35 implements LanguageModel, AutoCloseable {
             int kAt = 0;
             int vAt = 0;
             if (qkv != null) {
-                qs = ks = vs = qkv.apply(h);
+                qs = ks = vs = qkv.apply(h, dead);
                 qStride = kStride = qw + 2 * kw;
                 kAt = qw;
                 vAt = qw + kw;
             } else {
-                qs = q.apply(h);
-                ks = k.apply(h);
-                vs = v.apply(h);
+                qs = q.apply(h, dead);
+                ks = k.apply(h, dead);
+                vs = v.apply(h, dead);
                 qStride = qw;
                 kStride = kw;
             }
@@ -1048,9 +1075,11 @@ public final class Qwen35 implements LanguageModel, AutoCloseable {
                     c.eps(), false);
             Tensor vh = Qwen35Kernels.heads(vs, kStride, vAt, hd, w.kNorm(), rope[0], rope[1], n, kvHeads, hd, half,
                     c.eps(), true);
-            cache.append(kh, vh);
-            Tensor out = Tensor.attention(qh, cache.keys, cache.values, (float) (1 / Math.sqrt(hd)), true)[0];
-            return o.apply(Qwen35Kernels.gate(out, qs, qStride, qAt, n, heads, hd));
+            dead.add(qh);
+            cache.append(kh, vh, dead);
+            Tensor[] out = Tensor.attention(qh, cache.keys, cache.values, (float) (1 / Math.sqrt(hd)), true);
+            dead.addAll(List.of(out));
+            return o.apply(dead(dead, Qwen35Kernels.gate(out[0], qs, qStride, qAt, n, heads, hd)), dead);
         }
     }
 
@@ -1199,7 +1228,7 @@ public final class Qwen35 implements LanguageModel, AutoCloseable {
         }
 
         /** As {@link #forward(float[], int, Recurrent, Config)} on the device, with the state there. */
-        Tensor forward(Tensor h, int n, RecurrentOnDevice state, OnDevice w, Config c) {
+        Tensor forward(Tensor h, int n, RecurrentOnDevice state, OnDevice w, Config c, List<Tensor> dead) {
             int nk = c.keyHeads();
             int dk = c.keyDim();
             int nv = c.valueHeads();
@@ -1213,12 +1242,12 @@ public final class Qwen35 implements LanguageModel, AutoCloseable {
             int gateStride;
             int gateAt;
             if (z == null) {
-                mixed = gate = qkv.apply(h);
+                mixed = gate = qkv.apply(h, dead);
                 mixedStride = gateStride = cd + vd;
                 gateAt = cd;
             } else {
-                mixed = qkv.apply(h);
-                gate = z.apply(h);
+                mixed = qkv.apply(h, dead);
+                gate = z.apply(h, dead);
                 mixedStride = cd;
                 gateStride = vd;
                 gateAt = 0;
@@ -1228,20 +1257,22 @@ public final class Qwen35 implements LanguageModel, AutoCloseable {
             int baStride;
             int alphaAt;
             if (betaAlpha != null) {
-                bs = as = betaAlpha.apply(h);
+                bs = as = betaAlpha.apply(h, dead);
                 baStride = 2 * nv;
                 alphaAt = nv;
             } else {
-                bs = beta.apply(h);
-                as = alpha.apply(h);
+                bs = beta.apply(h, dead);
+                as = alpha.apply(h, dead);
                 baStride = nv;
                 alphaAt = 0;
             }
+            dead.add(state.conv);   // a row's own: forks copy their states
+            dead.add(state.ssm);
             state.conv = Qwen35Kernels.conv(state.conv, mixed, mixedStride, w.conv(), n, cd, kernel);
             state.ssm = Qwen35Kernels.delta(state.conv, (kernel - 1) * cd, state.ssm, bs, as, baStride, alphaAt,
                     w.dtBias(), w.a(), n, nk, nv, dk, dv, c.eps());
-            return this.out.apply(Qwen35Kernels.gatedNorm(state.ssm, nv * dv * dk, w.norm(), gate, gateStride, gateAt,
-                    n, vd, dv, c.eps()));
+            return this.out.apply(dead(dead, Qwen35Kernels.gatedNorm(state.ssm, nv * dv * dk, w.norm(), gate,
+                    gateStride, gateAt, n, vd, dv, c.eps())), dead);
         }
     }
 
@@ -1277,15 +1308,23 @@ public final class Qwen35 implements LanguageModel, AutoCloseable {
         Tensor keys;
         Tensor values;
 
-        void append(Tensor k, Tensor v) {
-            keys = keys == null ? k : Tensor.concat(2, keys, k);
-            values = values == null ? v : Tensor.concat(2, values, v);
+        /** Appends a step's keys and values; what is replaced is noted in {@code dead}. */
+        void append(Tensor k, Tensor v, List<Tensor> dead) {
+            if (keys == null) {
+                keys = k;
+                values = v;
+                return;
+            }
+            dead.addAll(List.of(keys, values, k, v));
+            keys = Tensor.concat(2, keys, k);
+            values = Tensor.concat(2, values, v);
         }
 
         KvOnDevice copy() {
             KvOnDevice c = new KvOnDevice();
-            c.keys = keys;   // never changed in place: a step makes new tensors
-            c.values = values;
+            // a row's own copies: a step releases what it replaces
+            c.keys = keys == null ? null : keys.copy();
+            c.values = values == null ? null : values.copy();
             return c;
         }
     }
@@ -1304,8 +1343,8 @@ public final class Qwen35 implements LanguageModel, AutoCloseable {
         }
 
         RecurrentOnDevice(RecurrentOnDevice other) {
-            conv = other.conv;
-            ssm = other.ssm;
+            conv = other.conv.copy();   // a row's own: a step releases what it replaces
+            ssm = other.ssm.copy();
         }
     }
 
