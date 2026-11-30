@@ -10,6 +10,7 @@ import io.github.zzuegg.brainiac.llm.InstructionFollowing;
 import io.github.zzuegg.brainiac.llm.LanguageModel;
 import io.github.zzuegg.brainiac.llm.Llama;
 import io.github.zzuegg.brainiac.llm.Qwen35;
+import io.github.zzuegg.brainiac.llm.bfcl.MultiTurn;
 import io.github.zzuegg.brainiac.tensor.DType;
 import io.github.zzuegg.brainiac.tensor.Device;
 import io.github.zzuegg.brainiac.tensor.Tensor;
@@ -64,6 +65,14 @@ import java.util.function.Function;
  * {@code ANTHROPIC_API_KEY}, {@code --parallel} requests at a time, at {@code --effort}
  * (thinking cannot be turned off on the newest models; {@code low} is the least of it), with
  * the tools offered natively and checked as the local models' calls are.
+ *
+ * <p>The categories {@code multi_turn_base}, {@code multi_turn_miss_func},
+ * {@code multi_turn_miss_param} and {@code multi_turn_long_context} of {@code bfcl} are
+ * agentic ({@link MultiTurn}): the model works BFCL's simulated file system, trading account,
+ * travel agency and messengers over several user turns, calling functions and reading their
+ * results until it answers without a call, and passes a test when every turn leaves the APIs
+ * in the expected state with the expected results seen. They need {@code multi_turn_func_doc}
+ * in the data directory; a test stops at its first failed turn.
  *
  * <p>{@code steps} times the parts of a speculative step, each {@code --tg} times after a
  * 64-token prompt: the model reading 1 to {@code --draft} + 1 tokens at once (and going back),
@@ -699,15 +708,48 @@ public final class LlmBenchExample {
             List<java.util.Map<String, Object>> turns = new ArrayList<>();
             for (java.util.Map<String, Object> m : messages) {
                 String role = String.valueOf(m.get("role"));
-                String content = String.valueOf(m.get("content"));
+                String content = m.get("content") == null ? "" : String.valueOf(m.get("content"));
                 if (role.equals("system")) {
                     system.append(system.isEmpty() ? "" : "\n\n").append(content);
-                } else if (!turns.isEmpty() && turns.getLast().get("role").equals(role)) {
-                    turns.getLast().put("content", turns.getLast().get("content") + "\n\n" + content);
+                    continue;
+                }
+                // every turn as content blocks: text, the assistant's tool_use and the results' tool_result
+                List<Object> blocks = new ArrayList<>();
+                if (role.equals("tool")) {
+                    java.util.Map<String, Object> r = new java.util.LinkedHashMap<>();
+                    r.put("type", "tool_result");
+                    r.put("tool_use_id", String.valueOf(m.get("tool_call_id")));
+                    r.put("content", content.isEmpty() ? "(empty)" : content);
+                    blocks.add(r);
+                } else {
+                    if (!content.isBlank()) {
+                        blocks.add(java.util.Map.of("type", "text", "text", content));
+                    }
+                    if (m.get("tool_calls") instanceof List<?> calls) {
+                        for (Object c : calls) {
+                            java.util.Map<String, Object> call = Json.object(c);
+                            java.util.Map<String, Object> f = Json.object(call.get("function"));
+                            java.util.Map<String, Object> use = new java.util.LinkedHashMap<>();
+                            use.put("type", "tool_use");
+                            use.put("id", String.valueOf(call.get("id")));
+                            use.put("name", String.valueOf(f.get("name")).replaceAll("[^A-Za-z0-9_-]", "_"));
+                            use.put("input", keyed(f.get("arguments") == null ? java.util.Map.of() : f.get("arguments")));
+                            blocks.add(use);
+                        }
+                    }
+                    if (blocks.isEmpty()) {
+                        blocks.add(java.util.Map.of("type", "text", "text", "(empty)"));
+                    }
+                }
+                String apiRole = role.equals("assistant") ? "assistant" : "user";
+                if (!turns.isEmpty() && turns.getLast().get("role").equals(apiRole)) {
+                    @SuppressWarnings("unchecked")
+                    List<Object> last = (List<Object>) turns.getLast().get("content");
+                    last.addAll(blocks);
                 } else {
                     java.util.Map<String, Object> t = new java.util.LinkedHashMap<>();
-                    t.put("role", role.equals("assistant") ? "assistant" : "user");
-                    t.put("content", content);
+                    t.put("role", apiRole);
+                    t.put("content", blocks);
                     turns.add(t);
                 }
             }
@@ -769,6 +811,19 @@ public final class LlmBenchExample {
                 return l.stream().map(x -> renamed(x, back)).toList();
             }
             return schema;
+        }
+
+        /** Arguments with their names as {@link #key} makes them, at every depth (calls written earlier). */
+        private static Object keyed(Object value) {
+            if (value instanceof java.util.Map<?, ?> m) {
+                java.util.Map<String, Object> out = new java.util.LinkedHashMap<>();
+                m.forEach((k, v) -> out.put(key(String.valueOf(k)), keyed(v)));
+                return out;
+            }
+            if (value instanceof List<?> l) {
+                return l.stream().map(AnthropicChat::keyed).toList();
+            }
+            return value;
         }
 
         /** Arguments with the names {@link #renamed} changed given back, at every depth. */
@@ -877,6 +932,10 @@ public final class LlmBenchExample {
         System.out.println("| -------- | ------: | -: | -------: | ------: |");
         double sum = 0;
         for (String category : categories) {
+            if (category.startsWith("multi_turn")) {
+                sum += multiTurn(chat, dir, category, limit, max);
+                continue;
+            }
             Path questions = dir.resolve("BFCL_v3_" + category + ".json");
             Path answers = dir.resolve("possible_answer").resolve("BFCL_v3_" + category + ".json");
             List<FunctionCalling.Case> cases;
@@ -922,6 +981,75 @@ public final class LlmBenchExample {
         }
         System.out.printf(Locale.ROOT, "mean of the categories %.1f%%; %s%n", sum / categories.size(), chat.rate());
         chat.close();
+    }
+
+    /**
+     * A BFCL multi-turn category: the model works BFCL's simulated APIs over several turns,
+     * each checked by the APIs' state and the results it got (see {@link MultiTurn}). A test
+     * stops at its first failed turn.
+     */
+    private static double multiTurn(Chat chat, Path dir, String category, int limit, int max) {
+        List<MultiTurn.Case> cases;
+        try (var files = Files.list(dir)) {
+            Path questions = files.filter(p -> p.getFileName().toString().matches("BFCL_v\\d+_" + category + "\\.json"))
+                    .findFirst().orElseThrow(() -> new IllegalArgumentException("no BFCL_v*_" + category + ".json in " + dir));
+            cases = MultiTurn.load(questions, dir.resolve("possible_answer").resolve(questions.getFileName()),
+                    dir.resolve("multi_turn_func_doc"));
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
+        cases = sample(cases, limit);
+        int total = cases.size();
+        long t0 = System.nanoTime();
+        java.util.concurrent.atomic.AtomicInteger done = new java.util.concurrent.atomic.AtomicInteger();
+        List<MultiTurn.Result> results = chat.each(cases, c -> {
+            MultiTurn.Result r = MultiTurn.run(c, (messages, tools) -> {
+                Reply reply = chat.ask(messages, tools, max);
+                java.util.Set<String> names = new java.util.LinkedHashSet<>();
+                for (java.util.Map<String, Object> t : tools) {
+                    names.add(String.valueOf(Json.object(t.get("function")).get("name")));
+                }
+                if (reply.calls() != null) {
+                    return new MultiTurn.Step(reply.text(), reply.calls());
+                }
+                Agent.Parsed parsed = Agent.read(reply.text(), names);
+                return new MultiTurn.Step(parsed.content(), parsed.calls());
+            }, true);
+            int n = done.incrementAndGet();
+            if (chat.show > 0 && n <= chat.show) {
+                System.out.println("--- " + r.id() + ": " + (r.correct() ? "correct" : "wrong: " + r.reason()));
+            }
+            if (n % 10 == 0) {
+                System.err.printf(Locale.ROOT, "%s: %d of %d%n", category, n, total);
+            }
+            return r;
+        });
+        int correct = 0;
+        long steps = 0;
+        for (MultiTurn.Result r : results) {
+            correct += r.correct() ? 1 : 0;
+            steps += r.steps();
+            java.util.Map<String, Object> row = new java.util.LinkedHashMap<>();
+            row.put("id", r.id());
+            row.put("correct", r.correct());
+            row.put("reason", r.reason());
+            row.put("turns", r.turns());
+            row.put("steps", r.steps());
+            List<Object> messages = new ArrayList<>();
+            for (java.util.Map<String, Object> m : r.messages()) {
+                java.util.Map<String, Object> copy = new java.util.LinkedHashMap<>(m);
+                if (copy.get("content") instanceof String text && text.length() > 2000) {
+                    copy.put("content", text.substring(0, 2000) + "... (" + text.length() + " characters)");
+                }
+                messages.add(copy);
+            }
+            row.put("messages", messages);
+            chat.record(row);
+        }
+        double acc = 100.0 * correct / Math.max(1, cases.size());
+        System.out.printf(Locale.ROOT, "| %s | %d | %d | %.1f%% | %.0f |  (%.1f steps a test)%n", category, correct,
+                cases.size(), acc, (System.nanoTime() - t0) / 1e9, steps / (double) Math.max(1, cases.size()));
+        return acc;
     }
 
     private static void ifeval(Chat chat, Path file, int limit, int max) {
