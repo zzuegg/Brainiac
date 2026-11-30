@@ -248,6 +248,8 @@ final class VkContext {
     /** Bytes uploaded from the host. */
     long uploaded;
     long reclaims;
+    /** Pooled blocks given back without collecting garbage, once the device was full. */
+    long fullReclaims;
     long collections;
     private long createdSinceCollect;
 
@@ -771,8 +773,17 @@ final class VkContext {
             if (over && size > SMALL_SLOT && POOL_LARGER) {
                 s = larger(size, 2 * size);
             }
-            if (s == null && over && (!deviceFull() || RECLAIM_WHEN_FULL && pooledDedicated() >= size)) {
-                reclaim();   // when the device was full: gives back the blocks new ones would spill past
+            if (s == null && over && !deviceFull()) {
+                reclaim();
+                list = free.get(size);
+                s = list == null ? null : list.poll();
+            } else if (s == null && over && RECLAIM_WHEN_FULL && pooledDedicated() >= size) {
+                // the device is full: give back the pooled blocks new ones would spill past. Without
+                // collecting garbage, as reclaim does: at the limit this runs for many allocations,
+                // and collecting each time made reading a conversation eight times slower
+                finish();
+                fullReclaims++;
+                destroyPooled();
                 list = free.get(size);
                 s = list == null ? null : list.poll();
             }
@@ -897,6 +908,12 @@ final class VkContext {
         if (between) {
             pool();
         }
+        destroyPooled();
+        reclaimChunks();
+    }
+
+    /** Destroys the dedicated blocks whose slots are pooled; the device must have finished. */
+    private void destroyPooled() {
         for (var it = dedicated.iterator(); it.hasNext(); ) {
             Block b = it.next();
             ArrayDeque<Slot> list = free.get(b.size);
@@ -905,7 +922,6 @@ final class VkContext {
                 it.remove();
             }
         }
-        reclaimChunks();
     }
 
     private void reclaimChunks() {
