@@ -510,10 +510,106 @@ final class Qwen35Kernels {
                 }
             });
 
+    /**
+     * {@link #DELTA} with four values of the state per invocation and one barrier per token:
+     * a row's {@code dk / 4} invocations share their partial sums of {@code k.k}, {@code q.q},
+     * {@code k.q}, {@code s.k} and {@code s.q} (the decayed state) and each adds them up, since
+     * the read after the update is {@code s.q + (k.q) delta}; the sums alternate between two
+     * buffers, so a token's writes never meet the last token's reads. For {@code dk} a multiple
+     * of 4 with {@code dk / 4} dividing the work group.
+     */
+    static final Kernel DELTA4 = Kernel.of("qwen35_delta4", 6, """
+            shared float part[2][5][GROUP];
+            void main() {
+                uint g = gid();
+                uint l = gl_LocalInvocationID.x;
+                int n = p.ints[0];
+                uint nk = uint(p.ints[1]);
+                uint nv = uint(p.ints[2]);
+                uint dk = uint(p.ints[3]);
+                float eps = p.floats[0];
+                float qScale = p.floats[1];
+                uint dv = uint(p.floats[2]);
+                uint baStride = uint(p.floats[3]);
+                uint alphaAt = uint(p.floats[4]);
+                uint xsAt = uint(p.floats[5]);
+                bool each = p.floats[7] != 0.0;
+                uint lanes = dk >> 2;
+                uint states = nv * dv * dk;
+                uint quads = states >> 2;
+                uint reads = each ? uint(n) * states : states;
+                if (g - l >= quads) {
+                    return;   // the whole group is past the state
+                }
+                bool live = g < quads;
+                uint s0 = (live ? g : quads - 1u) * 4u;
+                uint head = s0 / (dv * dk);
+                uint j = (s0 / dk) % dv;
+                uint i0 = s0 % dk;
+                uint base = l - l % lanes;
+                uint kh = head % nk;   // llama.cpp's tiled order of the value heads
+                uint cd = 2u * nk * dk + nv * dv;
+                uint at = uint(p.floats[6]) + s0;
+                vec4 st = vec4(LOAD(p.x1, at), LOAD(p.x1, at + 1u), LOAD(p.x1, at + 2u), LOAD(p.x1, at + 3u));
+                float dtBias = float(LOAD(p.x4, head));
+                float a = float(LOAD(p.x5, head));
+                for (int t = 0; t < n; t++) {
+                    uint row = xsAt + uint(t) * cd;
+                    uint qa = row + kh * dk + i0;
+                    uint ka = qa + nk * dk;
+                    vec4 q = vec4(LOAD(p.x0, qa), LOAD(p.x0, qa + 1u), LOAD(p.x0, qa + 2u), LOAD(p.x0, qa + 3u));
+                    vec4 k = vec4(LOAD(p.x0, ka), LOAD(p.x0, ka + 1u), LOAD(p.x0, ka + 2u), LOAD(p.x0, ka + 3u));
+                    float v = float(LOAD(p.x0, row + 2u * nk * dk + head * dv + j));
+                    float beta = 1.0 / (1.0 + exp(-float(LOAD(p.x2, uint(t) * baStride + head))));
+                    float x = float(LOAD(p.x3, uint(t) * baStride + alphaAt + head)) + dtBias;
+                    float decay = exp((x > 20.0 ? x : log(1.0 + exp(x))) * a);
+                    st *= decay;
+                    uint b = uint(t) & 1u;
+                    part[b][0][l] = dot(k, k);
+                    part[b][1][l] = dot(q, q);
+                    part[b][2][l] = dot(k, q);
+                    part[b][3][l] = dot(st, k);
+                    part[b][4][l] = dot(st, q);
+                    barrier();
+                    float kk = 0.0, qq = 0.0, kq = 0.0, sk = 0.0, sq = 0.0;
+                    for (uint e = base; e < base + lanes; e++) {
+                        kk += part[b][0][e];
+                        qq += part[b][1][e];
+                        kq += part[b][2][e];
+                        sk += part[b][3][e];
+                        sq += part[b][4][e];
+                    }
+                    float rk = inversesqrt(kk + eps);
+                    float rq = inversesqrt(qq + eps);
+                    float delta = (v - sk * rk) * beta;
+                    st += k * (rk * delta);
+                    if (live && i0 == 0u) {
+                        STORE(p.y, reads + (uint(t) * nv + head) * dv + j, ACC((sq + rk * kq * delta) * rq * qScale));
+                    }
+                    if (live && each) {
+                        uint o = uint(t) * states + s0;
+                        STORE(p.y, o, ACC(st.x));
+                        STORE(p.y, o + 1u, ACC(st.y));
+                        STORE(p.y, o + 2u, ACC(st.z));
+                        STORE(p.y, o + 3u, ACC(st.w));
+                    }
+                }
+                if (live && !each) {
+                    STORE(p.y, s0, ACC(st.x));
+                    STORE(p.y, s0 + 1u, ACC(st.y));
+                    STORE(p.y, s0 + 2u, ACC(st.z));
+                    STORE(p.y, s0 + 3u, ACC(st.w));
+                }
+            }""", DELTA.reference());
+
+    /** Whether {@link #DELTA4} runs ({@code -Dbrainiac.llm.delta4=false}: the one-value kernel). */
+    private static final boolean USE_DELTA4 = !"false".equalsIgnoreCase(System.getProperty("brainiac.llm.delta4"));
+
     static Tensor delta(Tensor xs, int xsAt, Tensor state, int stateAt, boolean each, Tensor beta, Tensor alpha,
             int baStride, int alphaAt, Tensor dtBias, Tensor a, int n, int nk, int nv, int dk, int dv, float eps) {
         int states = nv * dv * dk;
-        return Tensor.custom(DELTA, Shape.of((each ? n : 1) * states + n * nv * dv), DType.FLOAT32,
+        boolean four = USE_DELTA4 && dk % 4 == 0 && 256 % (dk / 4) == 0;
+        return Tensor.custom(four ? DELTA4 : DELTA, Shape.of((each ? n : 1) * states + n * nv * dv), DType.FLOAT32,
                 new int[] {n, nk, nv, dk},
                 new float[] {eps, (float) (1 / Math.sqrt(dv)), dv, baStride, alphaAt, xsAt, stateAt, each ? 1 : 0},
                 xs, state, beta, alpha, dtBias, a);

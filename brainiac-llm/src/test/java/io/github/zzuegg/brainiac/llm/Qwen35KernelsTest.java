@@ -77,4 +77,45 @@ class Qwen35KernelsTest {
                 .to(DType.FLOAT32).toArray();
         assertArrayEquals(want, got, 1e-4f);
     }
+
+    /** The delta rule's shaders (four values an invocation, and one) against its Java version. */
+    @ParameterizedTest
+    @CsvSource({"1, 2, 4, 128, 8, false", "7, 2, 4, 128, 8, true", "5, 1, 2, 16, 16, false", "3, 2, 2, 8, 4, true",
+        "33, 2, 4, 64, 8, false", "4, 1, 1, 2, 4, false"})
+    void deltaRuleAsTheJavaVersion(int n, int nk, int nv, int dk, int dv, boolean each) {
+        Random r = new Random(n * 31 + dk);
+        int cd = 2 * nk * dk + nv * dv;
+        int xsAt = 3;
+        int stateAt = 5;
+        int states = nv * dv * dk;
+        int baStride = 2 * nv + 1;
+        float[] xs = gaussian(r, xsAt + n * cd, 1);
+        float[] state = gaussian(r, stateAt + states, 0.1);
+        float[] beta = gaussian(r, n * baStride, 1);
+        float[] alpha = gaussian(r, n * baStride, 1);
+        float[] dtBias = gaussian(r, nv, 1);
+        float[] a = new float[nv];
+        for (int h = 0; h < nv; h++) {
+            a[h] = (float) -Math.exp(r.nextGaussian());
+        }
+        float[] want = Qwen35Kernels.delta(Tensor.of(Shape.of(xs.length), xs, Device.cpu()), xsAt,
+                Tensor.of(Shape.of(state.length), state, Device.cpu()), stateAt, each,
+                Tensor.of(Shape.of(beta.length), beta, Device.cpu()), Tensor.of(Shape.of(alpha.length), alpha, Device.cpu()),
+                baStride, nv, Tensor.of(Shape.of(nv), dtBias, Device.cpu()), Tensor.of(Shape.of(nv), a, Device.cpu()),
+                n, nk, nv, dk, dv, 1e-6f).toArray();
+        float[] got = Qwen35Kernels.delta(Tensor.of(Shape.of(xs.length), xs, DEVICE), xsAt,
+                Tensor.of(Shape.of(state.length), state, DEVICE), stateAt, each,
+                Tensor.of(Shape.of(beta.length), beta, DEVICE), Tensor.of(Shape.of(alpha.length), alpha, DEVICE),
+                baStride, nv, Tensor.of(Shape.of(nv), dtBias, DEVICE), Tensor.of(Shape.of(nv), a, DEVICE),
+                n, nk, nv, dk, dv, 1e-6f).to(DType.FLOAT32).toArray();
+        assertArrayEquals(want, got, 1e-4f);
+    }
+
+    private static float[] gaussian(Random r, int size, double sigma) {
+        float[] out = new float[size];
+        for (int i = 0; i < size; i++) {
+            out[i] = (float) (r.nextGaussian() * sigma);
+        }
+        return out;
+    }
 }
