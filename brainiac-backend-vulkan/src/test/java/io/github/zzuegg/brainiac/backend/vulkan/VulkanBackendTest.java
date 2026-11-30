@@ -935,6 +935,37 @@ class VulkanBackendTest {
         packedMatches(6, 16, m, 208, 77, true, false);
     }
 
+    /** Ternary levels (TQ1_0, PTQ1_0) in groups of 128, kept four to a byte on the device. */
+    @ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(ints = {1, 3, 8, 12, 70})
+    void ternaryLevelsGoFourToAByte(int m) {
+        for (int[] dims : new int[][] {{256, 77}, {768, 256}}) {
+            int rows = dims[0];
+            int cols = dims[1];
+            SplittableRandom r = new SplittableRandom(m + rows);
+            byte[] levels = new byte[rows * cols];
+            for (int i = 0; i < levels.length; i++) {
+                levels[i] = (byte) r.nextInt(-1, 2);
+            }
+            float[] scales = new float[rows / 128 * cols];
+            for (int i = 0; i < scales.length; i++) {
+                scales[i] = (float) r.nextDouble(0.001, 0.05);
+            }
+            Tensor onCpu = Tensor.packed(PackedMatrix.of(levels, scales, rows, cols, 2, 128), CPU);
+            Tensor onGpu = onCpu.to(gpu);
+            Tensor x = random(5, m, rows);
+            float[] expected = x.matmul(onCpu).toArray();
+            double scale = 1;
+            for (float v : expected) {
+                scale = Math.max(scale, Math.abs(v));
+            }
+            String what = "ternary levels, " + m + " x " + rows + " x " + cols;
+            assertArrayEquals(onCpu.toArray(), onGpu.toArray(), 1e-6f, what);
+            assertArrayEquals(expected, x.to(gpu).matmul(onGpu).toArray(), (float) (5e-5 * scale), what);
+            assertTrue(onGpu.bytes() <= (long) rows * cols / 4 + 4L * scales.length, what + ": four levels a byte");
+        }
+    }
+
     /** 8-bit levels of at most 16 values (IQ4_NL's table), kept as 4-bit indices on the device. */
     @ParameterizedTest
     @org.junit.jupiter.params.provider.ValueSource(ints = {1, 3, 8, 12, 70})

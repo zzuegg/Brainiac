@@ -98,6 +98,12 @@ ivec4 planeLevels(uint lw, int ls, uint hw, int hs, int pb) {
                  bitfieldExtract(lw, 24 + ls, 4) | (bitfieldExtract(hw, 24 + hs, pb) << 4));
 }
 
+// the four columns' 2-bit levels of one row, at bit s of each byte of w, less 2
+ivec4 crumbs4(uint w, int s) {
+    return ivec4(bitfieldExtract(w, s, 2), bitfieldExtract(w, 8 + s, 2), bitfieldExtract(w, 16 + s, 2),
+                 bitfieldExtract(w, 24 + s, 2)) - 2;
+}
+
 void main() {
     uint quad = gl_LocalInvocationID.x;
     uint slice = gl_LocalInvocationID.y;
@@ -119,7 +125,8 @@ void main() {
         total[i] = ACC4(0.0);
     }
     uint planeBits = (p.flags >> 8) & 15u;
-    uint mode = (p.flags & 32u) != 0 ? 3u : planeBits != 0 ? 2u : (p.flags & 1u) != 0 ? 1u : 0u;
+    uint mode = (p.flags & 32u) != 0 ? 3u : (p.flags & 64u) != 0 ? 4u : planeBits != 0 ? 2u
+            : (p.flags & 1u) != 0 ? 1u : 0u;
     int bias = 1 << (int((p.flags >> 12) & 15u) - 1);
     if (mode == 3u && quad < 16 && slice == 0) {
         table[quad] = tableAt(quad);
@@ -138,7 +145,7 @@ void main() {
             }
             // a loop per layout, each reading a word of levels once for the rows it holds
             // (r and stop are even: groups and runs have an even number of rows)
-            uint stride = p.n >> 2;   // words per row (per two rows with 4-bit levels)
+            uint stride = p.n >> 2;   // words per row (per two rows with 4-bit levels, four with 2-bit)
             if (words && mode == 1u) {
                 // two words of levels read before either is used, so more loads are in flight
                 for (; r + 4 <= stop; r += 4) {
@@ -190,6 +197,28 @@ void main() {
                     int hs = int((r % perByte) * planeBits);
                     ACCUMULATE(r, ACC4(planeLevels(lw, 0, hw, hs, pb) - bias));
                     ACCUMULATE(r + 1, ACC4(planeLevels(lw, 4, hw, hs + pb, pb) - bias));
+                }
+            } else if (words && mode == 4u) {
+                // 2-bit levels: a word holds four rows of the four columns; to a multiple of
+                // four rows, then eight at a time from two words, then the rest
+                for (; r < stop && (r & 3u) != 0u; r++) {
+                    ACCUMULATE(r, ACC4(crumbs4(p.q.v[((r >> 2) * p.n + c) >> 2], int((r & 3u) * 2u))));
+                }
+                for (; r + 8 <= stop; r += 8) {
+                    uint at = ((r >> 2) * p.n + c) >> 2;
+                    uint w = p.q.v[at];
+                    uint v = p.q.v[at + stride];
+                    ACCUMULATE(r, ACC4(crumbs4(w, 0)));
+                    ACCUMULATE(r + 1, ACC4(crumbs4(w, 2)));
+                    ACCUMULATE(r + 2, ACC4(crumbs4(w, 4)));
+                    ACCUMULATE(r + 3, ACC4(crumbs4(w, 6)));
+                    ACCUMULATE(r + 4, ACC4(crumbs4(v, 0)));
+                    ACCUMULATE(r + 5, ACC4(crumbs4(v, 2)));
+                    ACCUMULATE(r + 6, ACC4(crumbs4(v, 4)));
+                    ACCUMULATE(r + 7, ACC4(crumbs4(v, 6)));
+                }
+                for (; r < stop; r++) {
+                    ACCUMULATE(r, ACC4(crumbs4(p.q.v[((r >> 2) * p.n + c) >> 2], int((r & 3u) * 2u))));
                 }
             } else if (words && mode == 3u) {
                 for (; r < stop; r += 2) {

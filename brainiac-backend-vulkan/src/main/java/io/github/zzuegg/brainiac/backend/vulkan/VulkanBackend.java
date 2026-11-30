@@ -1923,6 +1923,7 @@ public final class VulkanBackend implements Backend {
         static final int OFFSET_CODES = 8;
         static final int HALF = 16;
         static final int CODEBOOK = 32;
+        static final int CRUMBS = 64;
 
         @Override
         public long size() {
@@ -1980,6 +1981,12 @@ public final class VulkanBackend implements Backend {
     private static final boolean PACKED_PLANES = !"false".equals(System.getProperty("brainiac.vulkan.packedPlanes"));
     /** Whether levels of at most 16 distinct values go as 4-bit indices into a table ({@code -Dbrainiac.vulkan.packedCodebook=false}: never). */
     private static final boolean PACKED_CODEBOOK = !"false".equals(System.getProperty("brainiac.vulkan.packedCodebook"));
+    /**
+     * Whether 2-bit levels (Q2_K, and the ternary TQ1_0 and PTQ1_0) go four to a byte
+     * ({@code -Dbrainiac.vulkan.packedCrumbs=false}: two, as nibbles): half the memory, so
+     * that a 27B ternary model fits a 16 GB card.
+     */
+    private static final boolean PACKED_CRUMBS = !"false".equals(System.getProperty("brainiac.vulkan.packedCrumbs"));
     /** Whether factored scales stay factored on the device ({@code -Dbrainiac.vulkan.packedFactors=false}: float32 per group). */
     private static final boolean PACKED_FACTORS = !"false".equals(System.getProperty("brainiac.vulkan.packedFactors"));
 
@@ -2121,6 +2128,36 @@ public final class VulkanBackend implements Backend {
             float[] offsets) {
     }
 
+    /**
+     * 2-bit levels from nibbles ({@code (r / 2) * cols + c}, row r in bits {@code 4 (r % 2)}):
+     * {@code level + 2} at bits {@code 2 (r % 4)} of byte {@code (r / 4) * cols + c}; null if a
+     * level is outside -2 to 1.
+     */
+    private static byte[] crumbs(byte[] nibbles, int rows, int cols) {
+        byte[] out = new byte[rows / 4 * cols];
+        boolean[] bad = new boolean[1];
+        // in parallel over runs of 4 rows, each filling its own bytes
+        java.util.stream.IntStream.range(0, rows / 4).parallel().forEach(run -> {
+            int lo = 2 * run * cols;
+            int hi = lo + cols;
+            int at = run * cols;
+            for (int c = 0; c < cols; c++) {
+                int a = nibbles[lo + c];
+                int b = nibbles[hi + c];
+                int l0 = (a << 28) >> 28;
+                int l1 = (a << 24) >> 28;
+                int l2 = (b << 28) >> 28;
+                int l3 = (b << 24) >> 28;
+                if (l0 < -2 || l0 > 1 || l1 < -2 || l1 > 1 || l2 < -2 || l2 > 1 || l3 < -2 || l3 > 1) {
+                    bad[0] = true;
+                    return;
+                }
+                out[at + c] = (byte) ((l0 + 2) | (l1 + 2) << 2 | (l2 + 2) << 4 | (l3 + 2) << 6);
+            }
+        });
+        return bad[0] ? null : out;
+    }
+
     /** Uploads a packed matrix. */
     private Packed uploadPacked(PackedMatrix matrix) {
         return upload(stage(matrix));
@@ -2158,6 +2195,9 @@ public final class VulkanBackend implements Backend {
             });
             levels = low;
             hi = high;
+        } else if (PACKED_CRUMBS && matrix.nibbles() && bits == 2 && rows % 4 == 0
+                && (levels = crumbs(matrix.data(), rows, cols)) != null) {
+            flags = Packed.CRUMBS;
         } else if (PACKED_CODEBOOK && !matrix.nibbles() && rows % 2 == 0
                 && (table = codebook(matrix.data())) != null) {
             // at most 16 distinct levels (IQ4_NL, IQ4_XS, MXFP4): a 4-bit index each into a table
@@ -2521,7 +2561,8 @@ public final class VulkanBackend implements Backend {
         eager(vs(a), z);
         VkStorage x = as(vs(a), z.dtype);
         // one row, sixteen columns per invocation from 16-byte loads, where the tuning chose it
-        boolean wide = m == 1 && n % 16 == 0 && ((p.layout() >> 8) & 15) == 0 && tuning.get("packedWide") != 0;
+        boolean wide = m == 1 && n % 16 == 0 && ((p.layout() >> 8) & 15) == 0 && (p.flags() & Packed.CRUMBS) == 0
+                && tuning.get("packedWide") != 0;
         int columnGroups = ceil(n, wide ? 512 : 128);
         // enough pieces to fill the device, of at least PACKED_PIECE rows each, as matvec does:
         // with 256 a 896-wide model ran only 28 work groups and decoded at half f16's speed
