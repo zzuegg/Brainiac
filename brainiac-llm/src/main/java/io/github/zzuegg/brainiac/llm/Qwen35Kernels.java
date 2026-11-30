@@ -111,9 +111,61 @@ final class Qwen35Kernels {
                 }
             });
 
+    /** The most values of a block {@link #ROTATE_BLOCKS} transforms in shared memory. */
+    static final int LARGEST_BLOCK = 4096;
+
+    /**
+     * {@link #ROTATE} for blocks of 512 to {@value #LARGEST_BLOCK}: a work group per block, in
+     * shared memory, as butterflies; the groups past the last block do nothing.
+     */
+    static final Kernel ROTATE_BLOCKS = Kernel.of("qwen35_rotate_blocks", 2, """
+            shared float sh[4096];
+            float permuted(uint g, uint width, uint nk, uint rep) {
+                uint r = g / width;
+                uint c = g % width;
+                uint src = c;
+                if (nk > 0u) {
+                    uint hd = width / (nk * rep);
+                    uint e = c % hd;
+                    uint q = c / hd;
+                    src = hd * (q / rep + nk * (q % rep)) + e;
+                }
+                return float(LOAD(p.x0, r * width + src)) * float(LOAD(p.x1, c));
+            }
+            void main() {
+                uint l = gl_LocalInvocationID.x;
+                uint group = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+                uint width = uint(p.ints[0]);
+                uint b = uint(p.ints[1]);
+                uint nk = uint(p.ints[2]);
+                uint rep = uint(p.ints[3]);
+                if (group >= p.n / b) {
+                    return;
+                }
+                uint base = group * b;
+                for (uint e = l; e < b; e += GROUP) {
+                    sh[e] = permuted(base + e, width, nk, rep);
+                }
+                barrier();
+                for (uint h = 1u; h < b; h <<= 1) {
+                    for (uint q = l; q < b / 2u; q += GROUP) {
+                        uint i = (q / h) * 2u * h + q % h;
+                        float x = sh[i];
+                        float y = sh[i + h];
+                        sh[i] = x + y;
+                        sh[i + h] = x - y;
+                    }
+                    barrier();
+                }
+                float scale = inversesqrt(float(b));
+                for (uint e = l; e < b; e += GROUP) {
+                    STORE(p.y, base + e, ACC(sh[e] * scale));
+                }
+            }""", ROTATE.reference());
+
     static Tensor rotate(Tensor x, Tensor signs, int width, int block, int nk, int rep) {
-        return Tensor.custom(ROTATE, x.shape(), DType.FLOAT32, new int[] {width, block, nk, rep}, new float[0], x,
-                signs);
+        Kernel k = block > GROUP && block <= LARGEST_BLOCK ? ROTATE_BLOCKS : ROTATE;
+        return Tensor.custom(k, x.shape(), DType.FLOAT32, new int[] {width, block, nk, rep}, new float[0], x, signs);
     }
 
     // ---------------------------------------------------------------- the delta net

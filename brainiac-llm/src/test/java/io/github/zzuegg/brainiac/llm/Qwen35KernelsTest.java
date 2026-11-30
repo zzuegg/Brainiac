@@ -1,0 +1,53 @@
+package io.github.zzuegg.brainiac.llm;
+
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
+
+import io.github.zzuegg.brainiac.tensor.DType;
+import io.github.zzuegg.brainiac.tensor.Device;
+import io.github.zzuegg.brainiac.tensor.Shape;
+import io.github.zzuegg.brainiac.tensor.Tensor;
+
+import java.util.Random;
+
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+
+/** The Hadamard rotation's shaders against its Java version, for blocks the tiny models do not have. */
+class Qwen35KernelsTest {
+
+    static final Device DEVICE = LlamaTest.DEVICE;
+
+    @ParameterizedTest
+    @CsvSource({"2048, 512, 0, 1", "2048, 1024, 2, 4", "4096, 4096, 0, 1", "1536, 512, 2, 3", "512, 128, 0, 1",
+        "16384, 8192, 0, 1"})
+    void rotatesAsTheJavaVersion(int width, int block, int nk, int rep) {
+        Random r = new Random(width + block);
+        int rows = 3;
+        float[] x = new float[rows * width];
+        float[] signs = new float[width];
+        for (int i = 0; i < x.length; i++) {
+            x[i] = (float) r.nextGaussian();
+        }
+        for (int i = 0; i < width; i++) {
+            signs[i] = r.nextBoolean() ? 1 : -1;
+        }
+        double[] expected = new double[x.length];
+        double[] xd = new double[x.length];
+        double[] sd = new double[width];
+        for (int i = 0; i < x.length; i++) {
+            xd[i] = x[i];
+        }
+        for (int i = 0; i < width; i++) {
+            sd[i] = signs[i];
+        }
+        Qwen35Kernels.ROTATE.reference().run(new double[][] {xd, sd}, expected, new int[] {width, block, nk, rep},
+                new float[0]);
+        float[] want = new float[x.length];
+        for (int i = 0; i < x.length; i++) {
+            want[i] = (float) expected[i];
+        }
+        Tensor got = Qwen35Kernels.rotate(Tensor.of(Shape.of(rows, width), x, DEVICE),
+                Tensor.of(Shape.of(width), signs, DEVICE), width, block, nk, rep);
+        assertArrayEquals(want, got.to(DType.FLOAT32).toArray(), 1e-4f);
+    }
+}
