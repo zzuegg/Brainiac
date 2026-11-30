@@ -204,6 +204,32 @@ void main() {
                 for (; r < stop && (r & 3u) != 0u; r++) {
                     ACCUMULATE(r, ACC4(crumbs4(p.q.v[((r >> 2) * p.n + c) >> 2], int((r & 3u) * 2u))));
                 }
+                // sixteen rows from four words read before any is used, so more loads are in
+                // flight: a word holds only sixteen levels, and a token's product has few
+                // invocations per column
+                for (; r + 16 <= stop; r += 16) {
+                    uint at = ((r >> 2) * p.n + c) >> 2;
+                    uint w0 = p.q.v[at];
+                    uint w1 = p.q.v[at + stride];
+                    uint w2 = p.q.v[at + 2 * stride];
+                    uint w3 = p.q.v[at + 3 * stride];
+                    ACCUMULATE(r, ACC4(crumbs4(w0, 0)));
+                    ACCUMULATE(r + 1, ACC4(crumbs4(w0, 2)));
+                    ACCUMULATE(r + 2, ACC4(crumbs4(w0, 4)));
+                    ACCUMULATE(r + 3, ACC4(crumbs4(w0, 6)));
+                    ACCUMULATE(r + 4, ACC4(crumbs4(w1, 0)));
+                    ACCUMULATE(r + 5, ACC4(crumbs4(w1, 2)));
+                    ACCUMULATE(r + 6, ACC4(crumbs4(w1, 4)));
+                    ACCUMULATE(r + 7, ACC4(crumbs4(w1, 6)));
+                    ACCUMULATE(r + 8, ACC4(crumbs4(w2, 0)));
+                    ACCUMULATE(r + 9, ACC4(crumbs4(w2, 2)));
+                    ACCUMULATE(r + 10, ACC4(crumbs4(w2, 4)));
+                    ACCUMULATE(r + 11, ACC4(crumbs4(w2, 6)));
+                    ACCUMULATE(r + 12, ACC4(crumbs4(w3, 0)));
+                    ACCUMULATE(r + 13, ACC4(crumbs4(w3, 2)));
+                    ACCUMULATE(r + 14, ACC4(crumbs4(w3, 4)));
+                    ACCUMULATE(r + 15, ACC4(crumbs4(w3, 6)));
+                }
                 for (; r + 8 <= stop; r += 8) {
                     uint at = ((r >> 2) * p.n + c) >> 2;
                     uint w = p.q.v[at];

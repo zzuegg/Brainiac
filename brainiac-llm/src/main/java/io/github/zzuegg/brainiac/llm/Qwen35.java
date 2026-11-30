@@ -31,7 +31,9 @@ import java.util.stream.IntStream;
  * file in its formats (see {@link Gguf#blocks}), so the model takes about its file size in
  * memory. Everything between them (norms, the convolution, the recurrences, attention over
  * the cache) is computed on the host in float32, one sequence and token at a time, as
- * llama.cpp's graph for this architecture computes it. The multi-token-prediction block
+ * llama.cpp's graph for this architecture computes it. On any other device a dense model's
+ * whole pass runs there instead ({@link Qwen35Kernels}), with its caches and states, so the
+ * host waits once per pass rather than around every product. The multi-token-prediction block
  * some files carry is not used.
  */
 public final class Qwen35 implements LanguageModel, AutoCloseable {
