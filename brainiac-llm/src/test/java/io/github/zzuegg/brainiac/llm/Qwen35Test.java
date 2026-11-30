@@ -200,6 +200,29 @@ class Qwen35Test {
         }
     }
 
+    /** A cached state stays whole while the state it was copied from reads on (an agent's next step). */
+    @ParameterizedTest
+    @ValueSource(strings = {"qwen35/model.gguf", "qwen35/hadamard.gguf"})
+    void cachedPrefixesOutliveTheStatesTheyCameFrom(String file) {
+        try (Qwen35 model = full(Qwen35.load(resource(file), DEVICE, true))) {
+            PrefixCache cache = new PrefixCache(model, 4);
+            PrefixCache.Prefill p = cache.prefill(Arrays.copyOf(TOKENS, 4));
+            LanguageModel.State s = p.state();
+            model.next(s, new int[][] {{TOKENS[4], TOKENS[5]}}, null);   // replaces, and releases, what it read
+            cache.insert(Arrays.copyOf(TOKENS, 6), s);
+            model.next(s, new int[][] {{TOKENS[6]}}, null);
+            model.next(s, new int[][] {{TOKENS[7]}}, null);
+            s.close();
+            PrefixCache.Prefill q = cache.prefill(TOKENS);
+            assertEquals(6, q.reused());
+            LanguageModel.State fresh = model.newState(1);
+            float[] expected = model.next(fresh, new int[][] {TOKENS}, null).toArray();
+            assertArrayEquals(expected, q.logits().toArray(), 1e-3f);
+            q.state().close();
+            fresh.close();
+        }
+    }
+
     @ParameterizedTest
     @ValueSource(strings = {"qwen35/model.gguf", "qwen35moe/model.gguf"})
     void scoresContinuationsFromACopiedState(String file) throws IOException {

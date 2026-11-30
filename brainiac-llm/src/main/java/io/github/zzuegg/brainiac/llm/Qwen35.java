@@ -1895,6 +1895,8 @@ public final class Qwen35 implements LanguageModel, SelfDrafting, AutoCloseable 
             states = other.states;
             conv = other.conv.copy();   // a row's own: a step releases what it replaces
             ssm = other.ssm.copy();
+            // copied now: the other row's next step releases the tensors a pending copy would read
+            Tensor.evaluate(List.of(conv, ssm));
             ssmAt = other.ssmAt;
         }
 
