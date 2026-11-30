@@ -1993,6 +1993,11 @@ public final class VulkanBackend implements Backend {
      * -Dbrainiac.vulkan.packedCrumbsWide}): on an RX 9070 XT only the widest of a 27B model's
      * products (17408 columns) gained, by a tenth, and the narrower ones lost.
      */
+    /** Whether per-width settings of packed products are read ({@code -Dbrainiac.vulkan.packedPerWidth=true}). */
+    private static boolean perWidth() {
+        return Boolean.getBoolean("brainiac.vulkan.packedPerWidth");
+    }
+
     private static int packedCrumbsWide() {   // read each time, so that a benchmark can compare
         return Integer.getInteger("brainiac.vulkan.packedCrumbsWide", 16384);
     }
@@ -2585,11 +2590,21 @@ public final class VulkanBackend implements Backend {
                 ? n >= (m == 1 ? packedCrumbsWide() : packedCrumbsWideRows()) && m != 2 && m <= 4 && k % 4 == 0
                         && p.group() % 4 == 0
                 : m == 1 && tuning.get("packedWide") != 0);
+        // per product width, for measuring: -Dbrainiac.vulkan.packedWide.<n>=0|1 and packedPieces.<n>
+        Integer forcedWide = perWidth() ? Integer.getInteger("brainiac.vulkan.packedWide." + n) : null;
+        if (forcedWide != null && m == 1 && n % 16 == 0 && ((p.layout() >> 8) & 15) == 0
+                && (!crumbs || k % 4 == 0 && p.group() % 4 == 0)) {
+            wide = forcedWide != 0;
+        }
         int columnGroups = ceil(n, wide ? 512 : 128);
         // enough pieces to fill the device, of at least PACKED_PIECE rows each, as matvec does:
         // with 256 a 896-wide model ran only 28 work groups and decoded at half f16's speed
         int pieces = Math.max(1, Math.min(ceil(k, (int) tuning.get("packedPiece")),
                 (int) tuning.get("packedGroups") / columnGroups));
+        Integer forcedPieces = perWidth() ? Integer.getInteger("brainiac.vulkan.packedPieces." + n) : null;
+        if (forcedPieces != null && m == 1) {
+            pieces = Math.max(1, Math.min(forcedPieces, ceil(k, 64)));
+        }
         int whole = wide && crumbs ? 4 : 2;   // pieces of whole pairs (quads) of rows
         int chunk = ceil(ceil(k, pieces), whole) * whole;
         pieces = ceil(k, chunk);

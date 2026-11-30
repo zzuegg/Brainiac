@@ -33,6 +33,7 @@ import java.util.function.Function;
  * llmbench model.gguf draft [--draft 3] [--tg 128] [--reps 3] [--prompt text.txt]
  * llmbench model.gguf steps [--draft 4] [--tg 32] [--only n]
  * llmbench - matmuls [--tg 200]
+ * llmbench model.gguf sweep [--widths 17408,5120] [--tg 32] [--reps 3]
  * </pre>
  *
  * <p>{@code steps} times the parts of a speculative step, each {@code --tg} times after a
@@ -43,6 +44,10 @@ import java.util.function.Function;
  * <p>{@code matmuls} (no model) times products of 1 to 8 rows by ternary matrices of a 27B
  * model's shapes, {@code --tg} times each, in the backend's settings that choose the kernel;
  * the products go through copies of the matrix larger than the GPU's caches together.
+ *
+ * <p>{@code sweep} (Vulkan) times generation, {@code --tg} tokens the best of {@code --reps},
+ * with the one-row packed products of each width in {@code --widths} read by each kernel (four
+ * or sixteen columns per invocation) in each number of pieces, the others as tuned.
  *
  * <p>{@code draft} compares greedy generation after a text prompt with and without the
  * model's own draft block ({@link Generator#speculative(int[], int, Generator.Options,
@@ -87,6 +92,7 @@ public final class LlmBenchExample {
         int draft = 3;
         Path promptFile = null;
         int only = 0;
+        int[] widths = {17408};
         for (int i = 2; i < args.length; i++) {
             switch (args[i]) {
                 case "--device" -> deviceName = args[++i];
@@ -102,6 +108,8 @@ public final class LlmBenchExample {
                 case "--draft" -> draft = Integer.parseInt(args[++i]);
                 case "--prompt" -> promptFile = Path.of(args[++i]);
                 case "--only" -> only = Integer.parseInt(args[++i]);
+                case "--widths" -> widths = java.util.Arrays.stream(args[++i].split(",")).mapToInt(Integer::parseInt)
+                        .toArray();
                 default -> throw new IllegalArgumentException("unknown option " + args[i]);
             }
         }
@@ -124,6 +132,7 @@ public final class LlmBenchExample {
             case "knowledge" -> knowledge(model, path, sets, limit, ppl, ctx, chunks);
             case "draft" -> draft(model, path, draft, tg, reps, promptFile);
             case "steps" -> steps(model, draft, tg, only);
+            case "sweep" -> sweep(model, widths, tg, reps);
             default -> throw new IllegalArgumentException("speed, knowledge, draft or steps, not " + what);
         }
     }
@@ -331,6 +340,38 @@ public final class LlmBenchExample {
                 }
             }
             state.close();
+        }
+    }
+
+    private static void sweep(LanguageModel model, int[] widths, int tg, int reps) {
+        Random random = new Random(1);
+        int vocab = model.vocabSize();
+        System.setProperty("brainiac.vulkan.packedPerWidth", "true");
+        generate(model, randomTokens(random, vocab, 1)[0], 8);
+        double base = Double.MAX_VALUE;
+        for (int r = 0; r < reps; r++) {
+            base = Math.min(base, generate(model, randomTokens(random, vocab, 1)[0], tg) / tg * 1e3);
+        }
+        System.out.printf(Locale.ROOT, "as tuned: %.2f ms per token%n", base);
+        int[] pieceCounts = {1, 2, 3, 4, 6, 8, 12, 16, 24, 32};
+        for (int n : widths) {
+            System.out.printf(Locale.ROOT, "width %d, ms per token (columns per invocation x pieces):%n", n);
+            for (int wide = 0; wide < 2; wide++) {
+                StringBuilder line = new StringBuilder(String.format(Locale.ROOT, "  %2d:", wide == 1 ? 16 : 4));
+                System.setProperty("brainiac.vulkan.packedWide." + n, Integer.toString(wide));
+                for (int pieces : pieceCounts) {
+                    System.setProperty("brainiac.vulkan.packedPieces." + n, Integer.toString(pieces));
+                    generate(model, randomTokens(random, vocab, 1)[0], 4);
+                    double best = Double.MAX_VALUE;
+                    for (int r = 0; r < reps; r++) {
+                        best = Math.min(best, generate(model, randomTokens(random, vocab, 1)[0], tg) / tg * 1e3);
+                    }
+                    line.append(String.format(Locale.ROOT, " %d:%.2f", pieces, best));
+                }
+                System.out.println(line);
+            }
+            System.clearProperty("brainiac.vulkan.packedWide." + n);
+            System.clearProperty("brainiac.vulkan.packedPieces." + n);
         }
     }
 
