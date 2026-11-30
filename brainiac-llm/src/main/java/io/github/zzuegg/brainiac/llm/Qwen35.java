@@ -310,7 +310,10 @@ public final class Qwen35 implements LanguageModel, AutoCloseable {
         for (int i = 0; i < blocks.length; i++) {
             Block b = blocks[i];
             OnDevice w = onDevice[i];
-            Tensor h = dead(dead, rmsNorm(x, w.attnNorm(), c.eps()));
+            Proj[] first = b.delta() != null ? b.delta().inputs() : b.attention().inputs();
+            Tensor h = dead(dead, Hadamard.shared(d, first)
+                    ? first[0].rotation().fused(1, x, null, w.attnNorm(), d, c.eps())
+                    : rmsNorm(x, w.attnNorm(), c.eps()));
             Tensor y;
             if (b.delta() != null) {
                 y = b.delta().forward(h, n, row.deltaOnDevice(i, c, device), w, c, dead);
@@ -322,10 +325,16 @@ public final class Qwen35 implements LanguageModel, AutoCloseable {
             }
             dead.add(x);
             x = x.add(y);
-            h = dead(dead, rmsNorm(x, w.postNorm(), c.eps()));
             Dense f = (Dense) b.ffn();
-            Tensor act = dead(dead, f.gate().apply(h, dead).activation(ActivationOp.SILU, 0));
-            Tensor down = f.down().apply(dead(dead, act.mul(f.up().apply(h, dead))), dead);
+            h = dead(dead, Hadamard.shared(d, f.gate(), f.up())
+                    ? f.gate().rotation().fused(1, x, null, w.postNorm(), d, c.eps())
+                    : rmsNorm(x, w.postNorm(), c.eps()));
+            Tensor gate = f.gate().apply(h, dead);
+            Tensor up = f.up().apply(h, dead);
+            Tensor act = Hadamard.shared(f.down().in(), f.down())
+                    ? f.down().rotation().fused(2, gate, up, null, f.down().in(), c.eps())
+                    : gate.activation(ActivationOp.SILU, 0).mul(up);
+            Tensor down = f.down().apply(dead(dead, act), dead);
             dead.add(x);
             x = x.add(down);
             Tensor.evaluate(List.of(x));   // nothing deferred still reads what is released
@@ -650,6 +659,52 @@ public final class Qwen35 implements LanguageModel, AutoCloseable {
                 memo.signs = v;
                 memo.permute = permute;
                 return memo.out;
+            }
+        }
+
+        /**
+         * Whether these projections of one input all rotate it in the same way, by a block
+         * that {@link Qwen35Kernels#ROTATE_FUSED} transforms, with no permutation.
+         */
+        static boolean shared(int width, Proj... ps) {
+            Hadamard first = ps[0].rotation();
+            if (first == null || first.permute || first.block > Qwen35Kernels.LARGEST_BLOCK
+                    || Integer.bitCount(first.block) != 1 || width % first.block != 0) {
+                return false;
+            }
+            float[] s = first.signs(width);
+            for (Proj p : ps) {
+                Hadamard h = p.rotation();
+                if (h == null || h.permute || h.block != first.block || h.signs(width) != s || h.memo != first.memo) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        /**
+         * RMSNorm (mode 1, {@code norm}) or SwiGLU (mode 2, {@code up}) of {@code x} and this
+         * rotation in one kernel; the result counts as its own rotation, so the projections
+         * {@link #shared} found take it as it is.
+         */
+        Tensor fused(int mode, Tensor x, Tensor up, Tensor norm, int width, float eps) {
+            float[] v = signs(width);
+            synchronized (memo) {
+                if (v == null) {
+                    v = memo.ones.computeIfAbsent(width, wd -> {
+                        float[] ones = new float[wd];
+                        Arrays.fill(ones, 1);
+                        return ones;
+                    });
+                }
+                float[] key = v;
+                Tensor s = memo.onDevice.computeIfAbsent(v, a -> Tensor.of(Shape.of(key.length), key, x.device()));
+                Tensor out = Qwen35Kernels.rotateFused(mode, x, up, norm, s, width, block, eps);
+                memo.in = out;
+                memo.out = out;
+                memo.signs = v;
+                memo.permute = false;
+                return out;
             }
         }
 
@@ -1041,6 +1096,11 @@ public final class Qwen35 implements LanguageModel, AutoCloseable {
             return o.apply(out, n);
         }
 
+        /** The projections of the block's normalized input. */
+        Proj[] inputs() {
+            return qkv != null ? new Proj[] {qkv} : new Proj[] {q, k, v};
+        }
+
         /** As {@link #forward(float[], int, KvCache, int, Config)} on the device, with the cache there. */
         Tensor forward(Tensor h, int n, KvOnDevice cache, Tensor[] rope, OnDevice w, Config c, List<Tensor> dead) {
             int hd = c.headDim();
@@ -1225,6 +1285,20 @@ public final class Qwen35 implements LanguageModel, AutoCloseable {
                 }
             });
             return this.out.apply(out, n);
+        }
+
+        /** The projections of the block's normalized input. */
+        Proj[] inputs() {
+            List<Proj> ps = new ArrayList<>(List.of(qkv));
+            if (z != null) {
+                ps.add(z);
+            }
+            if (betaAlpha != null) {
+                ps.add(betaAlpha);
+            } else {
+                ps.addAll(List.of(beta, alpha));
+            }
+            return ps.toArray(Proj[]::new);
         }
 
         /** As {@link #forward(float[], int, Recurrent, Config)} on the device, with the state there. */

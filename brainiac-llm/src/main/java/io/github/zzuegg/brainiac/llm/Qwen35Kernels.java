@@ -163,6 +163,104 @@ final class Qwen35Kernels {
                 }
             }""", ROTATE.reference());
 
+    /**
+     * The rotation of what comes before a product, in the same kernel: {@code ints[2]} = 1 for
+     * RMSNorm of the rows by {@code x3}'s weights, 2 for SwiGLU of {@code x0} (gate) and {@code
+     * x1} (up); no permutation. A work group per block (any power of two up to {@value
+     * #LARGEST_BLOCK}), in turn over the blocks when there are more blocks than groups.
+     */
+    static final Kernel ROTATE_FUSED = Kernel.of("qwen35_rotate_fused", 4, """
+            shared float sh[4096];
+            shared float red[GROUP];
+            void main() {
+                uint l = gl_LocalInvocationID.x;
+                uint group = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+                uint groups = gl_NumWorkGroups.x * gl_NumWorkGroups.y;
+                uint width = uint(p.ints[0]);
+                uint b = uint(p.ints[1]);
+                uint mode = uint(p.ints[2]);
+                uint blocks = p.n / b;
+                for (uint blk = group; blk < blocks; blk += groups) {
+                    uint base = blk * b;
+                    uint row = base / width;
+                    uint c0 = base % width;
+                    float scale = inversesqrt(float(b));
+                    if (mode == 1u) {
+                        float ss = 0.0;
+                        for (uint e = l; e < width; e += GROUP) {
+                            float v = float(LOAD(p.x0, row * width + e));
+                            ss += v * v;
+                        }
+                        red[l] = ss;
+                        barrier();
+                        for (uint s = GROUP / 2; s > 0u; s >>= 1) {
+                            if (l < s) {
+                                red[l] += red[l + s];
+                            }
+                            barrier();
+                        }
+                        scale *= inversesqrt(red[0] / float(width) + p.floats[0]);
+                    }
+                    for (uint e = l; e < b; e += GROUP) {
+                        float v = float(LOAD(p.x0, base + e));
+                        if (mode == 1u) {
+                            v *= float(LOAD(p.x3, c0 + e));
+                        } else if (mode == 2u) {
+                            v = v / (1.0 + exp(-v)) * float(LOAD(p.x1, base + e));
+                        }
+                        sh[e] = v * float(LOAD(p.x2, c0 + e));
+                    }
+                    barrier();
+                    for (uint h = 1u; h < b; h <<= 1) {
+                        for (uint q = l; q < b / 2u; q += GROUP) {
+                            uint i = (q / h) * 2u * h + q % h;
+                            float x = sh[i];
+                            float y = sh[i + h];
+                            sh[i] = x + y;
+                            sh[i + h] = x - y;
+                        }
+                        barrier();
+                    }
+                    for (uint e = l; e < b; e += GROUP) {
+                        STORE(p.y, base + e, ACC(sh[e] * scale));
+                    }
+                    barrier();
+                }
+            }""", (in, out, ints, floats) -> {
+                int width = ints[0];
+                int b = ints[1];
+                int mode = ints[2];
+                double[] x = new double[out.length];
+                for (int g = 0; g < out.length; g++) {
+                    int c = g % width;
+                    float v = (float) in[0][g];
+                    if (mode == 2) {
+                        v = v / (1 + (float) Math.exp(-v)) * (float) in[1][g];
+                    }
+                    x[g] = v;
+                }
+                if (mode == 1) {
+                    for (int r = 0; r < out.length / width; r++) {
+                        double ss = 0;
+                        for (int c = 0; c < width; c++) {
+                            ss += x[r * width + c] * x[r * width + c];
+                        }
+                        float rs = (float) (1 / Math.sqrt(ss / width + floats[0]));
+                        for (int c = 0; c < width; c++) {
+                            x[r * width + c] = (float) x[r * width + c] * rs * (float) in[3][c];
+                        }
+                    }
+                }
+                ROTATE.reference().run(new double[][] {x, in[2]}, out, new int[] {width, b, 0, 1}, new float[0]);
+            });
+
+    /** {@link #ROTATE_FUSED}'s RMSNorm (mode 1) or SwiGLU (mode 2) and rotation; {@code up} and {@code norm} as the mode needs. */
+    static Tensor rotateFused(int mode, Tensor x, Tensor up, Tensor norm, Tensor signs, int width, int block,
+            float eps) {
+        return Tensor.custom(ROTATE_FUSED, x.shape(), DType.FLOAT32, new int[] {width, block, mode, 0},
+                new float[] {eps}, x, up == null ? x : up, signs, norm == null ? signs : norm);
+    }
+
     static Tensor rotate(Tensor x, Tensor signs, int width, int block, int nk, int rep) {
         Kernel k = block > GROUP && block <= LARGEST_BLOCK ? ROTATE_BLOCKS : ROTATE;
         return Tensor.custom(k, x.shape(), DType.FLOAT32, new int[] {width, block, nk, rep}, new float[0], x, signs);
