@@ -1993,13 +1993,18 @@ public final class VulkanBackend implements Backend {
      * -Dbrainiac.vulkan.packedCrumbsWide}): on an RX 9070 XT only the widest of a 27B model's
      * products (17408 columns) gained, by a tenth, and the narrower ones lost.
      */
-    private static final int PACKED_CRUMBS_WIDE = Integer.getInteger("brainiac.vulkan.packedCrumbsWide", 16384);
+    private static int packedCrumbsWide() {   // read each time, so that a benchmark can compare
+        return Integer.getInteger("brainiac.vulkan.packedCrumbsWide", 16384);
+    }
+
     /**
-     * As {@link #PACKED_CRUMBS_WIDE} for products of 3 or 4 rows, as speculative decoding checks
+     * As {@link #packedCrumbsWide} for products of 3 or 4 rows, as speculative decoding checks
      * guesses with ({@code -Dbrainiac.vulkan.packedCrumbsWideRows}); 2 rows were faster four
      * columns per invocation on an RX 9070 XT.
      */
-    private static final int PACKED_CRUMBS_WIDE_ROWS = Integer.getInteger("brainiac.vulkan.packedCrumbsWideRows", 0);
+    private static int packedCrumbsWideRows() {
+        return Integer.getInteger("brainiac.vulkan.packedCrumbsWideRows", 0);
+    }
     /** Whether factored scales stay factored on the device ({@code -Dbrainiac.vulkan.packedFactors=false}: float32 per group). */
     private static final boolean PACKED_FACTORS = !"false".equals(System.getProperty("brainiac.vulkan.packedFactors"));
 
@@ -2576,7 +2581,7 @@ public final class VulkanBackend implements Backend {
         // one row, sixteen columns per invocation from 16-byte loads, where the tuning chose it
         boolean crumbs = (p.flags() & Packed.CRUMBS) != 0;
         boolean wide = n % 16 == 0 && ((p.layout() >> 8) & 15) == 0 && (crumbs
-                ? n >= (m == 1 ? PACKED_CRUMBS_WIDE : PACKED_CRUMBS_WIDE_ROWS) && m != 2 && m <= 4 && k % 4 == 0
+                ? n >= (m == 1 ? packedCrumbsWide() : packedCrumbsWideRows()) && m != 2 && m <= 4 && k % 4 == 0
                         && p.group() % 4 == 0
                 : m == 1 && tuning.get("packedWide") != 0);
         int columnGroups = ceil(n, wide ? 512 : 128);

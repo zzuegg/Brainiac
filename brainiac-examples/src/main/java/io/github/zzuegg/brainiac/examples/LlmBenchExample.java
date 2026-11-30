@@ -8,6 +8,7 @@ import io.github.zzuegg.brainiac.llm.Llama;
 import io.github.zzuegg.brainiac.llm.Qwen35;
 import io.github.zzuegg.brainiac.tensor.DType;
 import io.github.zzuegg.brainiac.tensor.Device;
+import io.github.zzuegg.brainiac.tensor.Tensor;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
@@ -31,12 +32,16 @@ import java.util.function.Function;
  *                               [--limit 300] [--ppl wiki.test.raw] [--ctx 512] [--chunks 40]
  * llmbench model.gguf draft [--draft 3] [--tg 128] [--reps 3] [--prompt text.txt]
  * llmbench model.gguf steps [--draft 4] [--tg 32] [--only n]
+ * llmbench - matmuls [--tg 200]
  * </pre>
  *
  * <p>{@code steps} times the parts of a speculative step, each {@code --tg} times after a
  * 64-token prompt: the model reading 1 to {@code --draft} + 1 tokens at once (and going back),
  * the draft block starting after 1 to {@code --draft} + 1 kept tokens, and one more guess;
  * with {@code --only n} only the model reading {@code n} tokens at once, as a profile of it needs.
+ *
+ * <p>{@code matmuls} (no model) times products of 1 to 8 rows by ternary matrices of a 27B
+ * model's shapes, {@code --tg} times each, in the backend's settings that choose the kernel.
  *
  * <p>{@code draft} compares greedy generation after a text prompt with and without the
  * model's own draft block ({@link Generator#speculative(int[], int, Generator.Options,
@@ -103,6 +108,10 @@ public final class LlmBenchExample {
         Device device = want.equals("cpu") ? Device.cpu() : Device.available().stream()
                 .filter(d -> d.name().toLowerCase(Locale.ROOT).contains(want)).findFirst()
                 .orElseThrow(() -> new IllegalArgumentException("no device matches " + want + "; there are " + Device.available()));
+        if (what.equals("matmuls")) {
+            matmuls(device, tg);
+            return;
+        }
         long start = System.nanoTime();
         LanguageModel model = Qwen35.reads(path) ? Qwen35.load(path, device)
                 : Llama.load(path, device, device.kind() == Device.Kind.GPU ? DType.FLOAT16 : DType.FLOAT32);
@@ -322,6 +331,58 @@ public final class LlmBenchExample {
             }
             state.close();
         }
+    }
+
+    private static void matmuls(Device device, int times) {
+        int[][] shapes = {{5120, 17408}, {17408, 5120}, {5120, 10240}, {5120, 6144}, {6144, 5120}, {5120, 12288}};
+        String[][] settings = {{"256", "16384", "0"}, {"512", "16384", "0"}, {"1024", "16384", "0"},
+                {"256", "0", "1000000000"}, {"256", "1000000000", "1000000000"}, {"512", "1000000000", "1000000000"}};
+        System.out.println("microseconds per product; settings: packedGroups/packedCrumbsWide/packedCrumbsWideRows");
+        StringBuilder head = new StringBuilder("| k x n         | m |");
+        for (String[] s : settings) {
+            head.append(String.format(Locale.ROOT, " %-22s |", String.join("/", s)));
+        }
+        System.out.println(head);
+        for (int[] shape : shapes) {
+            int k = shape[0];
+            int n = shape[1];
+            java.util.SplittableRandom r = new java.util.SplittableRandom(k + n);
+            byte[] levels = new byte[k * n];
+            for (int i = 0; i < levels.length; i++) {
+                levels[i] = (byte) r.nextInt(-1, 2);
+            }
+            float[] scales = new float[k / 128 * n];
+            java.util.Arrays.fill(scales, 0.01f);
+            Tensor w = Tensor.packed(io.github.zzuegg.brainiac.tensor.spi.PackedMatrix.of(levels, scales, k, n, 2, 128),
+                    Device.cpu()).to(device);
+            for (int m = 1; m <= 8; m++) {
+                Tensor x = Tensor.uniform(io.github.zzuegg.brainiac.tensor.Shape.of(m, k), -1, 1, r).to(device);
+                StringBuilder line = new StringBuilder(String.format(Locale.ROOT, "| %5d x %5d | %d |", k, n, m));
+                for (String[] s : settings) {
+                    System.setProperty("brainiac.vulkan.packedGroups", s[0]);
+                    System.setProperty("brainiac.vulkan.packedCrumbsWide", s[1]);
+                    System.setProperty("brainiac.vulkan.packedCrumbsWideRows", s[2]);
+                    double best = Double.MAX_VALUE;
+                    for (int rep = 0; rep < 3; rep++) {
+                        List<Tensor> outs = new ArrayList<>();
+                        x.matmul(w).toArray();
+                        long t0 = System.nanoTime();
+                        for (int i = 0; i < times; i++) {
+                            outs.add(x.matmul(w));
+                        }
+                        Tensor.evaluate(outs);
+                        outs.getLast().toArray();
+                        best = Math.min(best, (System.nanoTime() - t0) / 1e3 / times);
+                        outs.forEach(Tensor::release);
+                    }
+                    line.append(String.format(Locale.ROOT, " %22.1f |", best));
+                }
+                System.out.println(line);
+                x.release();
+            }
+            w.release();
+        }
+        System.clearProperty("brainiac.vulkan.packedGroups");
     }
 
     // ---------------------------------------------------------------- knowledge
