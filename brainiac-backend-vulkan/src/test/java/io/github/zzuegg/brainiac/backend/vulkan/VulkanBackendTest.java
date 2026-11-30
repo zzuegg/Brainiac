@@ -939,7 +939,7 @@ class VulkanBackendTest {
     @ParameterizedTest
     @org.junit.jupiter.params.provider.ValueSource(ints = {1, 3, 8, 12, 70})
     void ternaryLevelsGoFourToAByte(int m) {
-        for (int[] dims : new int[][] {{256, 77}, {768, 256}}) {
+        for (int[] dims : new int[][] {{256, 77}, {768, 256}, {256, 16384}}) {
             int rows = dims[0];
             int cols = dims[1];
             SplittableRandom r = new SplittableRandom(m + rows);

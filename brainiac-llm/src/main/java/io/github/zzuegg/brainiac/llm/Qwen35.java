@@ -462,12 +462,12 @@ public final class Qwen35 implements LanguageModel, AutoCloseable {
      * {@code H (D x)}; a folded embedding table's rows come back as {@code D (H z)}.
      */
     private record Rotations(int block, Map<Integer, float[]> signs, Set<String> weights, Set<String> inverses,
-            boolean grouped, Config config) {
+            boolean grouped, Config config, Memo memo) {
 
         static Rotations of(Gguf g, Config c) {
             Map<String, Object> m = g.metadata();
             if (!m.containsKey("prism.hadamard.version")) {
-                return new Rotations(0, Map.of(), Set.of(), Set.of(), false, c);
+                return new Rotations(0, Map.of(), Set.of(), Set.of(), false, c, new Memo());
             }
             int version = ((Number) m.get("prism.hadamard.version")).intValue();
             if (version != 1 && version != 2) {
@@ -511,7 +511,7 @@ public final class Qwen35 implements LanguageModel, AutoCloseable {
                 weights.add("token_embd.weight");   // the tied output reads the latent embedding
             }
             boolean grouped = Boolean.TRUE.equals(m.get("prism.hadamard.gdn_v_grouped"));
-            return new Rotations(block, signs, weights, inverses, grouped, c);
+            return new Rotations(block, signs, weights, inverses, grouped, c, new Memo());
         }
 
         /** The transform of a weight's input, or null if it has none. */
@@ -535,8 +535,18 @@ public final class Qwen35 implements LanguageModel, AutoCloseable {
             int width = name.equals("token_embd.weight") || name.equals("output.weight") ? config.embd() : -1;
             return new Hadamard(block, width < 0 ? null : signs.get(width), signs,
                     grouped && name.contains(".ssm_out."),
-                    config);
+                    config, memo);
         }
+    }
+
+    /** The rotations' signs on the device and the last rotation done, shared by a model's weights. */
+    private static final class Memo {
+        final Map<float[], Tensor> onDevice = new java.util.IdentityHashMap<>();
+        final Map<Integer, float[]> ones = new HashMap<>();
+        Tensor in;
+        Tensor out;
+        float[] signs;
+        boolean permute;
     }
 
     /** One weight's rotation; the signs are found by the input width when not known up front. */
@@ -547,7 +557,11 @@ public final class Qwen35 implements LanguageModel, AutoCloseable {
         private final boolean permute;
         private final Config config;
 
-        Hadamard(int block, float[] fixedSigns, Map<Integer, float[]> signs, boolean permute, Config config) {
+        private final Memo memo;
+
+        Hadamard(int block, float[] fixedSigns, Map<Integer, float[]> signs, boolean permute, Config config,
+                Memo memo) {
+            this.memo = memo;
             this.block = block;
             this.fixedSigns = fixedSigns;
             this.signs = signs;
@@ -588,20 +602,32 @@ public final class Qwen35 implements LanguageModel, AutoCloseable {
             }
         }
 
-        private final Map<Integer, Tensor> onDevice = new java.util.concurrent.ConcurrentHashMap<>();
-
-        /** {@code H (D P x)} of the rows of {@code x} on its device. */
+        /**
+         * {@code H (D P x)} of the rows of {@code x} on its device; the projections of one input
+         * by the same signs (a block's query, key, value and gates) share one rotation of it.
+         */
         Tensor forward(Tensor x, int width) {
-            Tensor s = onDevice.computeIfAbsent(width, wd -> {
-                float[] v = signs(wd);
+            float[] v = signs(width);
+            synchronized (memo) {
                 if (v == null) {
-                    v = new float[wd];
-                    Arrays.fill(v, 1);
+                    v = memo.ones.computeIfAbsent(width, wd -> {
+                        float[] ones = new float[wd];
+                        Arrays.fill(ones, 1);
+                        return ones;
+                    });
                 }
-                return Tensor.of(Shape.of(wd), v, x.device());
-            });
-            int nk = permute ? config.keyHeads() : 0;
-            return Qwen35Kernels.rotate(x, s, width, block, nk, permute ? config.valueHeads() / nk : 1);
+                if (memo.in == x && memo.signs == v && memo.permute == permute) {
+                    return memo.out;
+                }
+                float[] key = v;
+                Tensor s = memo.onDevice.computeIfAbsent(v, a -> Tensor.of(Shape.of(key.length), key, x.device()));
+                int nk = permute ? config.keyHeads() : 0;
+                memo.out = Qwen35Kernels.rotate(x, s, width, block, nk, permute ? config.valueHeads() / nk : 1);
+                memo.in = x;
+                memo.signs = v;
+                memo.permute = permute;
+                return memo.out;
+            }
         }
 
         /** {@code D (H z)} of one looked-up row, in place. */

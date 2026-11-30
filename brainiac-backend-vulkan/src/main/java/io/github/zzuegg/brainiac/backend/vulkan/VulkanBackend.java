@@ -1988,11 +1988,12 @@ public final class VulkanBackend implements Backend {
      */
     private static final boolean PACKED_CRUMBS = !"false".equals(System.getProperty("brainiac.vulkan.packedCrumbs"));
     /**
-     * Whether one-row products by 2-bit levels read sixteen columns of four rows per 16-byte
-     * load ({@code -Dbrainiac.vulkan.packedCrumbsWide=false}: four columns per word).
+     * The fewest columns for which one-row products by 2-bit levels read sixteen columns of four
+     * rows per 16-byte load rather than four columns per word ({@code
+     * -Dbrainiac.vulkan.packedCrumbsWide}): on an RX 9070 XT only the widest of a 27B model's
+     * products (17408 columns) gained, by a tenth, and the narrower ones lost.
      */
-    private static final boolean PACKED_CRUMBS_WIDE =
-            !"false".equals(System.getProperty("brainiac.vulkan.packedCrumbsWide"));
+    private static final int PACKED_CRUMBS_WIDE = Integer.getInteger("brainiac.vulkan.packedCrumbsWide", 16384);
     /** Whether factored scales stay factored on the device ({@code -Dbrainiac.vulkan.packedFactors=false}: float32 per group). */
     private static final boolean PACKED_FACTORS = !"false".equals(System.getProperty("brainiac.vulkan.packedFactors"));
 
@@ -2569,7 +2570,7 @@ public final class VulkanBackend implements Backend {
         // one row, sixteen columns per invocation from 16-byte loads, where the tuning chose it
         boolean crumbs = (p.flags() & Packed.CRUMBS) != 0;
         boolean wide = m == 1 && n % 16 == 0 && ((p.layout() >> 8) & 15) == 0 && (crumbs
-                ? PACKED_CRUMBS_WIDE && k % 4 == 0 && p.group() % 4 == 0
+                ? n >= PACKED_CRUMBS_WIDE && k % 4 == 0 && p.group() % 4 == 0
                 : tuning.get("packedWide") != 0);
         int columnGroups = ceil(n, wide ? 512 : 128);
         // enough pieces to fill the device, of at least PACKED_PIECE rows each, as matvec does:
@@ -2821,6 +2822,9 @@ public final class VulkanBackend implements Backend {
 
     /** Pipelines of user kernels, by kernel, number format and source. */
     private final Map<String, String> customShaders = new HashMap<>();
+    /** The same by kernel object (kept while the kernel is), for the calls after the first. */
+    private final Map<io.github.zzuegg.brainiac.tensor.Kernel, Map<DType, String>> customByKernel =
+            new java.util.WeakHashMap<>();
 
     /**
      * Runs a user kernel's shader, compiled on first use for the output's format; kernels
@@ -2841,14 +2845,21 @@ public final class VulkanBackend implements Backend {
         VkStorage[] all = java.util.Arrays.copyOf(originals, inputs.length + 1);
         all[inputs.length] = y;
         eager(all);
-        String key = kernel.name() + "\n" + y.dtype + "\n" + kernel.inputs() + "\n" + kernel.glsl();
-        String name = customShaders.get(key);
+        // by the kernel object first: building the key copies the whole shader text
+        Map<DType, String> known = customByKernel.computeIfAbsent(kernel, k -> new java.util.EnumMap<>(DType.class));
+        String name = known.get(y.dtype);
+        String key = name != null ? null
+                : kernel.name() + "\n" + y.dtype + "\n" + kernel.inputs() + "\n" + kernel.glsl();
+        if (name == null) {
+            name = customShaders.get(key);
+        }
         if (name == null) {
             byte[] code = compiler.compile(compiler.source(kernel.header() + kernel.glsl(), y.dtype));
             name = "custom#" + kernel.name() + "#" + customShaders.size();
             vk.register(name, code);
             customShaders.put(key, name);
         }
+        known.put(y.dtype, name);
         VkStorage[] xs = new VkStorage[inputs.length];
         VkContext.Slot[] reads = new VkContext.Slot[inputs.length];
         for (int i = 0; i < inputs.length; i++) {
