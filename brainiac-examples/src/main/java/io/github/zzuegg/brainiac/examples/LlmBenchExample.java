@@ -30,12 +30,13 @@ import java.util.function.Function;
  * llmbench model.gguf knowledge [--mmlu mmlu.jsonl] [--arc arc.jsonl] [--hellaswag hs.jsonl]
  *                               [--limit 300] [--ppl wiki.test.raw] [--ctx 512] [--chunks 40]
  * llmbench model.gguf draft [--draft 3] [--tg 128] [--reps 3] [--prompt text.txt]
- * llmbench model.gguf steps [--draft 4] [--tg 32]
+ * llmbench model.gguf steps [--draft 4] [--tg 32] [--only n]
  * </pre>
  *
  * <p>{@code steps} times the parts of a speculative step, each {@code --tg} times after a
  * 64-token prompt: the model reading 1 to {@code --draft} + 1 tokens at once (and going back),
- * the draft block starting after 1 to {@code --draft} + 1 kept tokens, and one more guess.
+ * the draft block starting after 1 to {@code --draft} + 1 kept tokens, and one more guess;
+ * with {@code --only n} only the model reading {@code n} tokens at once, as a profile of it needs.
  *
  * <p>{@code draft} compares greedy generation after a text prompt with and without the
  * model's own draft block ({@link Generator#speculative(int[], int, Generator.Options,
@@ -79,6 +80,7 @@ public final class LlmBenchExample {
         Path ppl = null;
         int draft = 3;
         Path promptFile = null;
+        int only = 0;
         for (int i = 2; i < args.length; i++) {
             switch (args[i]) {
                 case "--device" -> deviceName = args[++i];
@@ -93,6 +95,7 @@ public final class LlmBenchExample {
                 case "--chunks" -> chunks = Integer.parseInt(args[++i]);
                 case "--draft" -> draft = Integer.parseInt(args[++i]);
                 case "--prompt" -> promptFile = Path.of(args[++i]);
+                case "--only" -> only = Integer.parseInt(args[++i]);
                 default -> throw new IllegalArgumentException("unknown option " + args[i]);
             }
         }
@@ -110,7 +113,7 @@ public final class LlmBenchExample {
             case "speed" -> speed(model, pp, tg, reps);
             case "knowledge" -> knowledge(model, path, sets, limit, ppl, ctx, chunks);
             case "draft" -> draft(model, path, draft, tg, reps, promptFile);
-            case "steps" -> steps(model, draft, tg);
+            case "steps" -> steps(model, draft, tg, only);
             default -> throw new IllegalArgumentException("speed, knowledge, draft or steps, not " + what);
         }
     }
@@ -237,7 +240,7 @@ public final class LlmBenchExample {
         System.out.println("text: " + tok.decode(last.output().tokens(), true).replace('\n', ' '));
     }
 
-    private static void steps(LanguageModel model, int most, int times) {
+    private static void steps(LanguageModel model, int most, int times, int only) {
         if (!(model instanceof io.github.zzuegg.brainiac.llm.SelfDrafting self) || !self.drafts()) {
             throw new IllegalArgumentException("the model has no draft block");
         }
@@ -246,6 +249,27 @@ public final class LlmBenchExample {
         int[] prompt = randomTokens(random, vocab, 64);
         System.out.println("| part            |   ms  |");
         System.out.println("| --------------- | ----- |");
+        if (only > 0) {
+            // one size of read only, as a device profile of it needs
+            LanguageModel.State state = self.draftingState();
+            model.next(state, new int[][] {prompt}, null).toArray();
+            int base = state.length();
+            long t0 = 0;
+            for (int r = -4; r < times; r++) {
+                if (r == 0) {
+                    t0 = System.nanoTime();
+                }
+                if (only == 1) {
+                    model.next(state, new int[][] {{random.nextInt(vocab)}}, null).toArray();
+                } else {
+                    model.nextAll(state, new int[][] {randomTokens(random, vocab, only)}).toArray();
+                    state = state.truncate(base);
+                }
+            }
+            System.out.printf(Locale.ROOT, "| read %d          | %5.2f |%n", only, (System.nanoTime() - t0) / 1e6 / times);
+            state.close();
+            return;
+        }
         for (int round = 0; round < 2; round++) {   // the first round warms up
             LanguageModel.State state = self.draftingState();
             model.next(state, new int[][] {prompt}, null).toArray();
