@@ -44,6 +44,7 @@ import java.util.function.Function;
  *                          [--template chat.jinja]
  * llmbench model.gguf ifeval --data ifeval_input_data.jsonl [--limit n] [--max 1536] [--think] [--mtp 1]
  *                            [--show 3] [--out results.jsonl]
+ * llmbench claude-opus-5-5 bfcl|ifeval --api anthropic [--effort low] [--parallel 8] (same options)
  * </pre>
  *
  * <p>{@code context} reads {@code --ctx} random tokens {@code --chunk} at a time, then
@@ -58,7 +59,11 @@ import java.util.function.Function;
  * instructions ({@link InstructionFollowing}) as prompt- and instruction-level accuracy,
  * strict and loose. Both turn thinking off ({@code enable_thinking} false) unless
  * {@code --think}, and with {@code --mtp n} write with the model's own draft block;
- * {@code --template} replaces the model's chat template.
+ * {@code --template} replaces the model's chat template. With {@code --api anthropic} the
+ * first argument is a Claude model, asked through Anthropic's Messages API with the key in
+ * {@code ANTHROPIC_API_KEY}, {@code --parallel} requests at a time, at {@code --effort}
+ * (thinking cannot be turned off on the newest models; {@code low} is the least of it), with
+ * the tools offered natively and checked as the local models' calls are.
  *
  * <p>{@code steps} times the parts of a speculative step, each {@code --tg} times after a
  * 64-token prompt: the model reading 1 to {@code --draft} + 1 tokens at once (and going back),
@@ -128,6 +133,9 @@ public final class LlmBenchExample {
         boolean kv8 = false;
         int reserve = 0;
         int chunk = 2048;
+        String api = null;
+        String effort = "low";
+        int parallel = 8;
         for (int i = 2; i < args.length; i++) {
             switch (args[i]) {
                 case "--device" -> deviceName = args[++i];
@@ -156,6 +164,9 @@ public final class LlmBenchExample {
                 case "--kv8" -> kv8 = true;
                 case "--reserve" -> reserve = Integer.parseInt(args[++i]);
                 case "--chunk" -> chunk = Integer.parseInt(args[++i]);
+                case "--api" -> api = args[++i];
+                case "--effort" -> effort = args[++i];
+                case "--parallel" -> parallel = Integer.parseInt(args[++i]);
                 default -> throw new IllegalArgumentException("unknown option " + args[i]);
             }
         }
@@ -163,6 +174,18 @@ public final class LlmBenchExample {
         Device device = want.equals("cpu") ? Device.cpu() : Device.available().stream()
                 .filter(d -> d.name().toLowerCase(Locale.ROOT).contains(want)).findFirst()
                 .orElseThrow(() -> new IllegalArgumentException("no device matches " + want + "; there are " + Device.available()));
+        if (api != null) {
+            if (!api.equals("anthropic")) {
+                throw new IllegalArgumentException("--api takes anthropic, not " + api);
+            }
+            Chat chat = new AnthropicChat(args[0], effort, show, parallel, out);
+            switch (what) {
+                case "bfcl" -> bfcl(chat, data, categories, limit, max < 0 ? 4096 : max);
+                case "ifeval" -> ifeval(chat, data, limit, max < 0 ? 8192 : max);
+                default -> throw new IllegalArgumentException("--api runs bfcl or ifeval, not " + what);
+            }
+            return;
+        }
         if (what.equals("matmuls")) {
             matmuls(device, tg);
             return;
@@ -185,9 +208,9 @@ public final class LlmBenchExample {
             case "steps" -> steps(model, draft, tg, only);
             case "sweep" -> sweep(model, widths, tg, reps);
             case "context" -> context(model, ctx < 0 ? 32768 : ctx, chunk, tg);
-            case "bfcl" -> bfcl(new Chat(model, path, template, think, mtp, show, out), data, categories, limit,
+            case "bfcl" -> bfcl(new LocalChat(model, path, template, think, mtp, show, out), data, categories, limit,
                     max < 0 ? 512 : max);
-            case "ifeval" -> ifeval(new Chat(model, path, template, think, mtp, show, out), data, limit, max < 0 ? 1536 : max);
+            case "ifeval" -> ifeval(new LocalChat(model, path, template, think, mtp, show, out), data, limit, max < 0 ? 1536 : max);
             default -> throw new IllegalArgumentException(
                     "speed, knowledge, draft, steps, sweep, bfcl or ifeval, not " + what);
         }
@@ -520,35 +543,21 @@ public final class LlmBenchExample {
 
     // ---------------------------------------------------------------- agentic
 
-    /** Chat turns written greedily, with or without thinking and the model's draft block. */
-    private static final class Chat {
-        final PretrainedTokenizer tok;
-        final io.github.zzuegg.brainiac.io.ChatTemplate template;
-        final Generator generator;
-        final java.util.Set<Integer> stops;
-        final boolean think;
-        final int mtp;
-        final int show;
-        final java.io.PrintWriter out;
-        long tokens;
-        long nanos;
+    /** A reply: its text without thinking, and its calls when the model wrote them as such (else null). */
+    private record Reply(String text, List<java.util.Map<String, Object>> calls) {
+    }
 
-        Chat(LanguageModel model, Path path, Path template, boolean think, int mtp, int show, Path out) {
-            this.tok = PretrainedTokenizer.load(path);
-            try {
-                this.template = template == null ? null
-                        : io.github.zzuegg.brainiac.io.ChatTemplate.of(Files.readString(template, StandardCharsets.UTF_8));
-            } catch (IOException e) {
-                throw new UncheckedIOException(e);
-            }
-            if (template == null && tok.chatTemplate() == null) {
-                throw new IllegalArgumentException("the model has no chat template; give one with --template");
-            }
-            this.generator = new Generator(model, tok);
-            this.stops = Generator.stopTokens(path, tok);
-            this.think = think;
-            this.mtp = mtp;
+    /** Chat turns, written greedily (local) or by a remote model, and where results go. */
+    private abstract static class Chat {
+        final int show;
+        final int parallel;
+        final java.io.PrintWriter out;
+        final java.util.concurrent.atomic.AtomicLong tokens = new java.util.concurrent.atomic.AtomicLong();
+        final java.util.concurrent.atomic.AtomicLong nanos = new java.util.concurrent.atomic.AtomicLong();
+
+        Chat(int show, int parallel, Path out) {
             this.show = show;
+            this.parallel = parallel;
             try {
                 this.out = out == null ? null : new java.io.PrintWriter(Files.newBufferedWriter(out, StandardCharsets.UTF_8));
             } catch (IOException e) {
@@ -556,32 +565,12 @@ public final class LlmBenchExample {
             }
         }
 
-        String prompt(List<? extends java.util.Map<String, ?>> messages, List<java.util.Map<String, Object>> tools) {
-            java.util.Map<String, Object> vars = new java.util.HashMap<>();
-            vars.put("enable_thinking", think);
-            if (tools != null) {
-                vars.put("tools", tools);
-            }
-            if (template == null) {
-                return tok.applyChatTemplate(messages, true, vars);
-            }
-            vars.put("bos_token", tok.bos().isPresent() ? tok.token(tok.bos().getAsInt()) : "");
-            vars.put("eos_token", tok.eos().isPresent() ? tok.token(tok.eos().getAsInt()) : "");
-            return template.render(messages, true, vars);
-        }
+        /** The model's turn after {@code messages}, offered {@code tools} (null for none). */
+        abstract Reply ask(List<java.util.Map<String, Object>> messages, List<java.util.Map<String, Object>> tools,
+                int max);
 
-        /** The answer without its thinking. */
-        String answer(String prompt, int max) {
-            Generator.Options o = Generator.Options.greedy(max).withStopTokens(stops);
-            long t0 = System.nanoTime();
-            Generator.Output r = mtp > 0 ? generator.speculative(generator.encode(prompt), mtp, o, null).output()
-                    : generator.generate(new int[][] {generator.encode(prompt)}, o, null).getFirst();
-            nanos += System.nanoTime() - t0;
-            tokens += r.tokens().length;
-            String text = r.text();
-            int end = text.lastIndexOf("</think>");
-            return (end >= 0 ? text.substring(end + "</think>".length()) : text).strip();
-        }
+        /** What the model reads, to show. */
+        abstract String shown(List<java.util.Map<String, Object>> messages, List<java.util.Map<String, Object>> tools);
 
         void record(java.util.Map<String, Object> row) {
             if (out != null) {
@@ -597,8 +586,218 @@ public final class LlmBenchExample {
         }
 
         String rate() {
-            return String.format(Locale.ROOT, "%d tokens written, %.1f t/s including prompts", tokens,
-                    tokens / Math.max(1e-9, nanos / 1e9));
+            return String.format(Locale.ROOT, "%d tokens written, %.1f t/s including prompts", tokens.get(),
+                    tokens.get() / Math.max(1e-9, nanos.get() / 1e9) * parallel);
+        }
+
+        /** {@code f} of each item, {@code parallel} at a time, in order. */
+        <T, R> List<R> each(List<T> items, java.util.function.Function<T, R> f) {
+            if (parallel <= 1) {
+                return items.stream().map(f).toList();
+            }
+            try (var pool = java.util.concurrent.Executors.newFixedThreadPool(parallel)) {
+                List<java.util.concurrent.Future<R>> futures = items.stream().map(t -> pool.submit(() -> f.apply(t))).toList();
+                List<R> results = new ArrayList<>();
+                for (var fu : futures) {
+                    results.add(fu.get());
+                }
+                return results;
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new IllegalStateException(e);
+            } catch (java.util.concurrent.ExecutionException e) {
+                throw new IllegalStateException(e.getCause());
+            }
+        }
+    }
+
+    /** A local model through its chat template, with or without thinking and its draft block. */
+    private static final class LocalChat extends Chat {
+        final PretrainedTokenizer tok;
+        final io.github.zzuegg.brainiac.io.ChatTemplate template;
+        final Generator generator;
+        final java.util.Set<Integer> stops;
+        final boolean think;
+        final int mtp;
+
+        LocalChat(LanguageModel model, Path path, Path template, boolean think, int mtp, int show, Path out) {
+            super(show, 1, out);
+            this.tok = PretrainedTokenizer.load(path);
+            try {
+                this.template = template == null ? null
+                        : io.github.zzuegg.brainiac.io.ChatTemplate.of(Files.readString(template, StandardCharsets.UTF_8));
+            } catch (IOException e) {
+                throw new UncheckedIOException(e);
+            }
+            if (template == null && tok.chatTemplate() == null) {
+                throw new IllegalArgumentException("the model has no chat template; give one with --template");
+            }
+            this.generator = new Generator(model, tok);
+            this.stops = Generator.stopTokens(path, tok);
+            this.think = think;
+            this.mtp = mtp;
+        }
+
+        @Override
+        String shown(List<java.util.Map<String, Object>> messages, List<java.util.Map<String, Object>> tools) {
+            java.util.Map<String, Object> vars = new java.util.HashMap<>();
+            vars.put("enable_thinking", think);
+            if (tools != null) {
+                vars.put("tools", tools);
+            }
+            if (template == null) {
+                return tok.applyChatTemplate(messages, true, vars);
+            }
+            vars.put("bos_token", tok.bos().isPresent() ? tok.token(tok.bos().getAsInt()) : "");
+            vars.put("eos_token", tok.eos().isPresent() ? tok.token(tok.eos().getAsInt()) : "");
+            return template.render(messages, true, vars);
+        }
+
+        @Override
+        Reply ask(List<java.util.Map<String, Object>> messages, List<java.util.Map<String, Object>> tools, int max) {
+            String prompt = shown(messages, tools);
+            Generator.Options o = Generator.Options.greedy(max).withStopTokens(stops);
+            long t0 = System.nanoTime();
+            Generator.Output r = mtp > 0 ? generator.speculative(generator.encode(prompt), mtp, o, null).output()
+                    : generator.generate(new int[][] {generator.encode(prompt)}, o, null).getFirst();
+            nanos.addAndGet(System.nanoTime() - t0);
+            tokens.addAndGet(r.tokens().length);
+            String text = r.text();
+            int end = text.lastIndexOf("</think>");
+            return new Reply((end >= 0 ? text.substring(end + "</think>".length()) : text).strip(), null);
+        }
+    }
+
+    /**
+     * A Claude model through Anthropic's Messages API (key from {@code ANTHROPIC_API_KEY}), with
+     * the tools offered natively (names with {@code .} as {@code _}, as BFCL renames them) and
+     * the least thinking each model takes: effort {@code low}.
+     */
+    private static final class AnthropicChat extends Chat {
+        final String model;
+        final String key;
+        final String effort;
+        final java.net.http.HttpClient http = java.net.http.HttpClient.newBuilder()
+                .connectTimeout(java.time.Duration.ofSeconds(30)).build();
+
+        AnthropicChat(String model, String effort, int show, int parallel, Path out) {
+            super(show, parallel, out);
+            this.model = model;
+            this.effort = effort;
+            this.key = System.getenv("ANTHROPIC_API_KEY");
+            if (key == null || key.isBlank()) {
+                throw new IllegalArgumentException("set ANTHROPIC_API_KEY for --api anthropic");
+            }
+        }
+
+        private java.util.Map<String, Object> body(List<java.util.Map<String, Object>> messages,
+                List<java.util.Map<String, Object>> tools, int max) {
+            java.util.Map<String, Object> body = new java.util.LinkedHashMap<>();
+            body.put("model", model);
+            body.put("max_tokens", max);
+            StringBuilder system = new StringBuilder();
+            List<java.util.Map<String, Object>> turns = new ArrayList<>();
+            for (java.util.Map<String, Object> m : messages) {
+                String role = String.valueOf(m.get("role"));
+                String content = String.valueOf(m.get("content"));
+                if (role.equals("system")) {
+                    system.append(system.isEmpty() ? "" : "\n\n").append(content);
+                } else if (!turns.isEmpty() && turns.getLast().get("role").equals(role)) {
+                    turns.getLast().put("content", turns.getLast().get("content") + "\n\n" + content);
+                } else {
+                    java.util.Map<String, Object> t = new java.util.LinkedHashMap<>();
+                    t.put("role", role.equals("assistant") ? "assistant" : "user");
+                    t.put("content", content);
+                    turns.add(t);
+                }
+            }
+            if (!system.isEmpty()) {
+                body.put("system", system.toString());
+            }
+            body.put("messages", turns);
+            if (tools != null) {
+                List<java.util.Map<String, Object>> defs = new ArrayList<>();
+                for (java.util.Map<String, Object> t : tools) {
+                    java.util.Map<String, Object> f = Json.object(t.get("function"));
+                    java.util.Map<String, Object> d = new java.util.LinkedHashMap<>();
+                    d.put("name", String.valueOf(f.get("name")).replaceAll("[^A-Za-z0-9_-]", "_"));
+                    d.put("description", f.get("description"));
+                    d.put("input_schema", f.get("parameters"));
+                    defs.add(d);
+                }
+                body.put("tools", defs);
+            }
+            body.put("output_config", java.util.Map.of("effort", effort));
+            return body;
+        }
+
+        @Override
+        String shown(List<java.util.Map<String, Object>> messages, List<java.util.Map<String, Object>> tools) {
+            return Json.write(body(messages, tools, 0));
+        }
+
+        @Override
+        Reply ask(List<java.util.Map<String, Object>> messages, List<java.util.Map<String, Object>> tools, int max) {
+            String json = Json.write(body(messages, tools, max));
+            long t0 = System.nanoTime();
+            for (int attempt = 0; ; attempt++) {
+                java.net.http.HttpRequest request = java.net.http.HttpRequest.newBuilder(
+                                java.net.URI.create("https://api.anthropic.com/v1/messages"))
+                        .timeout(java.time.Duration.ofMinutes(10))
+                        .header("x-api-key", key).header("anthropic-version", "2026-10-21")
+                        .header("content-type", "application/json")
+                        .POST(java.net.http.HttpRequest.BodyPublishers.ofString(json)).build();
+                int status;
+                String text;
+                try {
+                    var response = http.send(request, java.net.http.HttpResponse.BodyHandlers.ofString());
+                    status = response.statusCode();
+                    text = response.body();
+                } catch (IOException e) {
+                    status = -1;
+                    text = e.toString();
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new IllegalStateException(e);
+                }
+                if (status == 200) {
+                    nanos.addAndGet(System.nanoTime() - t0);
+                    return reply(Json.object(Json.parse(text)));
+                }
+                boolean retry = status == -1 || status == 429 || status == 529 || status >= 500;
+                if (!retry || attempt >= 8) {
+                    throw new IllegalStateException("Anthropic API " + status + ": " + text);
+                }
+                try {
+                    Thread.sleep(Math.min(60_000, 2_000L << attempt));
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new IllegalStateException(e);
+                }
+            }
+        }
+
+        private Reply reply(java.util.Map<String, Object> message) {
+            StringBuilder text = new StringBuilder();
+            List<java.util.Map<String, Object>> calls = new ArrayList<>();
+            for (Object o : Json.array(message.get("content"))) {
+                java.util.Map<String, Object> block = Json.object(o);
+                switch (String.valueOf(block.get("type"))) {
+                    case "text" -> text.append(block.get("text"));
+                    case "tool_use" -> {
+                        java.util.Map<String, Object> c = new java.util.LinkedHashMap<>();
+                        c.put("name", block.get("name"));
+                        c.put("arguments", block.get("input") == null ? java.util.Map.of() : block.get("input"));
+                        calls.add(c);
+                    }
+                    default -> {
+                    }
+                }
+            }
+            if (message.get("usage") instanceof java.util.Map<?, ?> u && u.get("output_tokens") instanceof Number n) {
+                tokens.addAndGet(n.longValue());
+            }
+            return new Reply(text.toString().strip(), calls);
         }
     }
 
@@ -628,29 +827,33 @@ public final class LlmBenchExample {
                 throw new UncheckedIOException(e);
             }
             cases = sample(cases, limit);
-            int correct = 0;
-            int shown = 0;
+            if (chat.show > 0 && !cases.isEmpty()) {
+                FunctionCalling.Case c = cases.getFirst();
+                System.out.println("--- prompt of " + c.id() + ":\n" + chat.shown(c.messages(), FunctionCalling.tools(c)));
+            }
             long t0 = System.nanoTime();
-            for (FunctionCalling.Case c : cases) {
-                String prompt = chat.prompt(c.messages(), FunctionCalling.tools(c));
-                if (shown == 0 && chat.show > 0) {
-                    System.out.println("--- prompt of " + c.id() + ":\n" + prompt);
-                }
-                String text = chat.answer(prompt, max);
-                List<java.util.Map<String, Object>> calls = Agent.read(text, c.names()).calls();
+            List<Reply> replies = chat.each(cases, c -> chat.ask(c.messages(), FunctionCalling.tools(c), max));
+            int correct = 0;
+            for (int i = 0; i < cases.size(); i++) {
+                FunctionCalling.Case c = cases.get(i);
+                Reply r = replies.get(i);
+                List<java.util.Map<String, Object>> calls = r.calls() != null ? r.calls()
+                        : Agent.read(r.text(), c.names()).calls();
                 FunctionCalling.Verdict v = FunctionCalling.check(c, calls);
                 correct += v.correct() ? 1 : 0;
-                if (shown < chat.show) {
-                    shown++;
+                if (i < chat.show) {
                     System.out.println("--- " + c.id());
-                    System.out.println("--- answer: " + text);
+                    System.out.println("--- answer: " + r.text() + (r.calls() != null ? " " + Json.write(calls) : ""));
                     System.out.println("--- " + (v.correct() ? "correct" : "wrong: " + v.reason()));
                 }
                 java.util.Map<String, Object> row = new java.util.LinkedHashMap<>();
                 row.put("id", c.id());
                 row.put("correct", v.correct());
                 row.put("reason", v.reason());
-                row.put("answer", text);
+                row.put("answer", r.text());
+                if (r.calls() != null) {
+                    row.put("calls", calls);
+                }
                 chat.record(row);
             }
             double acc = 100.0 * correct / Math.max(1, cases.size());
@@ -677,11 +880,13 @@ public final class LlmBenchExample {
         int instStrict = 0;
         int instLoose = 0;
         int insts = 0;
-        int shown = 0;
         long t0 = System.nanoTime();
         java.util.Map<String, int[]> byKind = new java.util.TreeMap<>();
-        for (InstructionFollowing.Prompt p : prompts) {
-            String text = chat.answer(chat.prompt(List.of(java.util.Map.of("role", "user", "content", p.prompt())), null), max);
+        List<Reply> replies = chat.each(prompts, p -> chat.ask(
+                List.of(new java.util.HashMap<>(java.util.Map.of("role", "user", "content", p.prompt()))), null, max));
+        for (int j = 0; j < prompts.size(); j++) {
+            InstructionFollowing.Prompt p = prompts.get(j);
+            String text = replies.get(j).text();
             boolean[] strict = InstructionFollowing.check(p, text, false);
             boolean[] loose = InstructionFollowing.check(p, text, true);
             boolean allStrict = true;
@@ -698,8 +903,7 @@ public final class LlmBenchExample {
             insts += strict.length;
             promptStrict += allStrict ? 1 : 0;
             promptLoose += allLoose ? 1 : 0;
-            if (shown < chat.show) {
-                shown++;
+            if (j < chat.show) {
                 System.out.println("--- " + p.key() + " " + p.instructions() + ": " + p.prompt());
                 System.out.println("--- answer: " + text);
                 System.out.println("--- strict " + java.util.Arrays.toString(strict));
