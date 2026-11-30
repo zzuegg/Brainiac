@@ -101,7 +101,9 @@ abstract class CompileShaders @Inject constructor(private val exec: ExecOperatio
             "matmul_coop" to listOf("" to emptyList(), "k64" to listOf("-DBK=64"), "m64" to listOf("-DBM=64", "-DSGR=2"),
                     "n256" to listOf("-DBN=256"), "m256" to listOf("-DBM=256"), "t44" to listOf("-DSGR=2", "-DSGC=4"),
                     "v" to listOf("-DVEC"), "t44v" to listOf("-DSGR=2", "-DSGC=4", "-DVEC"), "k64v" to listOf("-DBK=64", "-DVEC"))
-                .flatMap { (v, d) -> listOf("matmul_coop$v" to d, "matmul_coop_packed$v" to d + "-DPACKED") },
+                .flatMap { (v, d) -> listOf("matmul_coop$v" to d, "matmul_coop_packed$v" to d + "-DPACKED",
+                        // float32 products whose rows were rounded to float16 once beforehand
+                        "matmul_coop_packedh$v" to d + "-DPACKED" + "-DA_HALF") },
             "matmul_packed" to listOf(1, 2, 4, 8).map { "matmul_packed$it" to listOf("-DROWS=$it") },
             "matmul_packed_wide" to listOf("matmul_packed_wide" to emptyList(),
                     "matmul_packed_wide4" to listOf("-DROWS=4")),

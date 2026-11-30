@@ -2728,11 +2728,25 @@ public final class VulkanBackend implements Backend {
      */
     private static final boolean COOP_FLOAT32 =
             !"false".equalsIgnoreCase(System.getProperty("brainiac.vulkan.coopFloat32"));
+    /**
+     * Whether such products round the rows to float16 once, before the product, instead of in
+     * every tile ({@code -Dbrainiac.vulkan.coopHalfRows=true}; values past float16's range
+     * then become infinite instead of its largest value).
+     */
+    private static final boolean COOP_HALF_ROWS = Boolean.getBoolean("brainiac.vulkan.coopHalfRows");
+    /** The tile shape of products with packed matrices on matrix cores, an index into the compiled ones
+     * ({@code -Dbrainiac.vulkan.coopPackedShape}, see {@link Tuning#COOP_SHAPES}); by default the tuned one. */
+    private static final Integer COOP_PACKED_SHAPE = Integer.getInteger("brainiac.vulkan.coopPackedShape");
 
     /** matmul's tiles over a packed matrix: no unpacked copy of it, read as levels. */
     private void matmulPackedTiled(VkStorage x, Packed p, int m, int k, int n, VkStorage z) {
-        boolean coop = coop(z.dtype, m) || COOP_FLOAT32 && coop(DType.FLOAT16, m) && z.dtype == DType.FLOAT32;
-        Tuning.CoopShape shape = coop ? coopShape() : null;
+        boolean single = z.dtype == DType.FLOAT32 && !coop(z.dtype, m);
+        boolean coop = coop(z.dtype, m) || COOP_FLOAT32 && coop(DType.FLOAT16, m) && single;
+        Tuning.CoopShape shape = !coop ? null
+                : COOP_PACKED_SHAPE != null ? Tuning.COOP_SHAPES.get(COOP_PACKED_SHAPE) : coopShape();
+        // the rows rounded to float16 once instead of in every tile that reads them
+        boolean halfRows = coop && single && COOP_HALF_ROWS;
+        VkStorage rows = halfRows ? as(x, DType.FLOAT16) : x;
         int tileM = coop ? shape.rows() : (long) ceil(m, 64) * ceil(n, 64) >= bigTiles() ? 64 : 32;
         int tileN = coop ? shape.cols() : tileM;
         long tiles = (long) ceil(m, tileM) * ceil(n, tileN);
@@ -2746,12 +2760,14 @@ public final class VulkanBackend implements Backend {
         }
         long mn = (long) m * n;
         VkStorage target = splits == 1 ? z : raw(splits * mn, z.dtype, null);
-        java.nio.ByteBuffer push = vk.push().putLong(x.address());
+        java.nio.ByteBuffer push = vk.push().putLong(rows.address());
         p.push(push);
         push.putLong(target.address()).putInt(m).putInt(k).putInt(n).putInt((int) mn).putInt(splits).putInt(chunk)
                 .putInt(p.group()).putInt(p.layout()).putInt(p.perSuper()).putFloat(p.shift());
-        String name = coop ? "matmul_coop_packed" + shape.suffix() : tileM == 64 ? "matmul64p" : "matmul32p";
-        vk.dispatch(shader(name, z.dtype), ceil(n, tileN), ceil(m, tileM), splits, target.slot(), p.reads(x));
+        String name = coop ? "matmul_coop_packed" + (halfRows ? "h" : "") + shape.suffix()
+                : tileM == 64 ? "matmul64p" : "matmul32p";
+        vk.dispatch(shader(name, z.dtype), ceil(n, tileN), ceil(m, tileM), splits, target.slot(), p.reads(rows));
+        done(rows, x);
         if (splits > 1) {
             reduce(ReduceOp.SUM.ordinal(), target, z, mn, splits, mn);
             target.release();

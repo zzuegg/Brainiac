@@ -54,6 +54,9 @@ layout(push_constant) uniform P {
     uint m; uint k; uint n; uint strideA; uint strideB; uint strideZ; uint splits; uint chunk;
 } p;
 #endif
+// A_HALF (float32 only): a holds float16 values already, converted once for the whole product
+layout(buffer_reference, std430, buffer_reference_align = 8) restrict readonly buffer InH4 { f16vec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) restrict readonly buffer InH { float16_t v[]; };
 #ifdef TYPE_F32
 layout(buffer_reference, std430, buffer_reference_align = 16) restrict readonly buffer In4 { vec4 v[]; };
 #define HALF4(x) f16vec4(clamp(x, vec4(-65504.0), vec4(65504.0)))
@@ -119,6 +122,15 @@ void main() {
             uint gr = rowBase + row;
             uint gc = t + c;
             f16vec4 x = f16vec4(0);
+#ifdef A_HALF
+            if (aligned && gr < p.m && gc + 3 < to) {
+                x = InH4(uint64_t(p.a)).v[(aBase + gr * p.k + gc) >> 2];
+            } else {
+                for (uint e = 0; e < 4; e++) {
+                    x[e] = gr < p.m && gc + e < to ? InH(uint64_t(p.a)).v[aBase + gr * p.k + gc + e] : float16_t(0);
+                }
+            }
+#else
             if (aligned && gr < p.m && gc + 3 < to) {
                 x = HALF4(In4(p.a).v[(aBase + gr * p.k + gc) >> 2]);
             } else {
@@ -126,6 +138,7 @@ void main() {
                     x[e] = gr < p.m && gc + e < to ? HALF(p.a.v[aBase + gr * p.k + gc + e]) : float16_t(0);
                 }
             }
+#endif
 #ifdef VEC
             tileA[(row * SA + c) / 4] = x;
 #else
