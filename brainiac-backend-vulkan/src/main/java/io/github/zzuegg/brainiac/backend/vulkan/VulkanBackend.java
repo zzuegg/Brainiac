@@ -1987,17 +1987,18 @@ public final class VulkanBackend implements Backend {
      * that a 27B ternary model fits a 16 GB card.
      */
     private static final boolean PACKED_CRUMBS = !"false".equals(System.getProperty("brainiac.vulkan.packedCrumbs"));
+
+    /** Whether per-width settings of packed products are read ({@code -Dbrainiac.vulkan.packedPerWidth=true}). */
+    private static boolean perWidth() {
+        return Boolean.getBoolean("brainiac.vulkan.packedPerWidth");
+    }
+
     /**
      * The fewest columns for which one-row products by 2-bit levels read sixteen columns of four
      * rows per 16-byte load rather than four columns per word ({@code
      * -Dbrainiac.vulkan.packedCrumbsWide}): on an RX 9070 XT only the widest of a 27B model's
      * products (17408 columns) gained, by a tenth, and the narrower ones lost.
      */
-    /** Whether per-width settings of packed products are read ({@code -Dbrainiac.vulkan.packedPerWidth=true}). */
-    private static boolean perWidth() {
-        return Boolean.getBoolean("brainiac.vulkan.packedPerWidth");
-    }
-
     private static int packedCrumbsWide() {   // read each time, so that a benchmark can compare
         return Integer.getInteger("brainiac.vulkan.packedCrumbsWide", 16384);
     }
