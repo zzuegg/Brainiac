@@ -104,7 +104,7 @@ abstract class CompileShaders @Inject constructor(private val exec: ExecOperatio
                 .flatMap { (v, d) -> listOf("matmul_coop$v" to d, "matmul_coop_packed$v" to d + "-DPACKED") },
             "matmul_packed" to listOf(1, 2, 4, 8).map { "matmul_packed$it" to listOf("-DROWS=$it") },
             "matmul_packed_wide" to listOf("matmul_packed_wide" to emptyList(),
-                    "matmul_packed_wide2" to listOf("-DROWS=2"), "matmul_packed_wide4" to listOf("-DROWS=4")),
+                    "matmul_packed_wide4" to listOf("-DROWS=4")),
             "matmul_vec" to listOf(1, 2, 4, 8).map { "matmul_vec$it" to listOf("-DROWS=$it") },
             "matmul_vect" to listOf(1, 2, 4, 8).flatMap { listOf("matmul_vect$it" to listOf("-DROWS=$it"), "matmul_vect${it}n" to listOf("-DROWS=$it", "-DLANES=32")) },
             // register arrays sized for the head: 32 keeps more work groups resident

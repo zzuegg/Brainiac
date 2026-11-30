@@ -10,7 +10,7 @@
 // rows per quad; then k and the groups are multiples of 4), no high planes.
 // A work group covers 16 * QUADS columns with SLICES invocations per sixteen columns, each over
 // its own run of rows; the z index picks a piece of `chunk` rows, added up as in matmul_packed.
-// Compiled for ROWS = 1, 2 and 4; rows past m repeat row 0 and are not stored.
+// Compiled for ROWS = 1 and 4; rows past m repeat row 0 and are not stored.
 #ifndef ROWS
 #define ROWS 1
 #endif

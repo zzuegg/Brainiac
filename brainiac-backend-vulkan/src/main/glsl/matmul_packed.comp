@@ -106,23 +106,9 @@ ACC4 crumbs4(uint w, int s) {
     return ACC4(b & 0xFFu, (b >> 8) & 0xFFu, (b >> 16) & 0xFFu, b >> 24);
 }
 
-#if defined(TYPE_F32)
-// a's values four at a time, where its rows start on 16 bytes
-layout(buffer_reference, std430, buffer_reference_align = 16) restrict readonly buffer In4 { vec4 v[]; };
-#endif
-
-// as ACCUMULATE for rows r .. r + 3 (r a multiple of 4), reading four values of a at once
-#if defined(TYPE_F32)
-#define ACCUMULATE4(r, l0, l1, l2, l3) { if (quads4) { ACC4 v0 = (l0); ACC4 v1 = (l1); ACC4 v2 = (l2); ACC4 v3 = (l3); \
-    for (uint i = 0; i < ROWS; i++) { vec4 x = a4.v[(rowOf[i] + (r)) >> 2]; \
-        part[i] = fma(ACC4(x.x), v0, part[i]); part[i] = fma(ACC4(x.y), v1, part[i]); \
-        part[i] = fma(ACC4(x.z), v2, part[i]); part[i] = fma(ACC4(x.w), v3, part[i]); \
-        sum[i] += (x.x + x.y) + (x.z + x.w); } } \
-    else { ACCUMULATE(r, l0); ACCUMULATE((r) + 1, l1); ACCUMULATE((r) + 2, l2); ACCUMULATE((r) + 3, l3); } }
-#else
+// as ACCUMULATE for rows r .. r + 3 (reading a's four values at once was slower on an RX 9070 XT)
 #define ACCUMULATE4(r, l0, l1, l2, l3) { ACCUMULATE(r, l0); ACCUMULATE((r) + 1, l1); ACCUMULATE((r) + 2, l2); \
     ACCUMULATE((r) + 3, l3); }
-#endif
 
 void main() {
     uint quad = gl_LocalInvocationID.x;
@@ -148,10 +134,6 @@ void main() {
     uint mode = (p.flags & 32u) != 0 ? 3u : (p.flags & 64u) != 0 ? 4u : planeBits != 0 ? 2u
             : (p.flags & 1u) != 0 ? 1u : 0u;
     int bias = 1 << (int((p.flags >> 12) & 15u) - 1);
-#if defined(TYPE_F32)
-    bool quads4 = p.k % 4 == 0 && (uint64_t(p.a) & 15ul) == 0;
-    In4 a4 = In4(uint64_t(p.a));
-#endif
     if (mode == 3u && quad < 16 && slice == 0) {
         table[quad] = tableAt(quad);
     }
