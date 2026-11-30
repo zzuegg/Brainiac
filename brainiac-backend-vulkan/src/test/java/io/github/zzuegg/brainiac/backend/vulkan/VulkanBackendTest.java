@@ -937,7 +937,7 @@ class VulkanBackendTest {
 
     /** Ternary levels (TQ1_0, PTQ1_0) in groups of 128, kept four to a byte on the device. */
     @ParameterizedTest
-    @org.junit.jupiter.params.provider.ValueSource(ints = {1, 3, 8, 12, 70})
+    @org.junit.jupiter.params.provider.ValueSource(ints = {1, 2, 3, 4, 8, 12, 70})
     void ternaryLevelsGoFourToAByte(int m) {
         for (int[] dims : new int[][] {{256, 77}, {768, 256}, {256, 16384}}) {
             int rows = dims[0];

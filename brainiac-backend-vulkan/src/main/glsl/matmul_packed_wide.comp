@@ -60,10 +60,11 @@ ACC4 bytes4(uint w) {
     return ACC4(bitfieldExtract(s, 0, 8), bitfieldExtract(s, 8, 8), bitfieldExtract(s, 16, 8), bitfieldExtract(s, 24, 8));
 }
 
-// the 2-bit levels at bit s of a word's four bytes, less 2
+// the 2-bit levels at bit s of a word's four bytes as stored, 2 more than the levels (taken
+// off once per group from the sum of a)
 ACC4 crumbs4(uint w, int s) {
-    return ACC4(ivec4(bitfieldExtract(w, s, 2), bitfieldExtract(w, 8 + s, 2), bitfieldExtract(w, 16 + s, 2),
-                      bitfieldExtract(w, 24 + s, 2)) - 2);
+    uint b = (w >> s) & 0x03030303u;
+    return ACC4(b & 0xFFu, (b >> 8) & 0xFFu, (b >> 16) & 0xFFu, b >> 24);
 }
 
 // the low (h = 0) or high (h = 4) nibbles of a word's four bytes, signed, or through the table
@@ -165,6 +166,11 @@ void main() {
                         part[j] = fma(ACC4(x), bytes4(w[j]), part[j]);
                     }
                     sum += x;
+                }
+            }
+            if (crumbs) {
+                for (uint j = 0; j < 4; j++) {
+                    part[j] -= ACC4(2.0 * sum);
                 }
             }
             for (uint j = 0; j < 4; j++) {
