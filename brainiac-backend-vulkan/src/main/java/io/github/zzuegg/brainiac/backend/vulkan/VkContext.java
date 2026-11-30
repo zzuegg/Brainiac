@@ -773,14 +773,14 @@ final class VkContext {
             if (over && size > SMALL_SLOT && POOL_LARGER) {
                 s = larger(size, 2 * size);
             }
-            if (s == null && over && !deviceFull()) {
+            if (s == null && over && !deviceFull() && collectDue()) {
                 reclaim();
                 list = free.get(size);
                 s = list == null ? null : list.poll();
             } else if (s == null && over && RECLAIM_WHEN_FULL && pooledDedicated() >= size) {
-                // the device is full: give back the pooled blocks new ones would spill past. Without
-                // collecting garbage, as reclaim does: at the limit this runs for many allocations,
-                // and collecting each time made reading a conversation eight times slower
+                // give back the pooled blocks a new one would go past the budget or spill past.
+                // Without collecting garbage, as reclaim does: at the limit this runs for many
+                // allocations, and collecting each time made reading a conversation many times slower
                 finish();
                 fullReclaims++;
                 destroyPooled();
@@ -805,6 +805,18 @@ final class VkContext {
     private static final boolean RECLAIM_WHEN_FULL =
             !"false".equals(System.getProperty("brainiac.vulkan.reclaimWhenFull"));
 
+    /**
+     * The least time between garbage collections the pool asks for, {@code
+     * -Dbrainiac.vulkan.collectEvery} in milliseconds: at the device's limit nearly every
+     * allocation would otherwise collect, and models that release their tensors gain little.
+     */
+    private static final long COLLECT_EVERY = Long.getLong("brainiac.vulkan.collectEvery", 1000) * 1_000_000L;
+    private long lastCollect = System.nanoTime() - COLLECT_EVERY;
+
+    private boolean collectDue() {
+        return System.nanoTime() - lastCollect >= COLLECT_EVERY;
+    }
+
     /** A pooled dedicated slot of {@code size} to {@code most} bytes, or null. */
     private Slot larger(long size, long most) {
         for (ArrayDeque<Slot> l : free.subMap(size, false, most, true).values()) {
@@ -827,12 +839,13 @@ final class VkContext {
 
     private Slot create(long size) {
         createdSinceCollect += size;
-        if (createdSinceCollect > Math.min(128L << 20, budget / 16)) {
+        if (createdSinceCollect > Math.min(128L << 20, budget / 16) && collectDue()) {
             // Slots return to the pool only once the JVM collects their tensors, which can
             // take long when little Java memory is allocated (inference queues many batches
             // and releases nothing). Ask for it rather than filling the device with new blocks.
             createdSinceCollect = 0;
             collections++;
+            lastCollect = System.nanoTime();
             System.gc();
             drainReleased();
             ArrayDeque<Slot> list = free.get(size);
@@ -898,6 +911,7 @@ final class VkContext {
     void reclaim(boolean between) {
         reclaims++;
         finish();
+        lastCollect = System.nanoTime();
         System.gc();
         try {
             Thread.sleep(20);
