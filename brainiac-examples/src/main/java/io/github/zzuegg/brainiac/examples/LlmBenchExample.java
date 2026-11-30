@@ -39,7 +39,7 @@ import java.util.function.Function;
  * llmbench model.gguf steps [--draft 4] [--tg 32] [--only n]
  * llmbench - matmuls [--tg 200]
  * llmbench model.gguf sweep [--widths 17408,5120] [--tg 32] [--reps 3]
- * llmbench model.gguf context [--ctx 32768] [--chunk 2048] [--tg 32] [--kv8] [--reserve n]
+ * llmbench model.gguf context [--ctx 32768] [--chunk 2048] [--tg 32] [--kv8|--no-kv8] [--reserve n]
  * llmbench model.gguf bfcl --data bfcl-v3-dir [--categories simple,multiple,parallel,parallel_multiple]
  *                          [--limit n] [--max 512] [--think] [--mtp 1] [--show 3] [--out results.jsonl]
  *                          [--template chat.jinja]
@@ -50,7 +50,8 @@ import java.util.function.Function;
  *
  * <p>{@code context} reads {@code --ctx} random tokens {@code --chunk} at a time, then
  * generates {@code --tg}: whether a context fits, and how fast it is read and continued. Any
- * mode takes {@code --kv8}, the attention cache in 8 bits, and (Qwen3.5) {@code --reserve n},
+ * mode takes {@code --kv8}, the attention cache in 8 bits ({@code --no-kv8}: full; by default
+ * 8 bits for Qwen3.5 on Vulkan), and (Qwen3.5) {@code --reserve n},
  * room for {@code n} positions in the cache from the start.
  *
  * <p>{@code bfcl} scores tool calls on the Berkeley Function Calling Leaderboard's single-turn
@@ -139,7 +140,7 @@ public final class LlmBenchExample {
         int show = 0;
         Path out = null;
         Path template = null;
-        boolean kv8 = false;
+        Boolean kv8 = null;   // the model's default
         int reserve = 0;
         int chunk = 2048;
         String api = null;
@@ -171,6 +172,7 @@ public final class LlmBenchExample {
                 case "--out" -> out = Path.of(args[++i]);
                 case "--template" -> template = Path.of(args[++i]);
                 case "--kv8" -> kv8 = true;
+                case "--no-kv8" -> kv8 = false;
                 case "--reserve" -> reserve = Integer.parseInt(args[++i]);
                 case "--chunk" -> chunk = Integer.parseInt(args[++i]);
                 case "--api" -> api = args[++i];
@@ -203,8 +205,11 @@ public final class LlmBenchExample {
         LanguageModel model = Qwen35.reads(path) ? Qwen35.load(path, device)
                 : Llama.load(path, device, device.kind() == Device.Kind.GPU ? DType.FLOAT16 : DType.FLOAT32);
         if (model instanceof Qwen35 qwen) {
-            qwen.quantizeCache(kv8).reserveContext(reserve);
-        } else if (kv8 && model instanceof Llama llama) {
+            if (kv8 != null) {
+                qwen.quantizeCache(kv8);
+            }
+            qwen.reserveContext(reserve);
+        } else if (Boolean.TRUE.equals(kv8) && model instanceof Llama llama) {
             llama.quantizeCache(true);
         }
         System.out.printf(Locale.ROOT, "%s on %s, %d threads, loaded in %.1f s%n", model, device,
