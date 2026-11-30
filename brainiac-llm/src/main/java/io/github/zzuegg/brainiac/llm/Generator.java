@@ -1207,6 +1207,116 @@ public final class Generator {
     }
 
     /**
+     * Speculative decoding with the model's own draft block ({@link SelfDrafting}, as
+     * multi-token prediction): from the model's last state and chosen token the block guesses
+     * up to {@code lookahead} tokens, the model checks them all in one step and keeps the
+     * longest run it agrees with plus one token of its own, as {@link #speculative(int[],
+     * LanguageModel, int, Options, Listener)} does with a separate draft model. The text
+     * follows the model's distribution exactly; greedy decoding gives the same tokens as
+     * {@link #generate}.
+     *
+     * @param prompt the token ids to continue, one sequence
+     * @param lookahead the most tokens guessed per step
+     * @param options as for {@link #generate}; penalties and a logit bias are not supported
+     * @param listener receives the text as it is written, or {@code null}
+     * @return the result, with the number of tokens guessed and accepted
+     * @throws UnsupportedOperationException if the model has no draft block
+     */
+    public Speculation speculative(int[] prompt, int lookahead, Options options, Listener listener) {
+        if (!(model instanceof SelfDrafting self) || !self.drafts()) {
+            throw new UnsupportedOperationException("the model has no draft block");
+        }
+        if (lookahead < 1) {
+            throw new IllegalArgumentException("lookahead must be at least 1, got " + lookahead);
+        }
+        if (prompt.length == 0) {
+            throw new IllegalArgumentException("empty prompt");
+        }
+        Sampling sampling = options.sampling();
+        if (!sampling.plain()) {
+            throw new IllegalArgumentException("speculative decoding does not support penalties or a logit bias");
+        }
+        Set<Integer> stops = stopTokens(options);
+        Row row = new Row(0, prompt, options, listener);
+        SplittableRandom random = new SplittableRandom(options.seed());
+        LanguageModel.State state = self.draftingState();
+        int proposed = 0;
+        int accepted = 0;
+        int steps = 0;
+        if (options.maxNewTokens() > 0) {
+            int vocab = model.vocabSize();
+            float[] p = model.next(state, new int[][] {prompt}, null).toArray();
+            steps++;
+            int token = draw(sampling.probabilities(p), random);
+            boolean done = row.add(token, stops);
+            // the draft pairs each prompt state with the token after it
+            int[] pairs = new int[prompt.length];
+            System.arraycopy(prompt, 1, pairs, 0, prompt.length - 1);
+            pairs[prompt.length - 1] = token;
+            float[] q = done ? null : self.draftStart(state, pairs);
+            while (!done) {
+                int[] guess = new int[lookahead];
+                double[][] qs = new double[lookahead][];
+                for (int i = 0; i < lookahead; i++) {
+                    qs[i] = sampling.probabilities(q);
+                    guess[i] = draw(qs[i], random);
+                    if (i + 1 < lookahead) {
+                        q = self.draftNext(state, guess[i]);
+                    }
+                }
+                self.draftRewind(state);
+                // the model reads its own token and every guess in one step
+                int[] read = new int[1 + lookahead];
+                read[0] = token;
+                System.arraycopy(guess, 0, read, 1, lookahead);
+                int base = state.length();
+                float[] all = model.nextAll(state, new int[][] {read}).toArray();
+                steps++;
+                int keep = 0;
+                int extra = -1;
+                for (int i = 0; i < lookahead; i++) {
+                    double[] ps = sampling.probabilities(Arrays.copyOfRange(all, i * vocab, (i + 1) * vocab));
+                    int x = guess[i];
+                    if (random.nextDouble() * qs[i][x] < ps[x]) {
+                        keep++;
+                        continue;
+                    }
+                    double[] rest = new double[vocab];
+                    for (int t = 0; t < vocab; t++) {
+                        rest[t] = Math.max(0, ps[t] - qs[i][t]);
+                    }
+                    extra = draw(rest, random);
+                    break;
+                }
+                proposed += lookahead;
+                accepted += keep;
+                if (extra < 0) {
+                    extra = draw(sampling.probabilities(Arrays.copyOfRange(all, lookahead * vocab,
+                            (lookahead + 1) * vocab)), random);
+                }
+                for (int i = 0; i < keep && !done; i++) {
+                    done = row.add(guess[i], stops);
+                }
+                if (!done) {
+                    done = row.add(extra, stops);
+                }
+                if (done) {
+                    break;
+                }
+                // the model keeps its token and the accepted guesses; the new token waits
+                state = state.truncate(base + 1 + keep);
+                int[] next = new int[keep + 1];
+                System.arraycopy(guess, 0, next, 0, keep);
+                next[keep] = extra;
+                q = self.draftStart(state, next);
+                token = extra;
+            }
+        }
+        state.close();
+        return new Speculation(row.finish(), proposed, accepted, steps);
+    }
+
+    /**
      * What {@link #speculative} wrote, and how well the draft guessed.
      *
      * @param output the text and tokens

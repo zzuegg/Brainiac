@@ -94,6 +94,85 @@ class Qwen35Test {
     }
 
     @ParameterizedTest
+    @ValueSource(strings = {"qwen35/model.gguf", "qwen35/hadamard.gguf"})
+    void goesBackOverRejectedGuessesOnTheDevice(String file) throws IOException {
+        float[] expected = expected(file);
+        try (Qwen35 model = Qwen35.load(resource(file), DEVICE, true)) {
+            int v = model.vocabSize();
+            for (int keep = 0; keep <= 3; keep++) {
+                LanguageModel.State state = model.newState(1);
+                model.next(state, new int[][] {Arrays.copyOf(TOKENS, 5)}, null);
+                // the right tokens up to keep, then wrong guesses
+                int[] guesses = {TOKENS[5], TOKENS[6], TOKENS[7], 0};
+                for (int i = keep; i < guesses.length; i++) {
+                    guesses[i] = (TOKENS[5 + i] + 1) % v;
+                }
+                model.nextAll(state, new int[][] {guesses});
+                state = state.truncate(5 + keep);
+                assertEquals(5 + keep, state.length());
+                float[] next = model.next(state, new int[][] {{TOKENS[5 + keep]}}, null).toArray();
+                assertArrayEquals(Arrays.copyOfRange(expected, (5 + keep) * v, (6 + keep) * v), next, 2e-4f,
+                        "kept " + keep);
+                float[] after = model.next(state, new int[][] {{TOKENS[6 + keep]}}, null).toArray();
+                assertArrayEquals(Arrays.copyOfRange(expected, (6 + keep) * v, (7 + keep) * v), after, 2e-4f,
+                        "after keeping " + keep);
+            }
+        }
+    }
+
+    /**
+     * The tiny model with a multi-token-prediction block made of its last block's weights and
+     * random projections: its guesses are poor, but greedy decoding must not change.
+     */
+    @ParameterizedTest
+    @ValueSource(ints = {1, 3})
+    void selfSpeculativeDecodingWritesWhatGreedyDecodingWrites(int lookahead, @org.junit.jupiter.api.io.TempDir
+            java.nio.file.Path dir) throws IOException {
+        java.nio.file.Path file = dir.resolve("mtp.gguf");
+        try (Gguf g = Gguf.open(resource("qwen35/model.gguf"), true)) {
+            java.util.Map<String, Object> meta = new java.util.LinkedHashMap<>(g.metadata());
+            int layers = ((Number) meta.get("qwen35.block_count")).intValue();
+            meta.put("qwen35.block_count", layers + 1);
+            meta.put("qwen35.nextn_predict_layers", 1);
+            java.util.Map<String, io.github.zzuegg.brainiac.tensor.Tensor> tensors = new java.util.LinkedHashMap<>();
+            for (String name : g.names()) {
+                tensors.put(name, g.tensor(name, Device.cpu(), io.github.zzuegg.brainiac.tensor.DType.FLOAT32));
+            }
+            String last = "blk." + (layers - 1) + ".";
+            String mtp = "blk." + layers + ".";
+            for (String part : new String[] {"attn_q.weight", "attn_k.weight", "attn_v.weight", "attn_output.weight",
+                "attn_q_norm.weight", "attn_k_norm.weight", "attn_norm.weight", "post_attention_norm.weight",
+                "ffn_gate.weight", "ffn_up.weight", "ffn_down.weight"}) {
+                tensors.put(mtp + part, tensors.get(last + part));
+            }
+            int d = ((Number) meta.get("qwen35.embedding_length")).intValue();
+            java.util.Random r = new java.util.Random(7);
+            float[] eh = new float[d * 2 * d];
+            for (int i = 0; i < eh.length; i++) {
+                eh[i] = (float) (r.nextGaussian() / Math.sqrt(2 * d));
+            }
+            float[] ones = new float[d];
+            Arrays.fill(ones, 1);
+            tensors.put(mtp + "nextn.eh_proj.weight", io.github.zzuegg.brainiac.tensor.Tensor.of(
+                    io.github.zzuegg.brainiac.tensor.Shape.of(d, 2 * d), eh));
+            tensors.put(mtp + "nextn.enorm.weight", io.github.zzuegg.brainiac.tensor.Tensor.of(ones));
+            tensors.put(mtp + "nextn.hnorm.weight", io.github.zzuegg.brainiac.tensor.Tensor.of(ones));
+            tensors.put(mtp + "nextn.shared_head_norm.weight", tensors.get("output_norm.weight"));
+            io.github.zzuegg.brainiac.io.GgufWriter.write(file, meta, tensors, false);
+        }
+        try (Qwen35 model = Qwen35.load(file, DEVICE, true)) {
+            assertTrue(model.drafts());
+            assertEquals(4, model.config().layers());
+            Generator gen = new Generator(model, null);
+            Generator.Options o = Generator.Options.greedy(24).withStopTokens(java.util.Set.of());
+            int[] prompt = Arrays.copyOf(TOKENS, 6);
+            int[] expected = gen.generate(new int[][] {prompt}, o, null).getFirst().tokens();
+            Generator.Speculation s = gen.speculative(prompt, lookahead, o, null);
+            assertArrayEquals(expected, s.output().tokens(), s.toString());
+        }
+    }
+
+    @ParameterizedTest
     @ValueSource(strings = {"qwen35/model.gguf", "qwen35moe/model.gguf"})
     void scoresContinuationsFromACopiedState(String file) throws IOException {
         float[] expected = expected(file);

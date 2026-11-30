@@ -334,9 +334,10 @@ final class Qwen35Kernels {
      * The gated delta rule over {@code n} tokens, one invocation per value of the state {@code
      * [nv, dv, dk]}: each row of a head's state is decayed, corrected toward the value and read
      * by the query on its own, so a row's {@code dk} invocations sum their products in shared
-     * memory. Output: the new state, then the {@code [n, nv, dv]} reads. Inputs: the convolved
-     * {@code q | k | v} rows (from {@code floats[5]}), the last state (at the front of its
-     * buffer), beta and alpha (row stride {@code floats[3]}, alpha from {@code floats[4]}),
+     * memory. Output: the new state (with {@code floats[7]} = 1, the state after each token, {@code
+     * [n, nv, dv, dk]}), then the {@code [n, nv, dv]} reads. Inputs: the convolved
+     * {@code q | k | v} rows (from {@code floats[5]}), the last state (from {@code floats[6]}),
+     * beta and alpha (row stride {@code floats[3]}, alpha from {@code floats[4]}),
      * {@code dt_bias} and {@code a}. Queries and keys are L2-normalized here.
      */
     static final Kernel DELTA = Kernel.of("qwen35_delta", 6, """
@@ -366,7 +367,9 @@ final class Qwen35Kernels {
                 uint baStride = uint(p.floats[3]);
                 uint alphaAt = uint(p.floats[4]);
                 uint xsAt = uint(p.floats[5]);
+                bool each = p.floats[7] != 0.0;
                 uint states = nv * dv * dk;
+                uint reads = each ? uint(n) * states : states;
                 if (g - l >= states) {
                     return;   // the reads: written by the state's invocations
                 }
@@ -378,7 +381,7 @@ final class Qwen35Kernels {
                 uint base = l - l % dk;
                 uint kh = head % nk;   // llama.cpp's tiled order of the value heads
                 uint cd = 2u * nk * dk + nv * dv;
-                float st = float(LOAD(p.x1, s0));
+                float st = float(LOAD(p.x1, uint(p.floats[6]) + s0));
                 float dtBias = float(LOAD(p.x4, head));
                 float a = float(LOAD(p.x5, head));
                 for (int t = 0; t < n; t++) {
@@ -406,10 +409,13 @@ final class Qwen35Kernels {
                     ra[l] = st * q;
                     sum(l, dk);
                     if (live && i == 0u) {
-                        STORE(p.y, states + (uint(t) * nv + head) * dv + j, ACC(ra[base] * qScale));
+                        STORE(p.y, reads + (uint(t) * nv + head) * dv + j, ACC(ra[base] * qScale));
+                    }
+                    if (live && each) {
+                        STORE(p.y, uint(t) * states + g, ACC(st));
                     }
                 }
-                if (live) {
+                if (live && !each) {
                     STORE(p.y, g, ACC(st));
                 }
             }""", (in, out, ints, floats) -> {
@@ -423,7 +429,10 @@ final class Qwen35Kernels {
                 int baStride = (int) floats[3];
                 int alphaAt = (int) floats[4];
                 int xsAt = (int) floats[5];
+                int stateAt = (int) floats[6];
+                boolean each = floats[7] != 0;
                 int states = nv * dv * dk;
+                int reads = each ? n * states : states;
                 int cd = 2 * nk * dk + nv * dv;
                 float[] q = new float[dk];
                 float[] k = new float[dk];
@@ -433,7 +442,7 @@ final class Qwen35Kernels {
                         float[] st = new float[dk];
                         int so = (head * dv + j) * dk;
                         for (int i = 0; i < dk; i++) {
-                            st[i] = (float) in[1][so + i];
+                            st[i] = (float) in[1][stateAt + so + i];
                         }
                         for (int t = 0; t < n; t++) {
                             int row = xsAt + t * cd;
@@ -462,21 +471,29 @@ final class Qwen35Kernels {
                                 st[i] += k[i] * kr * delta;
                                 read += st[i] * q[i] * qr;
                             }
-                            out[states + (t * nv + head) * dv + j] = read * qScale;
+                            out[reads + (t * nv + head) * dv + j] = read * qScale;
+                            if (each) {
+                                for (int i = 0; i < dk; i++) {
+                                    out[t * states + so + i] = st[i];
+                                }
+                            }
                         }
-                        for (int i = 0; i < dk; i++) {
-                            out[so + i] = st[i];
+                        if (!each) {
+                            for (int i = 0; i < dk; i++) {
+                                out[so + i] = st[i];
+                            }
                         }
                     }
                 }
             });
 
-    static Tensor delta(Tensor xs, int xsAt, Tensor state, Tensor beta, Tensor alpha, int baStride, int alphaAt,
-            Tensor dtBias, Tensor a, int n, int nk, int nv, int dk, int dv, float eps) {
+    static Tensor delta(Tensor xs, int xsAt, Tensor state, int stateAt, boolean each, Tensor beta, Tensor alpha,
+            int baStride, int alphaAt, Tensor dtBias, Tensor a, int n, int nk, int nv, int dk, int dv, float eps) {
         int states = nv * dv * dk;
-        return Tensor.custom(DELTA, Shape.of(states + n * nv * dv), DType.FLOAT32, new int[] {n, nk, nv, dk},
-                new float[] {eps, (float) (1 / Math.sqrt(dv)), dv, baStride, alphaAt, xsAt}, xs, state, beta,
-                alpha, dtBias, a);
+        return Tensor.custom(DELTA, Shape.of((each ? n : 1) * states + n * nv * dv), DType.FLOAT32,
+                new int[] {n, nk, nv, dk},
+                new float[] {eps, (float) (1 / Math.sqrt(dv)), dv, baStride, alphaAt, xsAt, stateAt, each ? 1 : 0},
+                xs, state, beta, alpha, dtBias, a);
     }
 
     /**

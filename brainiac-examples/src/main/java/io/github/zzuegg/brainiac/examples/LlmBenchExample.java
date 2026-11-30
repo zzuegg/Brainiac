@@ -29,7 +29,13 @@ import java.util.function.Function;
  * llmbench model.gguf speed [--pp 512] [--tg 128] [--reps 3] [--threads N]
  * llmbench model.gguf knowledge [--mmlu mmlu.jsonl] [--arc arc.jsonl] [--hellaswag hs.jsonl]
  *                               [--limit 300] [--ppl wiki.test.raw] [--ctx 512] [--chunks 40]
+ * llmbench model.gguf draft [--draft 3] [--tg 128] [--reps 3] [--prompt text.txt]
  * </pre>
+ *
+ * <p>{@code draft} compares greedy generation after a text prompt with and without the
+ * model's own draft block ({@link Generator#speculative(int[], int, Generator.Options,
+ * Generator.Listener)}, up to {@code --draft} guesses per step): tokens per second of both,
+ * how many guesses were kept, and whether both wrote the same tokens.
  *
  * <p>{@code speed} is llama-bench's {@code pp} (one prompt of random tokens, read at once)
  * and {@code tg} (tokens generated one at a time after a one-token prompt), each repeated
@@ -66,6 +72,8 @@ public final class LlmBenchExample {
         int chunks = 40;
         List<String[]> sets = new ArrayList<>();
         Path ppl = null;
+        int draft = 3;
+        Path promptFile = null;
         for (int i = 2; i < args.length; i++) {
             switch (args[i]) {
                 case "--device" -> deviceName = args[++i];
@@ -78,6 +86,8 @@ public final class LlmBenchExample {
                 case "--ppl" -> ppl = Path.of(args[++i]);
                 case "--ctx" -> ctx = Integer.parseInt(args[++i]);
                 case "--chunks" -> chunks = Integer.parseInt(args[++i]);
+                case "--draft" -> draft = Integer.parseInt(args[++i]);
+                case "--prompt" -> promptFile = Path.of(args[++i]);
                 default -> throw new IllegalArgumentException("unknown option " + args[i]);
             }
         }
@@ -94,7 +104,8 @@ public final class LlmBenchExample {
         switch (what) {
             case "speed" -> speed(model, pp, tg, reps);
             case "knowledge" -> knowledge(model, path, sets, limit, ppl, ctx, chunks);
-            default -> throw new IllegalArgumentException("speed or knowledge, not " + what);
+            case "draft" -> draft(model, path, draft, tg, reps, promptFile);
+            default -> throw new IllegalArgumentException("speed, knowledge or draft, not " + what);
         }
     }
 
@@ -171,6 +182,53 @@ public final class LlmBenchExample {
             }
         }
         return best;
+    }
+
+    // ---------------------------------------------------------------- drafting
+
+    private static final String PROMPT = "The history of computing begins long before electronic machines. "
+            + "In the seventeenth century, mechanical calculators could add and subtract, and in the nineteenth "
+            + "century Charles Babbage designed an engine that could be programmed with punched cards. Explain how "
+            + "these ideas led to the modern computer, step by step:";
+
+    private static void draft(LanguageModel model, Path path, int lookahead, int n, int reps, Path promptFile) {
+        PretrainedTokenizer tok = PretrainedTokenizer.load(path);
+        String text;
+        try {
+            text = promptFile == null ? PROMPT : Files.readString(promptFile, StandardCharsets.UTF_8);
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
+        int[] prompt = tok.encode(text, false);
+        Generator generator = new Generator(model, tok);
+        Generator.Options o = Generator.Options.greedy(n).withStopTokens(java.util.Set.of());
+        // warm-up of both
+        generator.generate(new int[][] {prompt}, Generator.Options.greedy(8).withStopTokens(java.util.Set.of()), null);
+        generator.speculative(prompt, lookahead, Generator.Options.greedy(8).withStopTokens(java.util.Set.of()), null);
+        double[] plain = new double[reps];
+        double[] drafted = new double[reps];
+        int[] expected = null;
+        boolean same = true;
+        Generator.Speculation last = null;
+        for (int r = 0; r < reps; r++) {
+            long t0 = System.nanoTime();
+            expected = generator.generate(new int[][] {prompt}, o, null).getFirst().tokens();
+            plain[r] = expected.length / ((System.nanoTime() - t0) / 1e9);
+            t0 = System.nanoTime();
+            last = generator.speculative(prompt, lookahead, o, null);
+            drafted[r] = last.output().tokens().length / ((System.nanoTime() - t0) / 1e9);
+            same &= java.util.Arrays.equals(expected, last.output().tokens());
+        }
+        System.out.printf(Locale.ROOT, "prompt of %d tokens, %d generated, up to %d guesses per step%n", prompt.length,
+                n, lookahead);
+        System.out.println("| test   |           t/s     |");
+        System.out.println("| ------ | ------------------ |");
+        row("plain", plain);
+        row("draft" + lookahead, drafted);
+        System.out.printf(Locale.ROOT, "kept %d of %d guesses (%.0f%%), %d model steps for %d tokens; same tokens: %s%n",
+                last.accepted(), last.proposed(), 100.0 * last.accepted() / Math.max(1, last.proposed()),
+                last.modelSteps(), last.output().tokens().length, same);
+        System.out.println("text: " + tok.decode(last.output().tokens(), true).replace('\n', ' '));
     }
 
     // ---------------------------------------------------------------- knowledge

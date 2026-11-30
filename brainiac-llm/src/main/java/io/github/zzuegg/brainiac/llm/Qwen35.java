@@ -36,7 +36,7 @@ import java.util.stream.IntStream;
  * host waits once per pass rather than around every product. The multi-token-prediction block
  * some files carry is not used.
  */
-public final class Qwen35 implements LanguageModel, AutoCloseable {
+public final class Qwen35 implements LanguageModel, SelfDrafting, AutoCloseable {
 
     /** The GGUF {@code general.architecture} of the dense models. */
     public static final String ARCHITECTURE = "qwen35";
@@ -76,9 +76,11 @@ public final class Qwen35 implements LanguageModel, AutoCloseable {
     /** The blocks' small weights on the device when a whole pass runs there, else null. */
     private final OnDevice[] onDevice;
     private final Tensor outputNormOnDevice;
+    /** The multi-token-prediction block, on the device, or null. */
+    private final Mtp mtp;
 
     private Qwen35(Gguf gguf, Config config, Device device, GgmlBlocks embed, Hadamard embedInverse, Proj output,
-            float[] outputNorm, Block[] blocks, boolean wholePass) {
+            float[] outputNorm, Block[] blocks, boolean wholePass, Mtp mtp) {
         this.gguf = gguf;
         this.config = config;
         this.device = device;
@@ -93,9 +95,11 @@ public final class Qwen35 implements LanguageModel, AutoCloseable {
                 onDevice[i] = OnDevice.of(blocks[i], device);
             }
             outputNormOnDevice = vector(outputNorm, device);
+            this.mtp = mtp;
         } else {
             onDevice = null;
             outputNormOnDevice = null;
+            this.mtp = null;
         }
     }
 
@@ -105,6 +109,21 @@ public final class Qwen35 implements LanguageModel, AutoCloseable {
      * between the products on the host instead.
      */
     private static final boolean WHOLE_PASS = !"false".equals(System.getProperty("brainiac.llm.wholePass"));
+
+    /** Whether a file's multi-token-prediction block is loaded for drafting ({@code -Dbrainiac.llm.mtp=false}: not). */
+    private static final boolean MTP = !"false".equals(System.getProperty("brainiac.llm.mtp"));
+
+    /**
+     * The position the draft block gives a pair of a hidden state and the token after it,
+     * relative to the hidden state's ({@code -Dbrainiac.llm.mtpShift}, 0 or 1).
+     */
+    private static final int MTP_SHIFT = Integer.getInteger("brainiac.llm.mtpShift", 0);
+
+    /**
+     * The longest pass after which the device path keeps what {@link State#truncate} needs to
+     * go back to any of its tokens (the delta nets' state after each): a speculative step's.
+     */
+    private static final int MOST_KEPT = 16;
 
     /**
      * Whether {@link #load} reads this file.
@@ -183,9 +202,11 @@ public final class Qwen35 implements LanguageModel, AutoCloseable {
         for (int i = 0; i < c.layers(); i++) {
             blocks[i] = Block.load(gguf, c, i, device, rot);
         }
+        boolean whole = wholePass && c.experts() == 0 && Qwen35Kernels.GROUP % c.keyDim() == 0;
+        String nextn = "blk." + c.layers() + ".nextn.eh_proj.weight";
+        Mtp mtp = whole && MTP && gguf.contains(nextn) ? Mtp.load(gguf, c, device, rot, output) : null;
         return new Qwen35(gguf, c, device, embed, rot.inverse("token_embd.weight"), output,
-                floats(gguf, "output_norm.weight"), blocks,
-                wholePass && c.experts() == 0 && Qwen35Kernels.GROUP % c.keyDim() == 0);
+                floats(gguf, "output_norm.weight"), blocks, whole, mtp);
     }
 
     /** @return the hyperparameters */
@@ -269,15 +290,7 @@ public final class Qwen35 implements LanguageModel, AutoCloseable {
     private float[] forward(Row row, int[] ids, boolean each) {
         int n = ids.length;
         int d = config.embd();
-        float[] x = new float[n * d];
-        float[] e = new float[d];
-        for (int t = 0; t < n; t++) {
-            embed.decodeRow(ids[t], e);
-            if (embedInverse != null) {
-                embedInverse.inverse(e);
-            }
-            System.arraycopy(e, 0, x, t * d, d);
-        }
+        float[] x = embedded(ids);
         if (onDevice != null) {
             return forwardOnDevice(row, x, n, each);
         }
@@ -294,6 +307,21 @@ public final class Qwen35 implements LanguageModel, AutoCloseable {
         return out;
     }
 
+    /** The embeddings of {@code ids}, {@code [n, embd]}. */
+    private float[] embedded(int[] ids) {
+        int d = config.embd();
+        float[] x = new float[ids.length * d];
+        float[] e = new float[d];
+        for (int t = 0; t < ids.length; t++) {
+            embed.decodeRow(ids[t], e);
+            if (embedInverse != null) {
+                embedInverse.inverse(e);
+            }
+            System.arraycopy(e, 0, x, t * d, d);
+        }
+        return x;
+    }
+
     /**
      * The blocks and the output on the device: one upload of the embeddings, one download of
      * the logits, and every step between them recorded for the device without waiting.
@@ -307,6 +335,7 @@ public final class Qwen35 implements LanguageModel, AutoCloseable {
         // left to the garbage collector, the device's memory pool asks for a full collection
         // every few tokens
         List<Tensor> dead = new ArrayList<>();
+        boolean keep = n > 1 && n <= MOST_KEPT;
         for (int i = 0; i < blocks.length; i++) {
             Block b = blocks[i];
             OnDevice w = onDevice[i];
@@ -316,12 +345,12 @@ public final class Qwen35 implements LanguageModel, AutoCloseable {
                     : rmsNorm(x, w.attnNorm(), c.eps()));
             Tensor y;
             if (b.delta() != null) {
-                y = b.delta().forward(h, n, row.deltaOnDevice(i, c, device), w, c, dead);
+                y = b.delta().forward(h, n, row.deltaOnDevice(i, c, device), w, c, keep, dead);
             } else {
                 if (rope == null) {
                     rope = rope(row.position, n, c, device);
                 }
-                y = b.attention().forward(h, n, row.attentionOnDevice(i), rope, w, c, dead);
+                y = b.attention().forward(h, n, row.attentionOnDevice(i), rope, w, c, keep, dead);
             }
             dead.add(x);
             x = x.add(y);
@@ -342,9 +371,22 @@ public final class Qwen35 implements LanguageModel, AutoCloseable {
             dead.clear();
         }
         int rows = each ? n : 1;
-        Tensor last = rows == n ? x : dead(dead, x.slice(0, n - rows, n));
-        Tensor logits = output.apply(dead(dead, rmsNorm(last, outputNormOnDevice, c.eps())), dead);
+        Tensor normed;
+        if (row.drafting && mtp != null) {
+            // every token's normalized state, for the draft block's next pairs
+            Tensor all = rmsNorm(x, outputNormOnDevice, c.eps());
+            if (row.hidden.isEmpty()) {
+                row.hiddenStart = row.position;
+            }
+            row.hidden.add(all);
+            normed = rows == n ? all : dead(dead, all.slice(0, n - rows, n));
+        } else {
+            Tensor last = rows == n ? x : dead(dead, x.slice(0, n - rows, n));
+            normed = dead(dead, rmsNorm(last, outputNormOnDevice, c.eps()));
+        }
+        Tensor logits = output.apply(normed, dead);
         float[] out = logits.toArray();
+        row.lastN = keep ? n : 0;
         dead.add(x);
         if (rope != null) {
             dead.addAll(List.of(rope));
@@ -385,6 +427,130 @@ public final class Qwen35 implements LanguageModel, AutoCloseable {
 
     private static Tensor vector(float[] v, Device device) {
         return v == null ? null : Tensor.of(Shape.of(v.length), v, device);
+    }
+
+    // ---------------------------------------------------------------- drafting
+
+    @Override
+    public boolean drafts() {
+        return mtp != null;
+    }
+
+    @Override
+    public State draftingState() {
+        if (mtp == null) {
+            throw new UnsupportedOperationException("this model has no multi-token-prediction block on the device");
+        }
+        Cache c = new Cache(config, 1);
+        c.rows[0].drafting = true;
+        return c;
+    }
+
+    @Override
+    public float[] draftStart(State state, int[] tokens) {
+        Row row = draftRow(state);
+        if (row.hidden.isEmpty()) {
+            throw new IllegalStateException("the model computed no state since the last draft");
+        }
+        Tensor h = row.hidden.size() == 1 ? row.hidden.getFirst()
+                : Tensor.concat(0, row.hidden.toArray(Tensor[]::new));
+        if (h.shape().dim(0) != tokens.length) {
+            throw new IllegalArgumentException(tokens.length + " tokens for " + h.shape().dim(0) + " states");
+        }
+        row.mtpCache.cut(row.mtpLength);
+        int at = row.hiddenStart;
+        float[] logits = mtp.forward(this, row, h, tokens, at);
+        if (row.hidden.size() > 1) {
+            h.release();
+        }
+        for (Tensor t : row.hidden) {
+            t.release();
+        }
+        row.hidden.clear();
+        row.mtpLength = row.mtpCache.length();
+        row.mtpNext = at + tokens.length;
+        return logits;
+    }
+
+    @Override
+    public float[] draftNext(State state, int token) {
+        Row row = draftRow(state);
+        float[] logits = mtp.forward(this, row, row.mtpHidden, new int[] {token}, row.mtpNext);
+        row.mtpNext++;
+        return logits;
+    }
+
+    @Override
+    public void draftRewind(State state) {
+        Row row = draftRow(state);
+        row.mtpCache.cut(row.mtpLength);
+    }
+
+    private Row draftRow(State state) {
+        Row row = ((Cache) state).rows[0];
+        if (!row.drafting || mtp == null) {
+            throw new IllegalArgumentException("not a drafting state of this model");
+        }
+        return row;
+    }
+
+    /**
+     * The multi-token-prediction block (llama.cpp's graph_mtp for qwen35): the normalized
+     * embedding of a token and the normalized final state before it, joined and projected,
+     * go through one full-attention block with its own cache; its normalized output is both
+     * the next draft step's state and, through the model's output layer, the guess.
+     */
+    private record Mtp(Proj eh, Tensor enorm, Tensor hnorm, Tensor headNorm, Attention attention, Dense ffn,
+            OnDevice w) {
+
+        static Mtp load(Gguf g, Config c, Device device, Rotations rot, Proj output) {
+            String p = "blk." + c.layers() + ".";
+            String headNorm = g.contains(p + "nextn.shared_head_norm.weight") ? p + "nextn.shared_head_norm.weight"
+                    : "output_norm.weight";
+            if (g.contains(p + "nextn.shared_head_head.weight") || g.contains(p + "nextn.embed_tokens.weight")) {
+                throw new IllegalArgumentException("a draft block with its own output layer or embeddings is not supported");
+            }
+            Attention at = Attention.load(g, c, p, device, rot);
+            Dense ffn = new Dense(Proj.of(g, p + "ffn_gate.weight", device, rot),
+                    Proj.of(g, p + "ffn_up.weight", device, rot), Proj.of(g, p + "ffn_down.weight", device, rot));
+            OnDevice w = new OnDevice(vector(floats(g, p + "attn_norm.weight"), device),
+                    vector(floats(g, p + "post_attention_norm.weight"), device), null, null, null, null,
+                    vector(at.qNorm(), device), vector(at.kNorm(), device));
+            return new Mtp(Proj.of(g, p + "nextn.eh_proj.weight", device, rot),
+                    vector(floats(g, p + "nextn.enorm.weight"), device), vector(floats(g, p + "nextn.hnorm.weight"), device),
+                    vector(floats(g, headNorm), device), at, ffn, w);
+        }
+
+        /** Reads pairs of states {@code h} and the tokens after them from position {@code at}; the guess after the last. */
+        float[] forward(Qwen35 model, Row row, Tensor h, int[] tokens, int at) {
+            Config c = model.config;
+            Device device = model.device;
+            int m = tokens.length;
+            List<Tensor> dead = new ArrayList<>();
+            Tensor e = dead(dead, Tensor.of(Shape.of(m, c.embd()), model.embedded(tokens), device));
+            Tensor joined = dead(dead, Tensor.concat(1, dead(dead, rmsNorm(e, enorm, c.eps())),
+                    dead(dead, rmsNorm(h, hnorm, c.eps()))));
+            Tensor x = eh.apply(joined, dead);
+            Tensor[] rope = rope(at + MTP_SHIFT, m, c, device);
+            dead.addAll(List.of(rope));
+            Tensor y = attention.forward(dead(dead, rmsNorm(x, w.attnNorm(), c.eps())), m, row.mtpCache, rope, w, c,
+                    false, dead);
+            x = dead(dead, x.add(y));
+            Tensor hh = dead(dead, rmsNorm(x, w.postNorm(), c.eps()));
+            Tensor gate = ffn.gate().apply(hh, dead);
+            Tensor act = dead(dead, gate.activation(ActivationOp.SILU, 0).mul(ffn.up().apply(hh, dead)));
+            Tensor out = x.add(ffn.down().apply(act, dead));
+            dead.add(out);
+            Tensor last = m == 1 ? out : dead(dead, out.slice(0, m - 1, m));
+            Tensor normed = rmsNorm(last, headNorm, c.eps());
+            float[] logits = model.output.apply(normed, dead).toArray();
+            if (row.mtpHidden != null) {
+                row.mtpHidden.release();
+            }
+            row.mtpHidden = normed;
+            Tensor.release(dead, List.of(normed, h));
+            return logits;
+        }
     }
 
     /** A block's norms and small weights on the device. */
@@ -1102,7 +1268,8 @@ public final class Qwen35 implements LanguageModel, AutoCloseable {
         }
 
         /** As {@link #forward(float[], int, KvCache, int, Config)} on the device, with the cache there. */
-        Tensor forward(Tensor h, int n, KvOnDevice cache, Tensor[] rope, OnDevice w, Config c, List<Tensor> dead) {
+        Tensor forward(Tensor h, int n, KvOnDevice cache, Tensor[] rope, OnDevice w, Config c, boolean keep,
+                List<Tensor> dead) {
             int hd = c.headDim();
             int heads = c.heads();
             int kvHeads = c.kvHeads();
@@ -1136,7 +1303,7 @@ public final class Qwen35 implements LanguageModel, AutoCloseable {
             Tensor vh = Qwen35Kernels.heads(vs, kStride, vAt, hd, w.kNorm(), rope[0], rope[1], n, kvHeads, hd, half,
                     c.eps(), true);
             dead.add(qh);
-            cache.append(kh, vh, dead);
+            cache.append(kh, vh, keep, dead);
             Tensor[] out = Tensor.attention(qh, cache.keys, cache.values, (float) (1 / Math.sqrt(hd)), true);
             dead.addAll(List.of(out));
             return o.apply(dead(dead, Qwen35Kernels.gate(out[0], qs, qStride, qAt, n, heads, hd)), dead);
@@ -1302,7 +1469,8 @@ public final class Qwen35 implements LanguageModel, AutoCloseable {
         }
 
         /** As {@link #forward(float[], int, Recurrent, Config)} on the device, with the state there. */
-        Tensor forward(Tensor h, int n, RecurrentOnDevice state, OnDevice w, Config c, List<Tensor> dead) {
+        Tensor forward(Tensor h, int n, RecurrentOnDevice state, OnDevice w, Config c, boolean keep,
+                List<Tensor> dead) {
             int nk = c.keyHeads();
             int dk = c.keyDim();
             int nv = c.valueHeads();
@@ -1340,13 +1508,28 @@ public final class Qwen35 implements LanguageModel, AutoCloseable {
                 baStride = nv;
                 alphaAt = 0;
             }
-            dead.add(state.conv);   // a row's own: forks copy their states
-            dead.add(state.ssm);
-            state.conv = Qwen35Kernels.conv(state.conv, mixed, mixedStride, w.conv(), n, cd, kernel);
-            state.ssm = Qwen35Kernels.delta(state.conv, (kernel - 1) * cd, state.ssm, bs, as, baStride, alphaAt,
-                    w.dtBias(), w.a(), n, nk, nv, dk, dv, c.eps());
-            return this.out.apply(dead(dead, Qwen35Kernels.gatedNorm(state.ssm, nv * dv * dk, w.norm(), gate,
-                    gateStride, gateAt, n, vd, dv, c.eps())), dead);
+            state.commit();
+            int states = nv * dv * dk;
+            Tensor conv0 = state.conv;
+            Tensor ssm0 = state.ssm;
+            int ssm0At = state.ssmAt;
+            dead.add(conv0);   // a row's own: forks copy their states
+            if (keep) {
+                // the convolution's inputs, from which its state after any of these tokens is cut
+                Tensor kept = dead(dead, conv0.slice(0, 0, (kernel - 1) * cd)).reshape(kernel - 1, cd);
+                Tensor raw = mixedStride == cd ? mixed : dead(dead, mixed.slice(1, 0, cd));
+                Tensor window = Tensor.concat(0, kept, raw.reshape(n, cd));
+                Tensor.evaluate(List.of(window));   // before its parts are released
+                state.checkpoint(window, ssm0, ssm0At, n);
+            } else {
+                dead.add(ssm0);
+            }
+            state.conv = Qwen35Kernels.conv(conv0, mixed, mixedStride, w.conv(), n, cd, kernel);
+            state.ssm = Qwen35Kernels.delta(state.conv, (kernel - 1) * cd, ssm0, ssm0At, keep, bs, as, baStride,
+                    alphaAt, w.dtBias(), w.a(), n, nk, nv, dk, dv, c.eps());
+            state.ssmAt = keep ? (n - 1) * states : 0;
+            return this.out.apply(dead(dead, Qwen35Kernels.gatedNorm(state.ssm, (keep ? n : 1) * states, w.norm(),
+                    gate, gateStride, gateAt, n, vd, dv, c.eps())), dead);
         }
     }
 
@@ -1382,8 +1565,16 @@ public final class Qwen35 implements LanguageModel, AutoCloseable {
         Tensor keys;
         Tensor values;
 
+        /** The length before the last append, kept for {@link #truncate}; -1 when not kept. */
+        int before = -1;
+
+        int length() {
+            return keys == null ? 0 : keys.shape().dim(2);
+        }
+
         /** Appends a step's keys and values; what is replaced is noted in {@code dead}. */
-        void append(Tensor k, Tensor v, List<Tensor> dead) {
+        void append(Tensor k, Tensor v, boolean keep, List<Tensor> dead) {
+            before = keep ? length() : -1;
             if (keys == null) {
                 keys = k;
                 values = v;
@@ -1392,6 +1583,31 @@ public final class Qwen35 implements LanguageModel, AutoCloseable {
             dead.addAll(List.of(keys, values, k, v));
             keys = Tensor.concat(2, keys, k);
             values = Tensor.concat(2, values, v);
+        }
+
+        /** Keeps the first {@code j} of the last append's positions. */
+        void truncate(int j) {
+            if (before < 0) {
+                throw new UnsupportedOperationException("the cache kept no way back");
+            }
+            cut(before + j);
+            before = -1;
+        }
+
+        /** Keeps the first {@code length} positions. */
+        void cut(int length) {
+            if (length == length()) {
+                return;
+            }
+            Tensor k = keys;
+            Tensor v = values;
+            keys = length == 0 ? null : k.slice(2, 0, length);
+            values = length == 0 ? null : v.slice(2, 0, length);
+            if (keys != null) {
+                Tensor.evaluate(List.of(keys, values));
+            }
+            k.release();
+            v.release();
         }
 
         KvOnDevice copy() {
@@ -1408,17 +1624,77 @@ public final class Qwen35 implements LanguageModel, AutoCloseable {
      * made it: the convolution's last inputs and the delta rule's {@code [nv, dv, dk]}.
      */
     private static final class RecurrentOnDevice {
+        final int kernel;
+        final int cd;
+        final int states;
         Tensor conv;
         Tensor ssm;
+        /** Where in {@code ssm} the state is: after a kept pass, the last token's. */
+        int ssmAt;
+        /** After a kept pass: the convolution's inputs {@code [k - 1 + n, cd]}, the state before it, and n. */
+        Tensor window;
+        Tensor ssmBefore;
+        int ssmBeforeAt;
+        int n;
 
         RecurrentOnDevice(Config c, Device device) {
-            conv = Tensor.zeros(Shape.of((c.convKernel() - 1) * c.convDim()), device);
-            ssm = Tensor.zeros(Shape.of(c.valueHeads() * c.valueDim() * c.keyDim()), device);
+            kernel = c.convKernel();
+            cd = c.convDim();
+            states = c.valueHeads() * c.valueDim() * c.keyDim();
+            conv = Tensor.zeros(Shape.of((kernel - 1) * cd), device);
+            ssm = Tensor.zeros(Shape.of(states), device);
         }
 
         RecurrentOnDevice(RecurrentOnDevice other) {
+            kernel = other.kernel;
+            cd = other.cd;
+            states = other.states;
             conv = other.conv.copy();   // a row's own: a step releases what it replaces
             ssm = other.ssm.copy();
+            ssmAt = other.ssmAt;
+        }
+
+        void checkpoint(Tensor window, Tensor ssmBefore, int ssmBeforeAt, int n) {
+            this.window = window;
+            this.ssmBefore = ssmBefore;
+            this.ssmBeforeAt = ssmBeforeAt;
+            this.n = n;
+        }
+
+        /** Forgets the way back of the last pass. */
+        void commit() {
+            if (window != null) {
+                window.release();
+                ssmBefore.release();
+                window = null;
+                ssmBefore = null;
+            }
+        }
+
+        /** Keeps the first {@code j} tokens of the last pass. */
+        void truncate(int j) {
+            if (window == null) {
+                throw new UnsupportedOperationException("the delta net kept no way back");
+            }
+            if (j == n) {
+                commit();
+                return;
+            }
+            Tensor c = window.slice(0, j, j + kernel - 1).reshape((kernel - 1) * cd);
+            Tensor.evaluate(List.of(c));
+            conv.release();
+            conv = c;
+            if (j == 0) {
+                ssm.release();
+                ssm = ssmBefore;
+                ssmAt = ssmBeforeAt;
+            } else {
+                ssmBefore.release();
+                ssmAt = (j - 1) * states;
+            }
+            window.release();
+            window = null;
+            ssmBefore = null;
         }
     }
 
@@ -1442,6 +1718,18 @@ public final class Qwen35 implements LanguageModel, AutoCloseable {
         final Object[] layers;
         int position;
         float[] lastLogits;
+        /** Tokens of the last pass that {@link State#truncate} can go back over; 0 for none. */
+        int lastN;
+        /** Whether the passes keep their normalized states for the draft block. */
+        boolean drafting;
+        /** Those states not yet paired with the tokens after them, from position {@code hiddenStart}. */
+        final List<Tensor> hidden = new ArrayList<>();
+        int hiddenStart;
+        /** The draft block's cache, its length up to the pairs it read, its last state and next position. */
+        final KvOnDevice mtpCache = new KvOnDevice();
+        int mtpLength;
+        Tensor mtpHidden;
+        int mtpNext;
 
         Row(int n) {
             layers = new Object[n];
@@ -1538,7 +1826,38 @@ public final class Qwen35 implements LanguageModel, AutoCloseable {
             if (to == length) {
                 return this;
             }
-            throw new UnsupportedOperationException("a delta net's state cannot go back");
+            int dropped = length - to;
+            for (Row row : rows) {
+                if (dropped < 0 || dropped > row.lastN) {
+                    throw new UnsupportedOperationException("a delta net's state can go back only over its last pass"
+                            + " of 2 to " + MOST_KEPT + " tokens on the device");
+                }
+                int j = row.lastN - dropped;
+                for (Object layer : row.layers) {
+                    if (layer instanceof RecurrentOnDevice r) {
+                        r.truncate(j);
+                    } else if (layer instanceof KvOnDevice k) {
+                        k.truncate(j);
+                    } else if (layer != null) {
+                        throw new UnsupportedOperationException("a delta net's state cannot go back on the host");
+                    }
+                }
+                row.position -= dropped;
+                row.lastN = 0;
+                row.lastLogits = null;
+                if (!row.hidden.isEmpty()) {
+                    Tensor last = row.hidden.removeLast();
+                    int rows = last.shape().dim(0) - dropped;
+                    if (rows > 0) {
+                        Tensor kept = last.slice(0, 0, rows);
+                        Tensor.evaluate(List.of(kept));
+                        row.hidden.add(kept);
+                    }
+                    last.release();
+                }
+            }
+            length = to;
+            return this;
         }
     }
 
