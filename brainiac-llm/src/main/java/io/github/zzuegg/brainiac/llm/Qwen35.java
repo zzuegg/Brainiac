@@ -5,6 +5,7 @@ import io.github.zzuegg.brainiac.tensor.DType;
 import io.github.zzuegg.brainiac.tensor.Device;
 import io.github.zzuegg.brainiac.tensor.Shape;
 import io.github.zzuegg.brainiac.tensor.Tensor;
+import io.github.zzuegg.brainiac.tensor.spi.ActivationOp;
 import io.github.zzuegg.brainiac.tensor.spi.GgmlBlocks;
 
 import java.nio.file.Path;
@@ -70,9 +71,12 @@ public final class Qwen35 implements LanguageModel, AutoCloseable {
     private final Proj output;
     private final float[] outputNorm;
     private final Block[] blocks;
+    /** The blocks' small weights on the device when a whole pass runs there, else null. */
+    private final OnDevice[] onDevice;
+    private final Tensor outputNormOnDevice;
 
     private Qwen35(Gguf gguf, Config config, Device device, GgmlBlocks embed, Hadamard embedInverse, Proj output,
-            float[] outputNorm, Block[] blocks) {
+            float[] outputNorm, Block[] blocks, boolean wholePass) {
         this.gguf = gguf;
         this.config = config;
         this.device = device;
@@ -81,7 +85,24 @@ public final class Qwen35 implements LanguageModel, AutoCloseable {
         this.output = output;
         this.outputNorm = outputNorm;
         this.blocks = blocks;
+        if (wholePass) {
+            onDevice = new OnDevice[blocks.length];
+            for (int i = 0; i < blocks.length; i++) {
+                onDevice[i] = OnDevice.of(blocks[i], device);
+            }
+            outputNormOnDevice = vector(outputNorm, device);
+        } else {
+            onDevice = null;
+            outputNormOnDevice = null;
+        }
     }
+
+    /**
+     * Whether a whole forward pass runs on the device, {@code -Dbrainiac.llm.wholePass}: by
+     * default on any device but the CPU, for dense models; {@code false} computes everything
+     * between the products on the host instead.
+     */
+    private static final boolean WHOLE_PASS = !"false".equals(System.getProperty("brainiac.llm.wholePass"));
 
     /**
      * Whether {@link #load} reads this file.
@@ -133,6 +154,21 @@ public final class Qwen35 implements LanguageModel, AutoCloseable {
      * @return the model
      */
     public static Qwen35 load(Gguf gguf, Device device) {
+        return load(gguf, device, WHOLE_PASS && !device.equals(Device.cpu()));
+    }
+
+    /** As {@link #load(Path, Device)}, choosing where the steps between the products run; for tests. */
+    static Qwen35 load(Path path, Device device, boolean wholePass) {
+        Gguf gguf = Gguf.open(path, true);
+        try {
+            return load(gguf, device, wholePass);
+        } catch (RuntimeException e) {
+            gguf.close();
+            throw e;
+        }
+    }
+
+    private static Qwen35 load(Gguf gguf, Device device, boolean wholePass) {
         if (!reads(gguf)) {
             throw new IllegalArgumentException("not a qwen35 or qwen35moe model: " + gguf.architecture());
         }
@@ -146,7 +182,8 @@ public final class Qwen35 implements LanguageModel, AutoCloseable {
             blocks[i] = Block.load(gguf, c, i, device, rot);
         }
         return new Qwen35(gguf, c, device, embed, rot.inverse("token_embd.weight"), output,
-                floats(gguf, "output_norm.weight"), blocks);
+                floats(gguf, "output_norm.weight"), blocks,
+                wholePass && c.experts() == 0 && Qwen35Kernels.GROUP % c.keyDim() == 0);
     }
 
     /** @return the hyperparameters */
@@ -239,6 +276,9 @@ public final class Qwen35 implements LanguageModel, AutoCloseable {
             }
             System.arraycopy(e, 0, x, t * d, d);
         }
+        if (onDevice != null) {
+            return forwardOnDevice(row, x, n, each);
+        }
         for (int i = 0; i < blocks.length; i++) {
             blocks[i].forward(x, n, row, i, config);
         }
@@ -250,6 +290,81 @@ public final class Qwen35 implements LanguageModel, AutoCloseable {
         float[] out = output.apply(h, rows);
         row.position += n;
         return out;
+    }
+
+    /**
+     * The blocks and the output on the device: one upload of the embeddings, one download of
+     * the logits, and every step between them recorded for the device without waiting.
+     */
+    private float[] forwardOnDevice(Row row, float[] embedded, int n, boolean each) {
+        Config c = config;
+        int d = c.embd();
+        Tensor x = Tensor.of(Shape.of(n, d), embedded, device);
+        Tensor[] rope = null;
+        for (int i = 0; i < blocks.length; i++) {
+            Block b = blocks[i];
+            OnDevice w = onDevice[i];
+            Tensor h = rmsNorm(x, w.attnNorm(), c.eps());
+            Tensor y;
+            if (b.delta() != null) {
+                y = b.delta().forward(h, n, row.deltaOnDevice(i, c, device), w, c);
+            } else {
+                if (rope == null) {
+                    rope = rope(row.position, n, c, device);
+                }
+                y = b.attention().forward(h, n, row.attentionOnDevice(i), rope, w, c);
+            }
+            x = x.add(y);
+            h = rmsNorm(x, w.postNorm(), c.eps());
+            Dense f = (Dense) b.ffn();
+            x = x.add(f.down().apply(f.gate().apply(h).activation(ActivationOp.SILU, 0).mul(f.up().apply(h))));
+        }
+        int rows = each ? n : 1;
+        Tensor last = rows == n ? x : x.slice(0, n - rows, n);
+        float[] out = output.apply(rmsNorm(last, outputNormOnDevice, c.eps())).toArray();
+        row.position += n;
+        return out;
+    }
+
+    /** The cosines and sines of the rotary positions {@code [n, ropeDim / 2]} from {@code position}. */
+    private static Tensor[] rope(int position, int n, Config c, Device device) {
+        int half = c.ropeDim() / 2;
+        float[] cos = new float[Math.max(1, n * half)];
+        float[] sin = new float[cos.length];
+        for (int t = 0; t < n; t++) {
+            for (int i = 0; i < half; i++) {
+                double theta = (position + t) * Math.pow(c.ropeBase(), -2.0 * i / c.ropeDim());
+                cos[t * half + i] = (float) Math.cos(theta);
+                sin[t * half + i] = (float) Math.sin(theta);
+            }
+        }
+        return new Tensor[] {Tensor.of(Shape.of(cos.length), cos, device), Tensor.of(Shape.of(sin.length), sin, device)};
+    }
+
+    /** RMSNorm over the rows, in one kernel where the device has it. */
+    private static Tensor rmsNorm(Tensor x, Tensor w, float eps) {
+        if (x.hasRmsNorm()) {
+            return x.rmsNorm(w, eps);
+        }
+        return x.div(x.square().mean(-1, true).add(eps).sqrt()).mul(w);
+    }
+
+    private static Tensor vector(float[] v, Device device) {
+        return v == null ? null : Tensor.of(Shape.of(v.length), v, device);
+    }
+
+    /** A block's norms and small weights on the device. */
+    private record OnDevice(Tensor attnNorm, Tensor postNorm, Tensor conv, Tensor dtBias, Tensor a, Tensor norm,
+            Tensor qNorm, Tensor kNorm) {
+
+        static OnDevice of(Block b, Device device) {
+            DeltaNet dn = b.delta();
+            Attention at = b.attention();
+            return new OnDevice(vector(b.attnNorm(), device), vector(b.postNorm(), device),
+                    dn == null ? null : vector(dn.conv(), device), dn == null ? null : vector(dn.dtBias(), device),
+                    dn == null ? null : vector(dn.a(), device), dn == null ? null : vector(dn.norm(), device),
+                    at == null ? null : vector(at.qNorm(), device), at == null ? null : vector(at.kNorm(), device));
+        }
     }
 
     @Override
@@ -471,6 +586,22 @@ public final class Qwen35 implements LanguageModel, AutoCloseable {
             }
         }
 
+        private final Map<Integer, Tensor> onDevice = new java.util.concurrent.ConcurrentHashMap<>();
+
+        /** {@code H (D P x)} of the rows of {@code x} on its device. */
+        Tensor forward(Tensor x, int width) {
+            Tensor s = onDevice.computeIfAbsent(width, wd -> {
+                float[] v = signs(wd);
+                if (v == null) {
+                    v = new float[wd];
+                    Arrays.fill(v, 1);
+                }
+                return Tensor.of(Shape.of(wd), v, x.device());
+            });
+            int nk = permute ? config.keyHeads() : 0;
+            return Qwen35Kernels.rotate(x, s, width, block, nk, permute ? config.valueHeads() / nk : 1);
+        }
+
         /** {@code D (H z)} of one looked-up row, in place. */
         void inverse(float[] z) {
             for (int b = 0; b < z.length; b += block) {
@@ -537,6 +668,11 @@ public final class Qwen35 implements LanguageModel, AutoCloseable {
                 rotation.forward(in, rows, this.in);
             }
             return Tensor.of(Shape.of(rows, this.in), in, device).matmul(w).toArray();
+        }
+
+        /** {@code x W} of rows on the device, left there. */
+        Tensor apply(Tensor x) {
+            return (rotation == null ? x : rotation.forward(x, in)).matmul(w);
         }
     }
 
@@ -849,6 +985,45 @@ public final class Qwen35 implements LanguageModel, AutoCloseable {
             });
             return o.apply(out, n);
         }
+
+        /** As {@link #forward(float[], int, KvCache, int, Config)} on the device, with the cache there. */
+        Tensor forward(Tensor h, int n, KvOnDevice cache, Tensor[] rope, OnDevice w, Config c) {
+            int hd = c.headDim();
+            int heads = c.heads();
+            int kvHeads = c.kvHeads();
+            int qw = 2 * heads * hd;
+            int kw = kvHeads * hd;
+            Tensor qs;
+            Tensor ks;
+            Tensor vs;
+            int qStride;
+            int kStride;
+            int qAt = 0;
+            int kAt = 0;
+            int vAt = 0;
+            if (qkv != null) {
+                qs = ks = vs = qkv.apply(h);
+                qStride = kStride = qw + 2 * kw;
+                kAt = qw;
+                vAt = qw + kw;
+            } else {
+                qs = q.apply(h);
+                ks = k.apply(h);
+                vs = v.apply(h);
+                qStride = qw;
+                kStride = kw;
+            }
+            int half = c.ropeDim() / 2;
+            Tensor qh = Qwen35Kernels.heads(qs, qStride, qAt, 2 * hd, w.qNorm(), rope[0], rope[1], n, heads, hd, half,
+                    c.eps(), false);
+            Tensor kh = Qwen35Kernels.heads(ks, kStride, kAt, hd, w.kNorm(), rope[0], rope[1], n, kvHeads, hd, half,
+                    c.eps(), false);
+            Tensor vh = Qwen35Kernels.heads(vs, kStride, vAt, hd, w.kNorm(), rope[0], rope[1], n, kvHeads, hd, half,
+                    c.eps(), true);
+            cache.append(kh, vh);
+            Tensor out = Tensor.attention(qh, cache.keys, cache.values, (float) (1 / Math.sqrt(hd)), true)[0];
+            return o.apply(Qwen35Kernels.gate(out, qs, qStride, qAt, n, heads, hd));
+        }
     }
 
     /** NEOX rotary positions on the first {@code ropeDim} values of a head (the halves pair up). */
@@ -994,6 +1169,52 @@ public final class Qwen35 implements LanguageModel, AutoCloseable {
             });
             return this.out.apply(out, n);
         }
+
+        /** As {@link #forward(float[], int, Recurrent, Config)} on the device, with the state there. */
+        Tensor forward(Tensor h, int n, RecurrentOnDevice state, OnDevice w, Config c) {
+            int nk = c.keyHeads();
+            int dk = c.keyDim();
+            int nv = c.valueHeads();
+            int dv = c.valueDim();
+            int cd = c.convDim();
+            int vd = nv * dv;
+            int kernel = c.convKernel();
+            Tensor mixed;
+            Tensor gate;
+            int mixedStride;
+            int gateStride;
+            int gateAt;
+            if (z == null) {
+                mixed = gate = qkv.apply(h);
+                mixedStride = gateStride = cd + vd;
+                gateAt = cd;
+            } else {
+                mixed = qkv.apply(h);
+                gate = z.apply(h);
+                mixedStride = cd;
+                gateStride = vd;
+                gateAt = 0;
+            }
+            Tensor bs;
+            Tensor as;
+            int baStride;
+            int alphaAt;
+            if (betaAlpha != null) {
+                bs = as = betaAlpha.apply(h);
+                baStride = 2 * nv;
+                alphaAt = nv;
+            } else {
+                bs = beta.apply(h);
+                as = alpha.apply(h);
+                baStride = nv;
+                alphaAt = 0;
+            }
+            state.conv = Qwen35Kernels.conv(state.conv, mixed, mixedStride, w.conv(), n, cd, kernel);
+            state.ssm = Qwen35Kernels.delta(state.conv, (kernel - 1) * cd, state.ssm, bs, as, baStride, alphaAt,
+                    w.dtBias(), w.a(), n, nk, nv, dk, dv, c.eps());
+            return this.out.apply(Qwen35Kernels.gatedNorm(state.ssm, nv * dv * dk, w.norm(), gate, gateStride, gateAt,
+                    n, vd, dv, c.eps()));
+        }
     }
 
     // ---------------------------------------------------------------- state
@@ -1020,6 +1241,43 @@ public final class Qwen35 implements LanguageModel, AutoCloseable {
             c.values = values.clone();
             c.length = length;
             return c;
+        }
+    }
+
+    /** An attention block's keys and values on the device, {@code [1, kvHeads, length, headDim]}. */
+    private static final class KvOnDevice {
+        Tensor keys;
+        Tensor values;
+
+        void append(Tensor k, Tensor v) {
+            keys = keys == null ? k : Tensor.concat(2, keys, k);
+            values = values == null ? v : Tensor.concat(2, values, v);
+        }
+
+        KvOnDevice copy() {
+            KvOnDevice c = new KvOnDevice();
+            c.keys = keys;   // never changed in place: a step makes new tensors
+            c.values = values;
+            return c;
+        }
+    }
+
+    /**
+     * A delta net's states on the device, each at the front of the buffer of the step that
+     * made it: the convolution's last inputs and the delta rule's {@code [nv, dv, dk]}.
+     */
+    private static final class RecurrentOnDevice {
+        Tensor conv;
+        Tensor ssm;
+
+        RecurrentOnDevice(Config c, Device device) {
+            conv = Tensor.zeros(Shape.of((c.convKernel() - 1) * c.convDim()), device);
+            ssm = Tensor.zeros(Shape.of(c.valueHeads() * c.valueDim() * c.keyDim()), device);
+        }
+
+        RecurrentOnDevice(RecurrentOnDevice other) {
+            conv = other.conv;
+            ssm = other.ssm;
         }
     }
 
@@ -1055,6 +1313,20 @@ public final class Qwen35 implements LanguageModel, AutoCloseable {
             return (KvCache) layers[layer];
         }
 
+        KvOnDevice attentionOnDevice(int layer) {
+            if (layers[layer] == null) {
+                layers[layer] = new KvOnDevice();
+            }
+            return (KvOnDevice) layers[layer];
+        }
+
+        RecurrentOnDevice deltaOnDevice(int layer, Config c, Device device) {
+            if (layers[layer] == null) {
+                layers[layer] = new RecurrentOnDevice(c, device);
+            }
+            return (RecurrentOnDevice) layers[layer];
+        }
+
         Recurrent delta(int layer, Config c) {
             if (layers[layer] == null) {
                 layers[layer] = new Recurrent(c);
@@ -1069,6 +1341,10 @@ public final class Qwen35 implements LanguageModel, AutoCloseable {
                     r.layers[i] = k.copy();
                 } else if (layers[i] instanceof Recurrent s) {
                     r.layers[i] = new Recurrent(s.conv.clone(), s.ssm.clone());
+                } else if (layers[i] instanceof KvOnDevice k) {
+                    r.layers[i] = k.copy();
+                } else if (layers[i] instanceof RecurrentOnDevice s) {
+                    r.layers[i] = new RecurrentOnDevice(s);
                 }
             }
             r.position = position;

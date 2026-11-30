@@ -72,6 +72,28 @@ class Qwen35Test {
     }
 
     @ParameterizedTest
+    @ValueSource(strings = {"qwen35/model.gguf", "qwen35/hadamard.gguf"})
+    void aWholePassOnTheDeviceMatchesTransformers(String file) throws IOException {
+        float[] expected = expected(file);
+        try (Qwen35 model = Qwen35.load(resource(file), DEVICE, true)) {
+            int v = model.vocabSize();
+            float[] all = model.nextAll(model.newState(1), new int[][] {TOKENS}).toArray();
+            assertArrayEquals(expected, all, 2e-4f, "all at once");
+            LanguageModel.State state = model.newState(1);
+            float[] last = model.next(state, new int[][] {Arrays.copyOf(TOKENS, 6)}, null).toArray();
+            assertArrayEquals(Arrays.copyOfRange(expected, 5 * v, 6 * v), last, 2e-4f, "prompt");
+            LanguageModel.State copy = state.fork();
+            for (int t = 6; t < TOKENS.length; t++) {
+                float[] next = model.next(copy, new int[][] {{TOKENS[t]}}, null).toArray();
+                assertArrayEquals(Arrays.copyOfRange(expected, t * v, (t + 1) * v), next, 2e-4f, "token " + t);
+            }
+            // the fork left the original where it was
+            float[] again = model.next(state, new int[][] {{TOKENS[6]}}, null).toArray();
+            assertArrayEquals(Arrays.copyOfRange(expected, 6 * v, 7 * v), again, 2e-4f, "original");
+        }
+    }
+
+    @ParameterizedTest
     @ValueSource(strings = {"qwen35/model.gguf", "qwen35moe/model.gguf"})
     void scoresContinuationsFromACopiedState(String file) throws IOException {
         float[] expected = expected(file);

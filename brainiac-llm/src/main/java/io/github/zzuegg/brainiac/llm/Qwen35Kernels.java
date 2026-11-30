@@ -1,0 +1,504 @@
+package io.github.zzuegg.brainiac.llm;
+
+import io.github.zzuegg.brainiac.tensor.DType;
+import io.github.zzuegg.brainiac.tensor.Kernel;
+import io.github.zzuegg.brainiac.tensor.Shape;
+import io.github.zzuegg.brainiac.tensor.Tensor;
+
+/**
+ * The steps of {@link Qwen35}'s blocks between its products, as kernels on the model's device,
+ * so that a whole forward pass stays there and only the logits come back. Each is a GLSL
+ * shader for the Vulkan backend with the same computation in Java for the others, and each
+ * reads its inputs where they lie (a column range of a joined projection, the state at the
+ * front of the last step's output), so that no slices are copied out first.
+ */
+final class Qwen35Kernels {
+
+    /** Invocations per work group of the shaders; a delta net's key width must divide it. */
+    static final int GROUP = 256;
+
+    private Qwen35Kernels() {
+    }
+
+    // ---------------------------------------------------------------- the Hadamard rotation
+
+    /**
+     * {@code H (D P x)} for every row: the permutation from the tiled to the grouped order of
+     * a delta net's value heads ({@code nk} key heads, {@code rep} value heads each; none when
+     * {@code nk} is 0), the signs, then the normalized Walsh-Hadamard transform of each block.
+     * Blocks of up to 256 run as butterflies in shared memory, larger ones as sums.
+     */
+    static final Kernel ROTATE = Kernel.of("qwen35_rotate", 2, """
+            shared float sh[GROUP];
+            float permuted(uint g, uint width, uint nk, uint rep) {
+                uint r = g / width;
+                uint c = g % width;
+                uint src = c;
+                if (nk > 0u) {
+                    uint hd = width / (nk * rep);
+                    uint e = c % hd;
+                    uint q = c / hd;
+                    src = hd * (q / rep + nk * (q % rep)) + e;
+                }
+                return float(LOAD(p.x0, r * width + src)) * float(LOAD(p.x1, c));
+            }
+            void main() {
+                uint g = gid();
+                uint l = gl_LocalInvocationID.x;
+                uint width = uint(p.ints[0]);
+                uint b = uint(p.ints[1]);
+                uint nk = uint(p.ints[2]);
+                uint rep = uint(p.ints[3]);
+                float scale = inversesqrt(float(b));
+                if (b <= GROUP) {
+                    // a group's 256 values are whole blocks: rows are whole blocks wide
+                    sh[l] = g < p.n ? permuted(g, width, nk, rep) : 0.0;
+                    barrier();
+                    for (uint h = 1u; h < b; h <<= 1) {
+                        float v = (l & h) == 0u ? sh[l] + sh[l + h] : sh[l - h] - sh[l];
+                        barrier();
+                        sh[l] = v;
+                        barrier();
+                    }
+                    if (g < p.n) {
+                        STORE(p.y, g, ACC(sh[l] * scale));
+                    }
+                } else {
+                    if (g >= p.n) {
+                        return;
+                    }
+                    uint pos = (g % width) % b;
+                    uint base = g - pos;
+                    float acc = 0.0;
+                    for (uint j = 0u; j < b; j++) {
+                        float v = permuted(base + j, width, nk, rep);
+                        acc += (bitCount(pos & j) & 1) == 0 ? v : -v;
+                    }
+                    STORE(p.y, g, ACC(acc * scale));
+                }
+            }""", (in, out, ints, floats) -> {
+                int width = ints[0];
+                int b = ints[1];
+                int nk = ints[2];
+                int rep = ints[3];
+                float scale = (float) (1 / Math.sqrt(b));
+                float[] row = new float[width];
+                for (int r = 0; r < out.length / width; r++) {
+                    for (int c = 0; c < width; c++) {
+                        int src = c;
+                        if (nk > 0) {
+                            int hd = width / (nk * rep);
+                            int q = c / hd;
+                            src = hd * (q / rep + nk * (q % rep)) + c % hd;
+                        }
+                        row[c] = (float) in[0][r * width + src] * (float) in[1][c];
+                    }
+                    for (int o = 0; o < width; o += b) {
+                        for (int h = 1; h < b; h <<= 1) {
+                            for (int i = o; i < o + b; i += h << 1) {
+                                for (int j = i; j < i + h; j++) {
+                                    float x = row[j];
+                                    float y = row[j + h];
+                                    row[j] = x + y;
+                                    row[j + h] = x - y;
+                                }
+                            }
+                        }
+                    }
+                    for (int c = 0; c < width; c++) {
+                        out[r * width + c] = row[c] * scale;
+                    }
+                }
+            });
+
+    static Tensor rotate(Tensor x, Tensor signs, int width, int block, int nk, int rep) {
+        return Tensor.custom(ROTATE, x.shape(), DType.FLOAT32, new int[] {width, block, nk, rep}, new float[0], x,
+                signs);
+    }
+
+    // ---------------------------------------------------------------- the delta net
+
+    /**
+     * The causal depthwise convolution and SiLU. Output: the new state (the last {@code k - 1}
+     * inputs, {@code [k - 1, cd]}), then the {@code [n, cd]} results. Inputs: the last state
+     * (at the front of its buffer), the projection holding the inputs (row stride {@code
+     * ints[3]}, from column 0), the weights {@code [cd, k]}.
+     */
+    static final Kernel CONV = Kernel.of("qwen35_conv", 3, """
+            float at(int r, uint ch, uint cd, int k, uint stride) {
+                return r < 0 ? float(LOAD(p.x0, uint(r + k - 1) * cd + ch)) : float(LOAD(p.x1, uint(r) * stride + ch));
+            }
+            void main() {
+                uint g = gid();
+                if (g >= p.n) {
+                    return;
+                }
+                int n = p.ints[0];
+                uint cd = uint(p.ints[1]);
+                int k = p.ints[2];
+                uint stride = uint(p.ints[3]);
+                uint kept = uint(k - 1) * cd;
+                if (g < kept) {
+                    STORE(p.y, g, ACC(at(n - (k - 1) + int(g / cd), g % cd, cd, k, stride)));
+                    return;
+                }
+                uint e = g - kept;
+                int t = int(e / cd);
+                uint ch = e % cd;
+                float sum = 0.0;
+                for (int i = 0; i < k; i++) {
+                    sum += float(LOAD(p.x2, ch * uint(k) + uint(i))) * at(t + i - (k - 1), ch, cd, k, stride);
+                }
+                STORE(p.y, g, ACC(sum / (1.0 + exp(-sum))));
+            }""", (in, out, ints, floats) -> {
+                int n = ints[0];
+                int cd = ints[1];
+                int k = ints[2];
+                int stride = ints[3];
+                int kept = (k - 1) * cd;
+                for (int g = 0; g < out.length; g++) {
+                    if (g < kept) {
+                        out[g] = convAt(in, n - (k - 1) + g / cd, g % cd, cd, k, stride);
+                        continue;
+                    }
+                    int t = (g - kept) / cd;
+                    int ch = (g - kept) % cd;
+                    float sum = 0;
+                    for (int i = 0; i < k; i++) {
+                        sum += (float) in[2][ch * k + i] * convAt(in, t + i - (k - 1), ch, cd, k, stride);
+                    }
+                    out[g] = sum / (1 + (float) Math.exp(-sum));
+                }
+            });
+
+    private static float convAt(double[][] in, int r, int ch, int cd, int k, int stride) {
+        return (float) (r < 0 ? in[0][(r + k - 1) * cd + ch] : in[1][r * stride + ch]);
+    }
+
+    static Tensor conv(Tensor state, Tensor mixed, int stride, Tensor weights, int n, int cd, int k) {
+        return Tensor.custom(CONV, Shape.of((k - 1 + n) * cd), DType.FLOAT32, new int[] {n, cd, k, stride},
+                new float[0], state, mixed, weights);
+    }
+
+    /**
+     * The gated delta rule over {@code n} tokens, one invocation per value of the state {@code
+     * [nv, dv, dk]}: each row of a head's state is decayed, corrected toward the value and read
+     * by the query on its own, so a row's {@code dk} invocations sum their products in shared
+     * memory. Output: the new state, then the {@code [n, nv, dv]} reads. Inputs: the convolved
+     * {@code q | k | v} rows (from {@code floats[5]}), the last state (at the front of its
+     * buffer), beta and alpha (row stride {@code floats[3]}, alpha from {@code floats[4]}),
+     * {@code dt_bias} and {@code a}. Queries and keys are L2-normalized here.
+     */
+    static final Kernel DELTA = Kernel.of("qwen35_delta", 6, """
+            shared float ra[GROUP];
+            shared float rb[GROUP];
+            // sums ra (and rb) over each run of dk invocations; every invocation calls it
+            void sum(uint l, uint dk) {
+                for (uint s = dk >> 1; s > 0u; s >>= 1) {
+                    barrier();
+                    if ((l % dk) < s) {
+                        ra[l] += ra[l + s];
+                        rb[l] += rb[l + s];
+                    }
+                }
+                barrier();
+            }
+            void main() {
+                uint g = gid();
+                uint l = gl_LocalInvocationID.x;
+                int n = p.ints[0];
+                uint nk = uint(p.ints[1]);
+                uint nv = uint(p.ints[2]);
+                uint dk = uint(p.ints[3]);
+                float eps = p.floats[0];
+                float qScale = p.floats[1];
+                uint dv = uint(p.floats[2]);
+                uint baStride = uint(p.floats[3]);
+                uint alphaAt = uint(p.floats[4]);
+                uint xsAt = uint(p.floats[5]);
+                uint states = nv * dv * dk;
+                if (g - l >= states) {
+                    return;   // the reads: written by the state's invocations
+                }
+                bool live = g < states;
+                uint s0 = live ? g : states - 1u;
+                uint head = s0 / (dv * dk);
+                uint j = (s0 / dk) % dv;
+                uint i = s0 % dk;
+                uint base = l - l % dk;
+                uint kh = head % nk;   // llama.cpp's tiled order of the value heads
+                uint cd = 2u * nk * dk + nv * dv;
+                float st = float(LOAD(p.x1, s0));
+                float dtBias = float(LOAD(p.x4, head));
+                float a = float(LOAD(p.x5, head));
+                for (int t = 0; t < n; t++) {
+                    uint row = xsAt + uint(t) * cd;
+                    float q = float(LOAD(p.x0, row + kh * dk + i));
+                    float k = float(LOAD(p.x0, row + nk * dk + kh * dk + i));
+                    float v = float(LOAD(p.x0, row + 2u * nk * dk + head * dv + j));
+                    float beta = 1.0 / (1.0 + exp(-float(LOAD(p.x2, uint(t) * baStride + head))));
+                    float x = float(LOAD(p.x3, uint(t) * baStride + alphaAt + head)) + dtBias;
+                    float decay = exp((x > 20.0 ? x : log(1.0 + exp(x))) * a);
+                    barrier();
+                    ra[l] = k * k;
+                    rb[l] = q * q;
+                    sum(l, dk);
+                    k *= inversesqrt(ra[base] + eps);
+                    q *= inversesqrt(rb[base] + eps);
+                    st *= decay;
+                    barrier();
+                    ra[l] = st * k;
+                    rb[l] = 0.0;
+                    sum(l, dk);
+                    float delta = (v - ra[base]) * beta;
+                    st += k * delta;
+                    barrier();
+                    ra[l] = st * q;
+                    sum(l, dk);
+                    if (live && i == 0u) {
+                        STORE(p.y, states + (uint(t) * nv + head) * dv + j, ACC(ra[base] * qScale));
+                    }
+                }
+                if (live) {
+                    STORE(p.y, g, ACC(st));
+                }
+            }""", (in, out, ints, floats) -> {
+                int n = ints[0];
+                int nk = ints[1];
+                int nv = ints[2];
+                int dk = ints[3];
+                float eps = floats[0];
+                float qScale = floats[1];
+                int dv = (int) floats[2];
+                int baStride = (int) floats[3];
+                int alphaAt = (int) floats[4];
+                int xsAt = (int) floats[5];
+                int states = nv * dv * dk;
+                int cd = 2 * nk * dk + nv * dv;
+                float[] q = new float[dk];
+                float[] k = new float[dk];
+                for (int head = 0; head < nv; head++) {
+                    int kh = head % nk;
+                    for (int j = 0; j < dv; j++) {
+                        float[] st = new float[dk];
+                        int so = (head * dv + j) * dk;
+                        for (int i = 0; i < dk; i++) {
+                            st[i] = (float) in[1][so + i];
+                        }
+                        for (int t = 0; t < n; t++) {
+                            int row = xsAt + t * cd;
+                            float kk = 0;
+                            float qq = 0;
+                            for (int i = 0; i < dk; i++) {
+                                q[i] = (float) in[0][row + kh * dk + i];
+                                k[i] = (float) in[0][row + nk * dk + kh * dk + i];
+                                kk += k[i] * k[i];
+                                qq += q[i] * q[i];
+                            }
+                            float kr = (float) (1 / Math.sqrt(kk + eps));
+                            float qr = (float) (1 / Math.sqrt(qq + eps));
+                            float v = (float) in[0][row + 2 * nk * dk + head * dv + j];
+                            float beta = 1 / (1 + (float) Math.exp(-in[2][t * baStride + head]));
+                            float x = (float) in[3][t * baStride + alphaAt + head] + (float) in[4][head];
+                            float decay = (float) Math.exp((x > 20 ? x : (float) Math.log1p(Math.exp(x))) * (float) in[5][head]);
+                            float dot = 0;
+                            for (int i = 0; i < dk; i++) {
+                                st[i] *= decay;
+                                dot += st[i] * k[i] * kr;
+                            }
+                            float delta = (v - dot) * beta;
+                            float read = 0;
+                            for (int i = 0; i < dk; i++) {
+                                st[i] += k[i] * kr * delta;
+                                read += st[i] * q[i] * qr;
+                            }
+                            out[states + (t * nv + head) * dv + j] = read * qScale;
+                        }
+                        for (int i = 0; i < dk; i++) {
+                            out[so + i] = st[i];
+                        }
+                    }
+                }
+            });
+
+    static Tensor delta(Tensor xs, int xsAt, Tensor state, Tensor beta, Tensor alpha, int baStride, int alphaAt,
+            Tensor dtBias, Tensor a, int n, int nk, int nv, int dk, int dv, float eps) {
+        int states = nv * dv * dk;
+        return Tensor.custom(DELTA, Shape.of(states + n * nv * dv), DType.FLOAT32, new int[] {n, nk, nv, dk},
+                new float[] {eps, (float) (1 / Math.sqrt(dv)), dv, baStride, alphaAt, xsAt}, xs, state, beta,
+                alpha, dtBias, a);
+    }
+
+    /**
+     * Each head's read RMS-normalized and gated by {@code silu(z)}: output {@code [n, nv * dv]}.
+     * Inputs: the delta rule's output (reads from {@code ints[0]}), the norm's weights {@code
+     * [dv]}, the projection holding {@code z} (row stride {@code ints[3]}, from {@code
+     * floats[1]}).
+     */
+    static final Kernel GATED_NORM = Kernel.of("qwen35_gated_norm", 3, """
+            void main() {
+                uint g = gid();
+                if (g >= p.n) {
+                    return;
+                }
+                uint at = uint(p.ints[0]);
+                uint width = uint(p.ints[1]);
+                uint dv = uint(p.ints[2]);
+                uint stride = uint(p.ints[3]);
+                uint t = g / width;
+                uint c = g % width;
+                uint j = c % dv;
+                uint base = at + g - j;
+                float ss = 0.0;
+                for (uint e = 0u; e < dv; e++) {
+                    float v = float(LOAD(p.x0, base + e));
+                    ss += v * v;
+                }
+                float r = inversesqrt(ss / float(dv) + p.floats[0]);
+                float z = float(LOAD(p.x2, t * stride + uint(p.floats[1]) + c));
+                STORE(p.y, g, ACC(float(LOAD(p.x0, at + g)) * r * float(LOAD(p.x1, j)) * (z / (1.0 + exp(-z)))));
+            }""", (in, out, ints, floats) -> {
+                int at = ints[0];
+                int width = ints[1];
+                int dv = ints[2];
+                int stride = ints[3];
+                for (int g = 0; g < out.length; g++) {
+                    int t = g / width;
+                    int c = g % width;
+                    int j = c % dv;
+                    int base = at + g - j;
+                    double ss = 0;
+                    for (int e = 0; e < dv; e++) {
+                        ss += in[0][base + e] * in[0][base + e];
+                    }
+                    float r = (float) (1 / Math.sqrt(ss / dv + floats[0]));
+                    float z = (float) in[2][t * stride + (int) floats[1] + c];
+                    out[g] = (float) in[0][at + g] * r * (float) in[1][j] * (z / (1 + (float) Math.exp(-z)));
+                }
+            });
+
+    static Tensor gatedNorm(Tensor delta, int at, Tensor norm, Tensor z, int stride, int zAt, int n, int width,
+            int dv, float eps) {
+        return Tensor.custom(GATED_NORM, Shape.of(n, width), DType.FLOAT32, new int[] {at, width, dv, stride},
+                new float[] {eps, zAt}, delta, norm, z);
+    }
+
+    // ---------------------------------------------------------------- attention
+
+    /**
+     * One part of the attention's projection as {@code [heads, n, hd]}: each head
+     * RMS-normalized and rotated by NEOX rotary positions on its first {@code 2 half} values,
+     * or copied as it is ({@code floats[4]} = 1). Inputs: the projection (row stride {@code
+     * floats[1]}, from {@code floats[2]}, heads {@code floats[3]} apart), the norm's weights
+     * {@code [hd]}, the cosines and sines {@code [n, half]}.
+     */
+    static final Kernel HEADS = Kernel.of("qwen35_heads", 4, """
+            float normed(uint base, uint i, float r) {
+                return float(LOAD(p.x0, base + i)) * r * float(LOAD(p.x1, i));
+            }
+            void main() {
+                uint g = gid();
+                if (g >= p.n) {
+                    return;
+                }
+                uint n = uint(p.ints[0]);
+                uint hd = uint(p.ints[2]);
+                uint half_ = uint(p.ints[3]);
+                uint h = g / (n * hd);
+                uint t = (g / hd) % n;
+                uint i = g % hd;
+                uint base = t * uint(p.floats[1]) + uint(p.floats[2]) + h * uint(p.floats[3]);
+                if (p.floats[4] != 0.0) {
+                    STORE(p.y, g, LOAD(p.x0, base + i));
+                    return;
+                }
+                float ss = 0.0;
+                for (uint e = 0u; e < hd; e++) {
+                    float v = float(LOAD(p.x0, base + e));
+                    ss += v * v;
+                }
+                float r = inversesqrt(ss / float(hd) + p.floats[0]);
+                float v = normed(base, i, r);
+                if (i < half_) {
+                    uint c = t * half_ + i;
+                    v = v * float(LOAD(p.x2, c)) - normed(base, i + half_, r) * float(LOAD(p.x3, c));
+                } else if (i < 2u * half_) {
+                    uint c = t * half_ + i - half_;
+                    v = normed(base, i - half_, r) * float(LOAD(p.x3, c)) + v * float(LOAD(p.x2, c));
+                }
+                STORE(p.y, g, ACC(v));
+            }""", (in, out, ints, floats) -> {
+                int n = ints[0];
+                int hd = ints[2];
+                int half = ints[3];
+                for (int g = 0; g < out.length; g++) {
+                    int h = g / (n * hd);
+                    int t = (g / hd) % n;
+                    int i = g % hd;
+                    int base = t * (int) floats[1] + (int) floats[2] + h * (int) floats[3];
+                    if (floats[4] != 0) {
+                        out[g] = in[0][base + i];
+                        continue;
+                    }
+                    double ss = 0;
+                    for (int e = 0; e < hd; e++) {
+                        ss += in[0][base + e] * in[0][base + e];
+                    }
+                    float r = (float) (1 / Math.sqrt(ss / hd + floats[0]));
+                    float v = (float) in[0][base + i] * r * (float) in[1][i];
+                    if (i < half) {
+                        int c = t * half + i;
+                        float o = (float) in[0][base + i + half] * r * (float) in[1][i + half];
+                        v = v * (float) in[2][c] - o * (float) in[3][c];
+                    } else if (i < 2 * half) {
+                        int c = t * half + i - half;
+                        float o = (float) in[0][base + i - half] * r * (float) in[1][i - half];
+                        v = o * (float) in[3][c] + v * (float) in[2][c];
+                    }
+                    out[g] = v;
+                }
+            });
+
+    static Tensor heads(Tensor src, int stride, int at, int headStride, Tensor norm, Tensor cos, Tensor sin, int n,
+            int heads, int hd, int half, float eps, boolean plain) {
+        return Tensor.custom(HEADS, Shape.of(1, heads, n, hd), DType.FLOAT32, new int[] {n, heads, hd, half},
+                new float[] {eps, stride, at, headStride, plain ? 1 : 0}, src, norm, cos, sin);
+    }
+
+    /**
+     * Attention's output {@code [1, heads, n, hd]} as rows {@code [n, heads * hd]}, each value
+     * gated by the sigmoid of its gate: the second half of each head's {@code 2 hd} values in
+     * the query projection (row stride {@code ints[3]}, from {@code floats[0]}).
+     */
+    static final Kernel GATE = Kernel.of("qwen35_gate", 2, """
+            void main() {
+                uint g = gid();
+                if (g >= p.n) {
+                    return;
+                }
+                uint n = uint(p.ints[0]);
+                uint heads = uint(p.ints[1]);
+                uint hd = uint(p.ints[2]);
+                uint t = g / (heads * hd);
+                uint h = (g / hd) % heads;
+                uint i = g % hd;
+                float gate = float(LOAD(p.x1, t * uint(p.ints[3]) + uint(p.floats[0]) + h * 2u * hd + hd + i));
+                STORE(p.y, g, ACC(float(LOAD(p.x0, (h * n + t) * hd + i)) / (1.0 + exp(-gate))));
+            }""", (in, out, ints, floats) -> {
+                int n = ints[0];
+                int heads = ints[1];
+                int hd = ints[2];
+                for (int g = 0; g < out.length; g++) {
+                    int t = g / (heads * hd);
+                    int h = (g / hd) % heads;
+                    int i = g % hd;
+                    float gate = (float) in[1][t * ints[3] + (int) floats[0] + h * 2 * hd + hd + i];
+                    out[g] = (float) in[0][(h * n + t) * hd + i] / (1 + (float) Math.exp(-gate));
+                }
+            });
+
+    static Tensor gate(Tensor attention, Tensor qg, int stride, int at, int n, int heads, int hd) {
+        return Tensor.custom(GATE, Shape.of(n, heads * hd), DType.FLOAT32, new int[] {n, heads, hd, stride},
+                new float[] {at}, attention, qg);
+    }
+}
