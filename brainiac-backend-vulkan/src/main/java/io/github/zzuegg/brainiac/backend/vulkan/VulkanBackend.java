@@ -1999,11 +1999,12 @@ public final class VulkanBackend implements Backend {
 
     /**
      * As {@link #packedCrumbsWide} for products of 3 or 4 rows, as speculative decoding checks
-     * guesses with ({@code -Dbrainiac.vulkan.packedCrumbsWideRows}); 2 rows were faster four
-     * columns per invocation on an RX 9070 XT.
+     * guesses with ({@code -Dbrainiac.vulkan.packedCrumbsWideRows}). In a 27B model on an RX 9070
+     * XT the 17408 columns gained by a third, the narrower products lost (1024 columns by half),
+     * and 2 rows were faster four columns per invocation.
      */
     private static int packedCrumbsWideRows() {
-        return Integer.getInteger("brainiac.vulkan.packedCrumbsWideRows", 0);
+        return Integer.getInteger("brainiac.vulkan.packedCrumbsWideRows", 16384);
     }
     /** Whether factored scales stay factored on the device ({@code -Dbrainiac.vulkan.packedFactors=false}: float32 per group). */
     private static final boolean PACKED_FACTORS = !"false".equals(System.getProperty("brainiac.vulkan.packedFactors"));
