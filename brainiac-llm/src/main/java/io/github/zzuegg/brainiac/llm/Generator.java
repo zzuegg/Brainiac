@@ -1243,7 +1243,52 @@ public final class Generator {
         int proposed = 0;
         int accepted = 0;
         int steps = 0;
-        if (options.maxNewTokens() > 0) {
+        if (options.maxNewTokens() > 0 && sampling.temperature() == 0) {
+            // greedy: only the best tokens come back from the device, and a guess is kept
+            // while it is the model's best
+            int token = (int) model.next(state, new int[][] {prompt}, null).argmax(-1).toArray()[0];
+            steps++;
+            boolean done = row.add(token, stops);
+            int[] pairs = new int[prompt.length];
+            System.arraycopy(prompt, 1, pairs, 0, prompt.length - 1);
+            pairs[prompt.length - 1] = token;
+            float[] q = done ? null : self.draftStart(state, pairs);
+            while (!done) {
+                int[] read = new int[1 + lookahead];
+                read[0] = token;
+                for (int i = 0; i < lookahead; i++) {
+                    read[1 + i] = argmax(q);
+                    if (i + 1 < lookahead) {
+                        q = self.draftNext(state, read[1 + i]);
+                    }
+                }
+                self.draftRewind(state);
+                int base = state.length();
+                float[] best = model.nextAll(state, new int[][] {read}).argmax(-1).toArray();
+                steps++;
+                int keep = 0;
+                while (keep < lookahead && read[1 + keep] == (int) best[keep]) {
+                    keep++;
+                }
+                proposed += lookahead;
+                accepted += keep;
+                int extra = (int) best[keep];
+                for (int i = 0; i < keep && !done; i++) {
+                    done = row.add(read[1 + i], stops);
+                }
+                if (!done) {
+                    done = row.add(extra, stops);
+                }
+                if (done) {
+                    break;
+                }
+                state = state.truncate(base + 1 + keep);
+                int[] next = Arrays.copyOfRange(read, 1, 2 + keep);
+                next[keep] = extra;
+                q = self.draftStart(state, next);
+                token = extra;
+            }
+        } else if (options.maxNewTokens() > 0) {
             int vocab = model.vocabSize();
             float[] p = model.next(state, new int[][] {prompt}, null).toArray();
             steps++;
@@ -1314,6 +1359,17 @@ public final class Generator {
         }
         state.close();
         return new Speculation(row.finish(), proposed, accepted, steps);
+    }
+
+    /** The index of the largest value, the first of equal ones. */
+    private static int argmax(float[] x) {
+        int best = 0;
+        for (int i = 1; i < x.length; i++) {
+            if (x[i] > x[best]) {
+                best = i;
+            }
+        }
+        return best;
     }
 
     /**
