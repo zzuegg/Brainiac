@@ -1,8 +1,12 @@
 package io.github.zzuegg.brainiac.examples;
 
+import io.github.zzuegg.brainiac.io.Json;
 import io.github.zzuegg.brainiac.io.PretrainedTokenizer;
+import io.github.zzuegg.brainiac.llm.Agent;
 import io.github.zzuegg.brainiac.llm.Benchmark;
+import io.github.zzuegg.brainiac.llm.FunctionCalling;
 import io.github.zzuegg.brainiac.llm.Generator;
+import io.github.zzuegg.brainiac.llm.InstructionFollowing;
 import io.github.zzuegg.brainiac.llm.LanguageModel;
 import io.github.zzuegg.brainiac.llm.Llama;
 import io.github.zzuegg.brainiac.llm.Qwen35;
@@ -34,7 +38,21 @@ import java.util.function.Function;
  * llmbench model.gguf steps [--draft 4] [--tg 32] [--only n]
  * llmbench - matmuls [--tg 200]
  * llmbench model.gguf sweep [--widths 17408,5120] [--tg 32] [--reps 3]
+ * llmbench model.gguf bfcl --data bfcl-v3-dir [--categories simple,multiple,parallel,parallel_multiple]
+ *                          [--limit n] [--max 512] [--think] [--mtp 1] [--show 3] [--out results.jsonl]
+ *                          [--template chat.jinja]
+ * llmbench model.gguf ifeval --data ifeval_input_data.jsonl [--limit n] [--max 1536] [--think] [--mtp 1]
+ *                            [--show 3] [--out results.jsonl]
  * </pre>
+ *
+ * <p>{@code bfcl} scores tool calls on the Berkeley Function Calling Leaderboard's single-turn
+ * categories ({@link FunctionCalling}): each question with its functions goes through the
+ * model's chat template as {@code tools}, greedily, and the calls the model writes are
+ * checked against the possible answers. {@code ifeval} scores following verifiable
+ * instructions ({@link InstructionFollowing}) as prompt- and instruction-level accuracy,
+ * strict and loose. Both turn thinking off ({@code enable_thinking} false) unless
+ * {@code --think}, and with {@code --mtp n} write with the model's own draft block;
+ * {@code --template} replaces the model's chat template.
  *
  * <p>{@code steps} times the parts of a speculative step, each {@code --tg} times after a
  * 64-token prompt: the model reading 1 to {@code --draft} + 1 tokens at once (and going back),
@@ -75,7 +93,7 @@ public final class LlmBenchExample {
      */
     public static void main(String[] args) {
         if (args.length < 2) {
-            System.out.println("Usage: llmbench <model dir or .gguf> speed|knowledge [options]; see the class docs");
+            System.out.println("Usage: llmbench <model dir or .gguf> speed|knowledge|draft|steps|sweep|bfcl|ifeval [options]; see the class docs");
             return;
         }
         Path path = Path.of(args[0]);
@@ -84,7 +102,7 @@ public final class LlmBenchExample {
         int[] pp = {512};
         int tg = 128;
         int reps = 3;
-        int limit = 300;
+        int limit = -1;
         int ctx = 512;
         int chunks = 40;
         List<String[]> sets = new ArrayList<>();
@@ -93,6 +111,14 @@ public final class LlmBenchExample {
         Path promptFile = null;
         int only = 0;
         int[] widths = {17408};
+        Path data = null;
+        List<String> categories = List.of("simple", "multiple", "parallel", "parallel_multiple");
+        int max = -1;
+        boolean think = false;
+        int mtp = 0;
+        int show = 0;
+        Path out = null;
+        Path template = null;
         for (int i = 2; i < args.length; i++) {
             switch (args[i]) {
                 case "--device" -> deviceName = args[++i];
@@ -110,6 +136,14 @@ public final class LlmBenchExample {
                 case "--only" -> only = Integer.parseInt(args[++i]);
                 case "--widths" -> widths = java.util.Arrays.stream(args[++i].split(",")).mapToInt(Integer::parseInt)
                         .toArray();
+                case "--data" -> data = Path.of(args[++i]);
+                case "--categories" -> categories = List.of(args[++i].split(","));
+                case "--max" -> max = Integer.parseInt(args[++i]);
+                case "--think" -> think = true;
+                case "--mtp" -> mtp = Integer.parseInt(args[++i]);
+                case "--show" -> show = Integer.parseInt(args[++i]);
+                case "--out" -> out = Path.of(args[++i]);
+                case "--template" -> template = Path.of(args[++i]);
                 default -> throw new IllegalArgumentException("unknown option " + args[i]);
             }
         }
@@ -129,11 +163,15 @@ public final class LlmBenchExample {
                 (System.nanoTime() - start) / 1e9);
         switch (what) {
             case "speed" -> speed(model, pp, tg, reps);
-            case "knowledge" -> knowledge(model, path, sets, limit, ppl, ctx, chunks);
+            case "knowledge" -> knowledge(model, path, sets, limit < 0 ? 300 : limit, ppl, ctx, chunks);
             case "draft" -> draft(model, path, draft, tg, reps, promptFile);
             case "steps" -> steps(model, draft, tg, only);
             case "sweep" -> sweep(model, widths, tg, reps);
-            default -> throw new IllegalArgumentException("speed, knowledge, draft or steps, not " + what);
+            case "bfcl" -> bfcl(new Chat(model, path, template, think, mtp, show, out), data, categories, limit,
+                    max < 0 ? 512 : max);
+            case "ifeval" -> ifeval(new Chat(model, path, template, think, mtp, show, out), data, limit, max < 0 ? 1536 : max);
+            default -> throw new IllegalArgumentException(
+                    "speed, knowledge, draft, steps, sweep, bfcl or ifeval, not " + what);
         }
     }
 
@@ -435,6 +473,211 @@ public final class LlmBenchExample {
             }
         }
         System.clearProperty("brainiac.vulkan.packedGroups");
+    }
+
+    // ---------------------------------------------------------------- agentic
+
+    /** Chat turns written greedily, with or without thinking and the model's draft block. */
+    private static final class Chat {
+        final PretrainedTokenizer tok;
+        final io.github.zzuegg.brainiac.io.ChatTemplate template;
+        final Generator generator;
+        final java.util.Set<Integer> stops;
+        final boolean think;
+        final int mtp;
+        final int show;
+        final java.io.PrintWriter out;
+        long tokens;
+        long nanos;
+
+        Chat(LanguageModel model, Path path, Path template, boolean think, int mtp, int show, Path out) {
+            this.tok = PretrainedTokenizer.load(path);
+            try {
+                this.template = template == null ? null
+                        : io.github.zzuegg.brainiac.io.ChatTemplate.of(Files.readString(template, StandardCharsets.UTF_8));
+            } catch (IOException e) {
+                throw new UncheckedIOException(e);
+            }
+            if (template == null && tok.chatTemplate() == null) {
+                throw new IllegalArgumentException("the model has no chat template; give one with --template");
+            }
+            this.generator = new Generator(model, tok);
+            this.stops = Generator.stopTokens(path, tok);
+            this.think = think;
+            this.mtp = mtp;
+            this.show = show;
+            try {
+                this.out = out == null ? null : new java.io.PrintWriter(Files.newBufferedWriter(out, StandardCharsets.UTF_8));
+            } catch (IOException e) {
+                throw new UncheckedIOException(e);
+            }
+        }
+
+        String prompt(List<? extends java.util.Map<String, ?>> messages, List<java.util.Map<String, Object>> tools) {
+            java.util.Map<String, Object> vars = new java.util.HashMap<>();
+            vars.put("enable_thinking", think);
+            if (tools != null) {
+                vars.put("tools", tools);
+            }
+            if (template == null) {
+                return tok.applyChatTemplate(messages, true, vars);
+            }
+            vars.put("bos_token", tok.bos().isPresent() ? tok.token(tok.bos().getAsInt()) : "");
+            vars.put("eos_token", tok.eos().isPresent() ? tok.token(tok.eos().getAsInt()) : "");
+            return template.render(messages, true, vars);
+        }
+
+        /** The answer without its thinking. */
+        String answer(String prompt, int max) {
+            Generator.Options o = Generator.Options.greedy(max).withStopTokens(stops);
+            long t0 = System.nanoTime();
+            Generator.Output r = mtp > 0 ? generator.speculative(generator.encode(prompt), mtp, o, null).output()
+                    : generator.generate(new int[][] {generator.encode(prompt)}, o, null).getFirst();
+            nanos += System.nanoTime() - t0;
+            tokens += r.tokens().length;
+            String text = r.text();
+            int end = text.lastIndexOf("</think>");
+            return (end >= 0 ? text.substring(end + "</think>".length()) : text).strip();
+        }
+
+        void record(java.util.Map<String, Object> row) {
+            if (out != null) {
+                out.println(Json.write(row));
+                out.flush();
+            }
+        }
+
+        void close() {
+            if (out != null) {
+                out.close();
+            }
+        }
+
+        String rate() {
+            return String.format(Locale.ROOT, "%d tokens written, %.1f t/s including prompts", tokens,
+                    tokens / Math.max(1e-9, nanos / 1e9));
+        }
+    }
+
+    private static <T> List<T> sample(List<T> all, int limit) {
+        if (limit < 0 || limit >= all.size()) {
+            return all;
+        }
+        List<T> copy = new ArrayList<>(all);
+        Collections.shuffle(copy, new Random(1234));
+        return copy.subList(0, limit);
+    }
+
+    private static void bfcl(Chat chat, Path dir, List<String> categories, int limit, int max) {
+        if (dir == null) {
+            throw new IllegalArgumentException("bfcl needs --data, the directory of BFCL_v3_*.json");
+        }
+        System.out.println("| category | correct | of | accuracy | seconds |");
+        System.out.println("| -------- | ------: | -: | -------: | ------: |");
+        double sum = 0;
+        for (String category : categories) {
+            Path questions = dir.resolve("BFCL_v3_" + category + ".json");
+            Path answers = dir.resolve("possible_answer").resolve("BFCL_v3_" + category + ".json");
+            List<FunctionCalling.Case> cases;
+            try {
+                cases = FunctionCalling.load(questions, Files.isRegularFile(answers) ? answers : null);
+            } catch (IOException e) {
+                throw new UncheckedIOException(e);
+            }
+            cases = sample(cases, limit);
+            int correct = 0;
+            int shown = 0;
+            long t0 = System.nanoTime();
+            for (FunctionCalling.Case c : cases) {
+                String prompt = chat.prompt(c.messages(), FunctionCalling.tools(c));
+                if (shown == 0 && chat.show > 0) {
+                    System.out.println("--- prompt of " + c.id() + ":\n" + prompt);
+                }
+                String text = chat.answer(prompt, max);
+                List<java.util.Map<String, Object>> calls = Agent.read(text, c.names()).calls();
+                FunctionCalling.Verdict v = FunctionCalling.check(c, calls);
+                correct += v.correct() ? 1 : 0;
+                if (shown < chat.show) {
+                    shown++;
+                    System.out.println("--- " + c.id());
+                    System.out.println("--- answer: " + text);
+                    System.out.println("--- " + (v.correct() ? "correct" : "wrong: " + v.reason()));
+                }
+                java.util.Map<String, Object> row = new java.util.LinkedHashMap<>();
+                row.put("id", c.id());
+                row.put("correct", v.correct());
+                row.put("reason", v.reason());
+                row.put("answer", text);
+                chat.record(row);
+            }
+            double acc = 100.0 * correct / Math.max(1, cases.size());
+            sum += acc;
+            System.out.printf(Locale.ROOT, "| %s | %d | %d | %.1f%% | %.0f |%n", category, correct, cases.size(), acc,
+                    (System.nanoTime() - t0) / 1e9);
+        }
+        System.out.printf(Locale.ROOT, "mean of the categories %.1f%%; %s%n", sum / categories.size(), chat.rate());
+        chat.close();
+    }
+
+    private static void ifeval(Chat chat, Path file, int limit, int max) {
+        if (file == null) {
+            throw new IllegalArgumentException("ifeval needs --data, IFEval's input_data.jsonl");
+        }
+        List<InstructionFollowing.Prompt> prompts;
+        try {
+            prompts = sample(InstructionFollowing.load(file), limit);
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
+        int promptStrict = 0;
+        int promptLoose = 0;
+        int instStrict = 0;
+        int instLoose = 0;
+        int insts = 0;
+        int shown = 0;
+        long t0 = System.nanoTime();
+        java.util.Map<String, int[]> byKind = new java.util.TreeMap<>();
+        for (InstructionFollowing.Prompt p : prompts) {
+            String text = chat.answer(chat.prompt(List.of(java.util.Map.of("role", "user", "content", p.prompt())), null), max);
+            boolean[] strict = InstructionFollowing.check(p, text, false);
+            boolean[] loose = InstructionFollowing.check(p, text, true);
+            boolean allStrict = true;
+            boolean allLoose = true;
+            for (int i = 0; i < strict.length; i++) {
+                allStrict &= strict[i];
+                allLoose &= loose[i];
+                instStrict += strict[i] ? 1 : 0;
+                instLoose += loose[i] ? 1 : 0;
+                int[] k = byKind.computeIfAbsent(p.instructions().get(i).replaceAll(":.*", ""), x -> new int[2]);
+                k[0] += strict[i] ? 1 : 0;
+                k[1]++;
+            }
+            insts += strict.length;
+            promptStrict += allStrict ? 1 : 0;
+            promptLoose += allLoose ? 1 : 0;
+            if (shown < chat.show) {
+                shown++;
+                System.out.println("--- " + p.key() + " " + p.instructions() + ": " + p.prompt());
+                System.out.println("--- answer: " + text);
+                System.out.println("--- strict " + java.util.Arrays.toString(strict));
+            }
+            java.util.Map<String, Object> row = new java.util.LinkedHashMap<>();
+            row.put("key", p.key());
+            row.put("instructions", p.instructions());
+            row.put("strict", java.util.stream.IntStream.range(0, strict.length).mapToObj(i -> strict[i]).toList());
+            row.put("loose", java.util.stream.IntStream.range(0, loose.length).mapToObj(i -> loose[i]).toList());
+            row.put("answer", text);
+            chat.record(row);
+        }
+        int n = Math.max(1, prompts.size());
+        System.out.printf(Locale.ROOT, "IFEval, %d prompts, %d instructions, %.0f s%n", prompts.size(), insts,
+                (System.nanoTime() - t0) / 1e9);
+        System.out.printf(Locale.ROOT, "prompt-level strict %.1f%%, loose %.1f%%; instruction-level strict %.1f%%, loose %.1f%%%n",
+                100.0 * promptStrict / n, 100.0 * promptLoose / n, 100.0 * instStrict / Math.max(1, insts),
+                100.0 * instLoose / Math.max(1, insts));
+        byKind.forEach((k, v) -> System.out.printf(Locale.ROOT, "  %-20s %d/%d%n", k, v[0], v[1]));
+        System.out.println(chat.rate());
+        chat.close();
     }
 
     // ---------------------------------------------------------------- knowledge

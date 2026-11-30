@@ -167,7 +167,8 @@ public final class Agent {
 
     /**
      * The calls a turn asks for: Hermes {@code <tool_call>} blocks (a missing end tag or a code
-     * fence inside is fine), or a turn that is one JSON object with a {@code name} and
+     * fence inside is fine) with JSON or, as Qwen3.5 writes them, XML ({@code <function=name>
+     * <parameter=p>value</parameter></function>}) inside, or a turn that is one JSON object with a {@code name} and
      * {@code arguments} (or {@code parameters}), or a list of them.
      *
      * @param text the model's turn
@@ -200,6 +201,14 @@ public final class Agent {
                 break;
             }
             int i = skipFence(t, tag + OPEN.length());
+            int xml = xmlCalls(t, i, out);
+            if (xml >= 0) {
+                int stop = skipFence(t, xml);
+                int close = t.startsWith(CLOSE, stop) ? stop + CLOSE.length() : xml;
+                spans.add(new int[] {tag, close});
+                from = close;
+                continue;
+            }
             int end = i < t.length() && (t.charAt(i) == '{' || t.charAt(i) == '[') ? balanced(t, i) : -1;
             List<Map<String, Object>> found = end < 0 ? List.of() : toCalls(parseJson(t.substring(i, end)), true);
             if (found.isEmpty()) {
@@ -211,6 +220,16 @@ public final class Agent {
             int close = t.startsWith(CLOSE, stop) ? stop + CLOSE.length() : end;
             spans.add(new int[] {tag, close});
             from = close;
+        }
+        if (out.isEmpty()) {
+            // 1b. XML calls without the tags around them
+            for (int f = t.indexOf(FUNCTION); f >= 0; f = t.indexOf(FUNCTION, f + 1)) {
+                int end = xmlCalls(t, f, out);
+                if (end >= 0) {
+                    spans.add(new int[] {f, end});
+                    f = end - 1;
+                }
+            }
         }
         if (out.isEmpty()) {
             // 2. JSON in the turn: the whole turn in the strict form, anywhere for known tools
@@ -293,6 +312,97 @@ public final class Agent {
      * @param content the words outside them, stripped
      */
     public record Parsed(List<Map<String, Object>> calls, String content) {
+    }
+
+    private static final String FUNCTION = "<function=";
+    private static final String PARAMETER = "<parameter=";
+
+    // The XML calls that Qwen3-Coder and Qwen3.5 write, from i on: <function=name>, then
+    // <parameter=p>value</parameter> for each argument, then </function> (which may be missing
+    // at the end); each is added to out. The end of the last, or -1 if none starts at i.
+    private static int xmlCalls(String t, int i, List<Map<String, Object>> out) {
+        int end = -1;
+        int at = i;
+        while (true) {
+            int j = at;
+            while (j < t.length() && Character.isWhitespace(t.charAt(j))) {
+                j++;
+            }
+            if (!t.startsWith(FUNCTION, j)) {
+                return end;
+            }
+            int gt = t.indexOf('>', j);
+            String name = gt < 0 ? "" : t.substring(j + FUNCTION.length(), gt).strip();
+            if (name.isEmpty() || name.contains("<") || name.contains("\n")) {
+                return end;
+            }
+            int close = t.indexOf("</function>", gt);
+            int bodyEnd = close;
+            if (close < 0) {
+                int tagEnd = t.indexOf(CLOSE, gt);
+                bodyEnd = tagEnd < 0 ? t.length() : tagEnd;
+            }
+            String body = t.substring(gt + 1, bodyEnd);
+            Map<String, Object> args = new LinkedHashMap<>();
+            for (int p = body.indexOf(PARAMETER); p >= 0; ) {
+                int pgt = body.indexOf('>', p);
+                if (pgt < 0) {
+                    break;
+                }
+                String param = body.substring(p + PARAMETER.length(), pgt).strip();
+                int stop = body.indexOf("</parameter>", pgt);
+                int next = body.indexOf(PARAMETER, pgt);
+                int valueEnd = stop < 0 || (next >= 0 && next < stop) ? (next < 0 ? body.length() : next) : stop;
+                args.put(param, xmlValue(body.substring(pgt + 1, valueEnd)));
+                p = next >= 0 && next >= valueEnd ? next : -1;
+            }
+            Map<String, Object> c = new LinkedHashMap<>();
+            c.put("name", name);
+            c.put("arguments", args);
+            out.add(c);
+            end = close < 0 ? bodyEnd : close + "</function>".length();
+            at = end;
+        }
+    }
+
+    // an XML argument: JSON or a Python literal when it is a number, true/false/null, a list or
+    // an object, else the text between the newlines around it
+    private static Object xmlValue(String raw) {
+        String v = raw;
+        while (v.startsWith("\n")) {
+            v = v.substring(1);
+        }
+        while (v.endsWith("\n")) {
+            v = v.substring(0, v.length() - 1);
+        }
+        String s = v.strip();
+        switch (s) {
+            case "True", "true" -> {
+                return true;
+            }
+            case "False", "false" -> {
+                return false;
+            }
+            case "None", "null" -> {
+                return null;
+            }
+            default -> {
+            }
+        }
+        if (s.matches("-?(0|[1-9]\\d*)(\\.\\d+)?([eE][-+]?\\d+)?")) {
+            return Json.parse(s);
+        }
+        if (s.startsWith("[") || s.startsWith("{")) {
+            Object json = parseJson(s);
+            if (json == null) {
+                String py = pythonToJson(s);
+                json = py == null ? null : parseJson(py);
+            }
+            if (json != null) {
+                return json;
+            }
+        }
+        return v;
     }
 
     private static final String OPEN = "<tool_call>";

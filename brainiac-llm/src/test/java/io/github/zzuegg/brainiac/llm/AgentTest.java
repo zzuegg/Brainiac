@@ -167,4 +167,22 @@ class AgentTest {
         assertEquals(List.of(), Agent.read("You could use list_files(path='src') for that.", known).calls());
         assertEquals("Plain answer.", Agent.read("Plain answer.", known).content());
     }
+
+    @Test
+    void readsQwen35XmlCalls() {
+        String turn = "Let me check both.\n<tool_call>\n<function=get_weather>\n<parameter=city>\nNew York, NY\n</parameter>\n"
+                + "<parameter=days>\n3\n</parameter>\n<parameter=units>\n[\"c\", \"f\"]\n</parameter>\n</function>\n</tool_call>\n"
+                + "<tool_call>\n<function=get_time>\n<parameter=zone>\nEST\n</parameter>\n<parameter=exact>\nTrue\n</parameter>\n"
+                + "</function>\n</tool_call>";
+        Agent.Parsed p = Agent.read(turn, null);
+        assertEquals(2, p.calls().size());
+        assertEquals("get_weather", p.calls().get(0).get("name"));
+        assertEquals(Map.of("city", "New York, NY", "days", 3L, "units", List.of("c", "f")), p.calls().get(0).get("arguments"));
+        assertEquals(Map.of("zone", "EST", "exact", true), p.calls().get(1).get("arguments"));
+        assertEquals("Let me check both.", p.content());
+        // without the end tags, and without the tags around it
+        assertEquals(List.of(Map.of("name", "f", "arguments", Map.of("a", "x\ny"))),
+                Agent.calls("<tool_call>\n<function=f>\n<parameter=a>\nx\ny\n</parameter>\n"));
+        assertEquals(List.of(Map.of("name", "f", "arguments", Map.of())), Agent.calls("<function=f>\n</function>"));
+    }
 }
