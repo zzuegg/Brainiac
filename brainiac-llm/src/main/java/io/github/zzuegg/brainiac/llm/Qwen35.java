@@ -678,11 +678,16 @@ public final class Qwen35 implements LanguageModel, SelfDrafting, AutoCloseable 
 
     /** A weight as {@code [in, out]} on {@code device}: in place over the file on the CPU. */
     private static Tensor weight(Gguf g, String name, Device device) {
+        return weight(g, name, device, false);
+    }
+
+    /** As {@link #weight(Gguf, String, Device)}; {@code later}: a GPU uploads it on first use, as one to be joined. */
+    private static Tensor weight(Gguf g, String name, Device device, boolean later) {
         if (device.equals(Device.cpu())) {
             return g.blocks(name);
         }
         if (g.packable(name)) {
-            return g.packedTransposed(name, device);
+            return g.packedTransposed(name, device, null, later && JOIN);
         }
         return g.tensor(name, device, DType.FLOAT32).transpose();
     }
@@ -978,8 +983,17 @@ public final class Qwen35 implements LanguageModel, SelfDrafting, AutoCloseable 
     private record Proj(Tensor w, Hadamard rotation, int in, int out, Device device) {
 
         static Proj of(Gguf g, String name, Device device, Rotations rot) {
+            return of(g, name, device, rot, false);
+        }
+
+        /** As {@link #of(Gguf, String, Device, Rotations)} for a product to be {@linkplain #join joined}: not uploaded yet. */
+        static Proj toJoin(Gguf g, String name, Device device, Rotations rot) {
+            return of(g, name, device, rot, true);
+        }
+
+        private static Proj of(Gguf g, String name, Device device, Rotations rot, boolean later) {
             Shape s = g.shape(name);
-            return new Proj(weight(g, name, device), rot.forward(name), s.dim(1), s.dim(0), device);
+            return new Proj(weight(g, name, device, later), rot.forward(name), s.dim(1), s.dim(0), device);
         }
 
         float[] apply(float[] x, int rows) {
@@ -1046,8 +1060,9 @@ public final class Qwen35 implements LanguageModel, SelfDrafting, AutoCloseable 
                 attention = Attention.load(g, c, p, device, rot);
             }
             Ffn ffn = c.experts() > 0 ? Experts.load(g, c, p, device, rot)
-                    : new Dense(Proj.of(g, p + "ffn_gate.weight", device, rot),
-                            Proj.of(g, p + "ffn_up.weight", device, rot), Proj.of(g, p + "ffn_down.weight", device, rot));
+                    : new Dense(Proj.toJoin(g, p + "ffn_gate.weight", device, rot),
+                            Proj.toJoin(g, p + "ffn_up.weight", device, rot),
+                            Proj.of(g, p + "ffn_down.weight", device, rot));
             return new Block(floats(g, p + "attn_norm.weight"), floats(g, p + "post_attention_norm.weight"), ffn,
                     attention, delta);
         }
@@ -1253,9 +1268,9 @@ public final class Qwen35 implements LanguageModel, SelfDrafting, AutoCloseable 
         static Attention load(Gguf g, Config c, String p, Device device, Rotations rot) {
             Proj qkv = g.contains(p + "attn_q.weight") ? null : Proj.of(g, p + "attn_qkv.weight", device, rot);
             if (qkv == null) {
-                Proj q = Proj.of(g, p + "attn_q.weight", device, rot);
-                Proj k = Proj.of(g, p + "attn_k.weight", device, rot);
-                Proj v = Proj.of(g, p + "attn_v.weight", device, rot);
+                Proj q = Proj.toJoin(g, p + "attn_q.weight", device, rot);
+                Proj k = Proj.toJoin(g, p + "attn_k.weight", device, rot);
+                Proj v = Proj.toJoin(g, p + "attn_v.weight", device, rot);
                 Proj joined = Proj.join(q, k, v);
                 return new Attention(joined == null ? q : null, joined == null ? k : null, joined == null ? v : null,
                         joined, Proj.of(g, p + "attn_output.weight", device, rot), floats(g, p + "attn_q_norm.weight"),
@@ -1429,10 +1444,10 @@ public final class Qwen35 implements LanguageModel, SelfDrafting, AutoCloseable 
             boolean joined = g.contains(p + "ssm_beta_alpha.weight");
             if (!joinedQkvz && !joined) {
                 // joined here on a GPU when they can be, as such a converter would
-                Proj qkv = Proj.of(g, p + "attn_qkv.weight", device, rot);
-                Proj z = Proj.of(g, p + "attn_gate.weight", device, rot);
-                Proj beta = Proj.of(g, p + "ssm_beta.weight", device, rot);
-                Proj alpha = Proj.of(g, p + "ssm_alpha.weight", device, rot);
+                Proj qkv = Proj.toJoin(g, p + "attn_qkv.weight", device, rot);
+                Proj z = Proj.toJoin(g, p + "attn_gate.weight", device, rot);
+                Proj beta = Proj.toJoin(g, p + "ssm_beta.weight", device, rot);
+                Proj alpha = Proj.toJoin(g, p + "ssm_alpha.weight", device, rot);
                 Proj qkvz = Proj.join(qkv, z);
                 Proj ba = Proj.join(beta, alpha);
                 return new DeltaNet(qkvz != null ? qkvz : qkv, qkvz != null ? null : z, ba != null ? null : beta,
