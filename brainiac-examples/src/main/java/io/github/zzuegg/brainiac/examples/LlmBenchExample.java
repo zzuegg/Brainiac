@@ -208,7 +208,10 @@ public final class LlmBenchExample {
             if (kv8 != null) {
                 qwen.quantizeCache(kv8);
             }
-            qwen.reserveContext(reserve);
+            // a context run's reservation holds what it generates after the text too: past it
+            // the caches grow, copying themselves while generation is timed
+            qwen.reserveContext(what.equals("context") && reserve > 0
+                    ? Math.max(reserve, (ctx < 0 ? 32768 : ctx) + tg) : reserve);
         } else if (Boolean.TRUE.equals(kv8) && model instanceof Llama llama) {
             llama.quantizeCache(true);
         }
