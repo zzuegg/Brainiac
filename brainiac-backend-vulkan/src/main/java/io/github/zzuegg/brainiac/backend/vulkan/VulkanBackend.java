@@ -1988,6 +1988,9 @@ public final class VulkanBackend implements Backend {
      */
     private static final boolean PACKED_CRUMBS = !"false".equals(System.getProperty("brainiac.vulkan.packedCrumbs"));
 
+    /** The most pieces of a one-row wide product of 2-bit levels ({@code -Dbrainiac.vulkan.packedCrumbsWidePieces}). */
+    private static final int PACKED_CRUMBS_WIDE_PIECES = Integer.getInteger("brainiac.vulkan.packedCrumbsWidePieces", 2);
+
     /** Whether per-width settings of packed products are read ({@code -Dbrainiac.vulkan.packedPerWidth=true}). */
     private static boolean perWidth() {
         return Boolean.getBoolean("brainiac.vulkan.packedPerWidth");
@@ -2602,6 +2605,11 @@ public final class VulkanBackend implements Backend {
         // with 256 a 896-wide model ran only 28 work groups and decoded at half f16's speed
         int pieces = Math.max(1, Math.min(ceil(k, (int) tuning.get("packedPiece")),
                 (int) tuning.get("packedGroups") / columnGroups));
+        if (wide && crumbs && m == 1) {
+            // in a 27B ternary model on an RX 9070 XT, 2 pieces of the 17408-wide products
+            // decoded 6% faster than the 7 the tuning's work-group count gives
+            pieces = Math.min(pieces, PACKED_CRUMBS_WIDE_PIECES);
+        }
         Integer forcedPieces = perWidth() ? Integer.getInteger("brainiac.vulkan.packedPieces." + n) : null;
         if (forcedPieces != null && m == 1) {
             pieces = Math.max(1, Math.min(forcedPieces, ceil(k, 64)));
