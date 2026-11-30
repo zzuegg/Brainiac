@@ -193,7 +193,7 @@ final class VkContext {
     long simulatedLimit;
 
     private final Map<String, Long> pipelines = new HashMap<>();
-    private final Map<Long, ArrayDeque<Slot>> free = new HashMap<>();
+    private final java.util.TreeMap<Long, ArrayDeque<Slot>> free = new java.util.TreeMap<>();
     private final ConcurrentLinkedQueue<Slot> released = new ConcurrentLinkedQueue<>();
     private final List<Block> dedicated = new ArrayList<>();
     /** Every block allocated and not yet destroyed, for {@link #shutdown}. */
@@ -760,9 +760,19 @@ final class VkContext {
         drainReleased();
         ArrayDeque<Slot> list = free.get(size);
         Slot s = list == null ? null : list.poll();
+        if (s == null && size > SMALL_SLOT) {
+            // a pooled slot a little larger: buffers sized by the tokens of a step (or a cache's
+            // contents) come in many sizes, and each new one otherwise took new device memory
+            // while freed ones of other sizes sat in the pool, until it spilled
+            s = larger(size, size + size / 4);
+        }
         if (s == null) {
-            if (allocated + (size > SMALL_SLOT ? size : CHUNK) > budget && allocated > 0 && !deviceFull()) {
-                reclaim();
+            boolean over = allocated + (size > SMALL_SLOT ? size : CHUNK) > budget && allocated > 0;
+            if (over && size > SMALL_SLOT) {
+                s = larger(size, 2 * size);
+            }
+            if (s == null && over && (!deviceFull() || pooledDedicated() >= size)) {
+                reclaim();   // when the device was full: gives back the blocks new ones would spill past
                 list = free.get(size);
                 s = list == null ? null : list.poll();
             }
@@ -773,6 +783,26 @@ final class VkContext {
         inUse += s.bytes;
         peakInUse = Math.max(peakInUse, inUse);
         return s;
+    }
+
+    /** A pooled dedicated slot of {@code size} to {@code most} bytes, or null. */
+    private Slot larger(long size, long most) {
+        for (ArrayDeque<Slot> l : free.subMap(size, false, most, true).values()) {
+            Slot s = l.poll();
+            if (s != null) {
+                return s;
+            }
+        }
+        return null;
+    }
+
+    /** Bytes of unused dedicated blocks in the pool: what {@link #reclaim} can give back. */
+    private long pooledDedicated() {
+        long bytes = 0;
+        for (Map.Entry<Long, ArrayDeque<Slot>> e : free.tailMap(SMALL_SLOT, false).entrySet()) {
+            bytes += e.getKey() * e.getValue().size();
+        }
+        return bytes;
     }
 
     private Slot create(long size) {
