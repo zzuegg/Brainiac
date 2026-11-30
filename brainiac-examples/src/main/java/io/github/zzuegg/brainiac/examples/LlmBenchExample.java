@@ -722,13 +722,66 @@ public final class LlmBenchExample {
                     java.util.Map<String, Object> d = new java.util.LinkedHashMap<>();
                     d.put("name", String.valueOf(f.get("name")).replaceAll("[^A-Za-z0-9_-]", "_"));
                     d.put("description", f.get("description"));
-                    d.put("input_schema", f.get("parameters"));
+                    d.put("input_schema", renamed(f.get("parameters"), null));
                     defs.add(d);
                 }
                 body.put("tools", defs);
             }
             body.put("output_config", java.util.Map.of("effort", effort));
             return body;
+        }
+
+        /** A property name as the API takes it: {@code [a-zA-Z0-9_.-]{1,64}} (BFCL's live functions have others). */
+        private static String key(String name) {
+            String k = name.replaceAll("[^a-zA-Z0-9_.-]", "_");
+            return k.isEmpty() ? "_" : k.length() > 64 ? k.substring(0, 64) : k;
+        }
+
+        /**
+         * A schema with its property names (at every depth) as {@link #key} makes them,
+         * noting in {@code back}, when given, each changed name's original.
+         */
+        @SuppressWarnings("unchecked")
+        private static Object renamed(Object schema, java.util.Map<String, String> back) {
+            if (schema instanceof java.util.Map<?, ?> m) {
+                java.util.Map<String, Object> out = new java.util.LinkedHashMap<>();
+                for (var e : ((java.util.Map<String, Object>) m).entrySet()) {
+                    Object value = e.getValue();
+                    if (e.getKey().equals("properties") && value instanceof java.util.Map<?, ?> props) {
+                        java.util.Map<String, Object> p = new java.util.LinkedHashMap<>();
+                        for (var pe : ((java.util.Map<String, Object>) props).entrySet()) {
+                            String k = key(pe.getKey());
+                            if (back != null && !k.equals(pe.getKey())) {
+                                back.put(k, pe.getKey());
+                            }
+                            p.put(k, renamed(pe.getValue(), back));
+                        }
+                        out.put("properties", p);
+                    } else if (e.getKey().equals("required") && value instanceof List<?> names) {
+                        out.put("required", names.stream().map(n -> key(String.valueOf(n))).toList());
+                    } else {
+                        out.put(e.getKey(), renamed(value, back));
+                    }
+                }
+                return out;
+            }
+            if (schema instanceof List<?> l) {
+                return l.stream().map(x -> renamed(x, back)).toList();
+            }
+            return schema;
+        }
+
+        /** Arguments with the names {@link #renamed} changed given back, at every depth. */
+        private static Object restored(Object value, java.util.Map<String, String> back) {
+            if (value instanceof java.util.Map<?, ?> m) {
+                java.util.Map<String, Object> out = new java.util.LinkedHashMap<>();
+                m.forEach((k, v) -> out.put(back.getOrDefault(String.valueOf(k), String.valueOf(k)), restored(v, back)));
+                return out;
+            }
+            if (value instanceof List<?> l) {
+                return l.stream().map(x -> restored(x, back)).toList();
+            }
+            return value;
         }
 
         @Override
@@ -762,7 +815,13 @@ public final class LlmBenchExample {
                 }
                 if (status == 200) {
                     nanos.addAndGet(System.nanoTime() - t0);
-                    return reply(Json.object(Json.parse(text)));
+                    java.util.Map<String, String> back = new java.util.HashMap<>();
+                    if (tools != null) {
+                        for (java.util.Map<String, Object> t : tools) {
+                            renamed(Json.object(t.get("function")).get("parameters"), back);
+                        }
+                    }
+                    return reply(Json.object(Json.parse(text)), back);
                 }
                 boolean retry = status == -1 || status == 429 || status == 529 || status >= 500;
                 if (!retry || attempt >= 8) {
@@ -777,7 +836,7 @@ public final class LlmBenchExample {
             }
         }
 
-        private Reply reply(java.util.Map<String, Object> message) {
+        private Reply reply(java.util.Map<String, Object> message, java.util.Map<String, String> back) {
             StringBuilder text = new StringBuilder();
             List<java.util.Map<String, Object>> calls = new ArrayList<>();
             for (Object o : Json.array(message.get("content"))) {
@@ -787,7 +846,7 @@ public final class LlmBenchExample {
                     case "tool_use" -> {
                         java.util.Map<String, Object> c = new java.util.LinkedHashMap<>();
                         c.put("name", block.get("name"));
-                        c.put("arguments", block.get("input") == null ? java.util.Map.of() : block.get("input"));
+                        c.put("arguments", block.get("input") == null ? java.util.Map.of() : restored(block.get("input"), back));
                         calls.add(c);
                     }
                     default -> {

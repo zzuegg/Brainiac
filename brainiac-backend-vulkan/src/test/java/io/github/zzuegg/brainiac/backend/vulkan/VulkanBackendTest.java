@@ -731,7 +731,7 @@ class VulkanBackendTest {
     /** Attention over the filled front of a longer cache, plain and 8-bit, as over that front alone. */
     @ParameterizedTest
     @org.junit.jupiter.params.provider.CsvSource({"24, 4, 1, 70, 256", "24, 4, 3, 300, 256", "4, 2, 2, 5, 16",
-        "2, 1, 1, 1000, 8"})
+        "2, 1, 1, 1000, 8", "24, 4, 1, 5000, 256", "12, 2, 45, 333, 100", "3, 3, 20, 20, 64"})
     void attentionReadsTheFrontOfACache(int h, int kvh, int tq, int keys, int d) {
         int rows = keys + 37;
         Tensor q = random(61, 1, h, tq, d);

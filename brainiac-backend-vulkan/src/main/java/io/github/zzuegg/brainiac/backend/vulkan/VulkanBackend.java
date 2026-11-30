@@ -1691,6 +1691,15 @@ public final class VulkanBackend implements Backend {
         if (bias != null) {
             eager(vs(bias));
         }
+        if (bias == null && TILED_ATTENTION) {
+            int prefix = prefixMode(shape, null);
+            var push = vk.push().putLong(xq.address()).putLong(xk.address()).putLong(xv.address());
+            tiledAttention(push, "attention_tile", shape, prefix, scale, causal, z, xl, xq.slot(), xk.slot(), xv.slot());
+            done(xq, vs(q));
+            done(xk, vs(k));
+            done(xv, vs(v));
+            return;
+        }
         long rows = (long) shape[0] * shape[1] * shape[3];
         // flash decoding: few rows (one query per head while generating) and many keys share
         // each row's keys out among work groups, enough to fill the device
@@ -1840,6 +1849,14 @@ public final class VulkanBackend implements Backend {
         if (bias != null) {
             eager(vs(bias));
         }
+        if (bias == null && TILED_ATTENTION) {
+            var push = vk.push().putLong(xq.address()).putLong(qk.levels().address()).putLong(qk.scales().address())
+                    .putLong(qv.levels().address()).putLong(qv.scales().address());
+            tiledAttention(push, "attention_tile_q8", shape, prefixMode(shape, null), scale, causal, z, l, xq.slot(),
+                    qk.levels().slot(), qk.scales().slot(), qv.levels().slot(), qv.scales().slot());
+            done(xq, vs(q));
+            return;
+        }
         long rows = (long) shape[0] * shape[1] * shape[3];
         int prefix = prefixMode(shape, bias);
         vk.push().putLong(xq.address()).putLong(qk.levels().address()).putLong(qk.scales().address())
@@ -1856,6 +1873,43 @@ public final class VulkanBackend implements Backend {
             done(xb, vs(bias));
         }
         done(xq, vs(q));
+    }
+
+    /**
+     * Whether attention without a bias runs tiled (attention_tile.comp: each block of keys and
+     * values staged once for 16 query rows of a key head, the queries of grouped heads together),
+     * {@code -Dbrainiac.vulkan.tiledAttention=false}: one work group per query row.
+     */
+    private static final boolean TILED_ATTENTION = !"false".equals(System.getProperty("brainiac.vulkan.tiledAttention"));
+    /** Query rows and keys per tile of attention_tile.comp (its ROWS and KEYS). */
+    private static final int TILE_ROWS = 16;
+    private static final int TILE_KEYS = 64;
+
+    /**
+     * Finishes the push constants of attention_tile.comp after its inputs' addresses and
+     * dispatches it: work groups of 16 query rows of a key head, the keys of each shared out
+     * among several (flash decoding) while there are too few to fill the device.
+     */
+    private void tiledAttention(ByteBuffer push, String name, int[] shape, int prefix, float scale, boolean causal,
+            VkStorage z, VkStorage l, VkContext.Slot... reads) {
+        int group = shape[1] / shape[2];
+        int tiles = ceil((long) group * shape[3], TILE_ROWS);
+        long groups = (long) shape[0] * shape[2] * tiles;
+        int parts = (int) Math.max(1, Math.min(ceil(shape[4], TILE_KEYS), ATTENTION_GROUPS / groups));
+        int chunk = ceil(ceil(shape[4], parts), TILE_KEYS) * TILE_KEYS;
+        parts = Math.max(1, ceil(shape[4], chunk));
+        VkStorage pieces = parts > 1 ? raw(groups * parts * TILE_ROWS * (shape[6] + 2), null) : null;
+        push.putLong(z.address()).putLong(l.address()).putLong(pieces == null ? 0 : pieces.address())
+                .putLong(parts > 1 ? counters(groups) : 0).putInt(shape[1]).putInt(shape[2]).putInt(shape[3])
+                .putInt(shape[4]).putInt(shape[5]).putInt(shape[6]).putFloat(scale).putInt(causal ? 1 : 0)
+                .putInt(prefix > 0 ? prefix : shape[4]).putInt(tiles).putInt(parts).putInt(chunk)
+                .putInt(Math.toIntExact(groups * parts));
+        VkContext.Slot[] writes = pieces == null ? new VkContext.Slot[] {z.slot(), l.slot()}
+                : new VkContext.Slot[] {z.slot(), l.slot(), pieces.slot()};
+        vk.dispatch(shader(name, z.dtype), groups * parts, writes, reads);
+        if (pieces != null) {
+            pieces.release();
+        }
     }
 
     /** The longest power-of-two transform one work group computes in shared memory (fft.comp). */
