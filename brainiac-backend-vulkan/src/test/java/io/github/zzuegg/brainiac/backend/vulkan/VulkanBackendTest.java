@@ -966,7 +966,7 @@ class VulkanBackendTest {
 
     /** Ternary levels (TQ1_0, PTQ1_0) in groups of 128, kept four to a byte on the device. */
     @ParameterizedTest
-    @org.junit.jupiter.params.provider.ValueSource(ints = {1, 2, 3, 4, 8, 12, 70})
+    @org.junit.jupiter.params.provider.ValueSource(ints = {1, 2, 3, 4, 8, 12, 70, 256})
     void ternaryLevelsGoFourToAByte(int m) {
         for (int[] dims : new int[][] {{256, 77}, {768, 256}, {256, 16384}}) {
             int rows = dims[0];
@@ -990,7 +990,13 @@ class VulkanBackendTest {
             }
             String what = "ternary levels, " + m + " x " + rows + " x " + cols;
             assertArrayEquals(onCpu.toArray(), onGpu.toArray(), 1e-6f, what);
-            assertArrayEquals(expected, x.to(gpu).matmul(onGpu).toArray(), (float) (5e-5 * scale), what);
+            float[] actual = x.to(gpu).matmul(onGpu).toArray();
+            // on matrix cores (many rows, where the device has them) the values are rounded to
+            // float16: an error of up to 2^-11 of each |x w|
+            float[] magnitude = x.abs().matmul(onCpu.to(CPU).abs()).toArray();
+            for (int i = 0; i < expected.length; i++) {
+                assertEquals(expected[i], actual[i], 5e-5 * scale + 1e-3 * magnitude[i], what + " at " + i);
+            }
             assertTrue(onGpu.bytes() <= (long) rows * cols / 4 + 4L * scales.length, what + ": four levels a byte");
         }
     }

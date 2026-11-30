@@ -2720,9 +2720,18 @@ public final class VulkanBackend implements Backend {
     private static final int PACKED_TILE_ROWS =
             PACKED_TILES ? Integer.getInteger("brainiac.vulkan.packedTileRows", Integer.MAX_VALUE) : 0;
 
+    /**
+     * Whether float32 products with a packed matrix (a prompt read through quantized weights)
+     * run on the matrix cores too, their values rounded to float16 as they are staged ({@code
+     * -Dbrainiac.vulkan.coopFloat32=false}: in float32 on the shader cores). On an RX 9070 XT
+     * the shader cores reached about 13.5 TFLOPS on a 27B ternary model's prompt.
+     */
+    private static final boolean COOP_FLOAT32 =
+            !"false".equalsIgnoreCase(System.getProperty("brainiac.vulkan.coopFloat32"));
+
     /** matmul's tiles over a packed matrix: no unpacked copy of it, read as levels. */
     private void matmulPackedTiled(VkStorage x, Packed p, int m, int k, int n, VkStorage z) {
-        boolean coop = coop(z.dtype, m);
+        boolean coop = coop(z.dtype, m) || COOP_FLOAT32 && coop(DType.FLOAT16, m) && z.dtype == DType.FLOAT32;
         Tuning.CoopShape shape = coop ? coopShape() : null;
         int tileM = coop ? shape.rows() : (long) ceil(m, 64) * ceil(n, 64) >= bigTiles() ? 64 : 32;
         int tileN = coop ? shape.cols() : tileM;
