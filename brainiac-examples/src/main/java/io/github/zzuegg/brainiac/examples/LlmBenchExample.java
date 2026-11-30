@@ -645,21 +645,30 @@ public final class LlmBenchExample {
             this.stops = Generator.stopTokens(path, tok);
             this.think = think;
             this.mtp = mtp;
+            if (mtp == 0) {
+                // an agent's next step repeats the whole conversation: read only what is new
+                generator.cachePrefixes(4);
+            }
         }
 
         @Override
         String shown(List<java.util.Map<String, Object>> messages, List<java.util.Map<String, Object>> tools) {
+            return rendered(messages, tools, true);
+        }
+
+        private String rendered(List<java.util.Map<String, Object>> messages, List<java.util.Map<String, Object>> tools,
+                boolean generationPrompt) {
             java.util.Map<String, Object> vars = new java.util.HashMap<>();
             vars.put("enable_thinking", think);
             if (tools != null) {
                 vars.put("tools", tools);
             }
             if (template == null) {
-                return tok.applyChatTemplate(messages, true, vars);
+                return tok.applyChatTemplate(messages, generationPrompt, vars);
             }
             vars.put("bos_token", tok.bos().isPresent() ? tok.token(tok.bos().getAsInt()) : "");
             vars.put("eos_token", tok.eos().isPresent() ? tok.token(tok.eos().getAsInt()) : "");
-            return template.render(messages, true, vars);
+            return template.render(messages, generationPrompt, vars);
         }
 
         @Override
@@ -667,6 +676,14 @@ public final class LlmBenchExample {
             String prompt = shown(messages, tools);
             Generator.Options o = Generator.Options.greedy(max).withStopTokens(stops);
             long t0 = System.nanoTime();
+            if (generator.prefixCache() != null) {
+                // cache the conversation without the generation prompt: the next step's prompt
+                // continues it, while the template may write this step's answer differently
+                int[] base = generator.encode(rendered(messages, tools, false));
+                if (base.length > 0) {
+                    generator.prefixCache().prefill(base).state().close();
+                }
+            }
             Generator.Output r = mtp > 0 ? generator.speculative(generator.encode(prompt), mtp, o, null).output()
                     : generator.generate(new int[][] {generator.encode(prompt)}, o, null).getFirst();
             nanos.addAndGet(System.nanoTime() - t0);

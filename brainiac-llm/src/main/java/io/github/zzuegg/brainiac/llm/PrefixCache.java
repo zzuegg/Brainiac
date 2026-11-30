@@ -101,12 +101,25 @@ public final class PrefixCache {
         int keep = Math.min(m, prompt.length - 1);   // the last token is read again to get its logits
         Node source = keep > 0 ? stateBelow(found[0]) : null;
         if (source != null) {
-            source.used = ++clock;
             state = source.state.fork();
             if (state.length() > keep) {
-                state = state.truncate(keep);
+                try {
+                    state = state.truncate(keep);
+                } catch (UnsupportedOperationException cannotGoBack) {
+                    // a recurrent state goes back only a little way (Qwen3.5's delta nets): start
+                    // instead from the longest state the prompt holds whole
+                    state.close();
+                    state = null;
+                    source = within(prompt, keep);
+                    if (source != null) {
+                        state = source.state.fork();
+                    }
+                }
             }
-            matched = keep;
+            if (source != null) {
+                source.used = ++clock;
+                matched = state.length();
+            }
         }
         if (state == null) {
             state = model.newState(1);
@@ -187,6 +200,30 @@ public final class PrefixCache {
             node = child;
         }
         return i;
+    }
+
+    /** The deepest node with a state that has read only the first {@code keep} tokens of the prompt or fewer, or null. */
+    private Node within(int[] prompt, int keep) {
+        Node node = root;
+        Node best = null;
+        int i = 0;
+        while (i < keep) {
+            Node child = node.children.get(prompt[i]);
+            if (child == null || i + child.edge.length > keep) {
+                break;
+            }
+            for (int k = 0; k < child.edge.length; k++) {
+                if (child.edge[k] != prompt[i + k]) {
+                    return best;
+                }
+            }
+            i += child.edge.length;
+            node = child;
+            if (node.state != null) {
+                best = node;
+            }
+        }
+        return best;
     }
 
     /** The most recently used state at or below a node, or null. */

@@ -83,4 +83,61 @@ class PrefixCacheTest {
         a.close();
         b.close();
     }
+
+    /** Delegates to a model whose states can be copied but never go back, as Qwen3.5's delta nets mostly can't. */
+    private record NoWayBack(LanguageModel model) implements LanguageModel {
+        record S(LanguageModel.State inner) implements LanguageModel.State {
+            @Override
+            public int length() {
+                return inner.length();
+            }
+
+            @Override
+            public LanguageModel.State select(int[] rows) {
+                return new S(inner.select(rows));
+            }
+
+            @Override
+            public LanguageModel.State fork() {
+                return new S(inner.fork());
+            }
+
+            @Override
+            public void close() {
+                inner.close();
+            }
+        }
+
+        @Override
+        public int vocabSize() {
+            return model.vocabSize();
+        }
+
+        @Override
+        public LanguageModel.State newState(int batch) {
+            return new S(model.newState(batch));
+        }
+
+        @Override
+        public io.github.zzuegg.brainiac.tensor.Tensor next(LanguageModel.State state, int[][] tokens, boolean[][] padding) {
+            return model.next(((S) state).inner(), tokens, padding);
+        }
+    }
+
+    @Test
+    void statesThatCannotGoBackStartFromAShorterOne() {
+        Llama llama = GeneratorTest.letters(8);
+        PrefixCache cache = new PrefixCache(new NoWayBack(llama), 8);
+        int[] base = {1, 2, 3, 4, 5, 6};
+        int[] longer = {1, 2, 3, 4, 5, 6, 7, 8, 9};
+        int[] other = {1, 2, 3, 4, 5, 6, 7, 2, 2, 2};
+        cache.prefill(base).state().close();
+        cache.prefill(longer).state().close();
+        PrefixCache.Prefill p = cache.prefill(other);   // longer can't go back to 7 tokens: base is used
+        assertEquals(base.length, p.reused());
+        LanguageModel.State fresh = llama.newState(1);
+        float[] expected = llama.next(fresh, new int[][] {other}, null).toArray();
+        assertArrayEquals(expected, p.logits().toArray(), 1e-4f);
+        p.state().close();
+    }
 }
