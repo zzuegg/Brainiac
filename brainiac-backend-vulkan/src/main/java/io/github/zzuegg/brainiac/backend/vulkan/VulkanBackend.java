@@ -1987,6 +1987,12 @@ public final class VulkanBackend implements Backend {
      * that a 27B ternary model fits a 16 GB card.
      */
     private static final boolean PACKED_CRUMBS = !"false".equals(System.getProperty("brainiac.vulkan.packedCrumbs"));
+    /**
+     * Whether one-row products by 2-bit levels read sixteen columns of four rows per 16-byte
+     * load ({@code -Dbrainiac.vulkan.packedCrumbsWide=false}: four columns per word).
+     */
+    private static final boolean PACKED_CRUMBS_WIDE =
+            !"false".equals(System.getProperty("brainiac.vulkan.packedCrumbsWide"));
     /** Whether factored scales stay factored on the device ({@code -Dbrainiac.vulkan.packedFactors=false}: float32 per group). */
     private static final boolean PACKED_FACTORS = !"false".equals(System.getProperty("brainiac.vulkan.packedFactors"));
 
@@ -2561,14 +2567,17 @@ public final class VulkanBackend implements Backend {
         eager(vs(a), z);
         VkStorage x = as(vs(a), z.dtype);
         // one row, sixteen columns per invocation from 16-byte loads, where the tuning chose it
-        boolean wide = m == 1 && n % 16 == 0 && ((p.layout() >> 8) & 15) == 0 && (p.flags() & Packed.CRUMBS) == 0
-                && tuning.get("packedWide") != 0;
+        boolean crumbs = (p.flags() & Packed.CRUMBS) != 0;
+        boolean wide = m == 1 && n % 16 == 0 && ((p.layout() >> 8) & 15) == 0 && (crumbs
+                ? PACKED_CRUMBS_WIDE && k % 4 == 0 && p.group() % 4 == 0
+                : tuning.get("packedWide") != 0);
         int columnGroups = ceil(n, wide ? 512 : 128);
         // enough pieces to fill the device, of at least PACKED_PIECE rows each, as matvec does:
         // with 256 a 896-wide model ran only 28 work groups and decoded at half f16's speed
         int pieces = Math.max(1, Math.min(ceil(k, (int) tuning.get("packedPiece")),
                 (int) tuning.get("packedGroups") / columnGroups));
-        int chunk = ceil(ceil(k, pieces), 2) * 2;
+        int whole = wide && crumbs ? 4 : 2;   // pieces of whole pairs (quads) of rows
+        int chunk = ceil(ceil(k, pieces), whole) * whole;
         pieces = ceil(k, chunk);
         int rows = m == 1 ? 1 : m == 2 ? 2 : m <= 4 ? 4 : 8;
         Pieces split = pieces(pieces, m, n, columnGroups, z.dtype);

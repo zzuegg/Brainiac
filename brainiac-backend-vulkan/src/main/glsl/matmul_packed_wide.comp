@@ -6,7 +6,8 @@
 // sixteen adjacent columns from one 16-byte load per row (8-bit levels) or per two rows (4-bit
 // levels and codebook indices), so a warp keeps four times the bytes in flight per load. Some
 // GPUs (NVIDIA's, 32 lanes) need that to reach their memory bandwidth on decode-sized products.
-// Needs n a multiple of 16 and levels in bytes, nibbles or codebook nibbles (no high planes).
+// Needs n a multiple of 16 and levels in bytes, nibbles, codebook nibbles or 2-bit crumbs (four
+// rows per quad; then k and the groups are multiples of 4), no high planes.
 // A work group covers 16 * QUADS columns with SLICES invocations per sixteen columns, each over
 // its own run of rows; the z index picks a piece of `chunk` rows, added up as in matmul_packed.
 #define QUADS 32
@@ -59,6 +60,12 @@ ACC4 bytes4(uint w) {
     return ACC4(bitfieldExtract(s, 0, 8), bitfieldExtract(s, 8, 8), bitfieldExtract(s, 16, 8), bitfieldExtract(s, 24, 8));
 }
 
+// the 2-bit levels at bit s of a word's four bytes, less 2
+ACC4 crumbs4(uint w, int s) {
+    return ACC4(ivec4(bitfieldExtract(w, s, 2), bitfieldExtract(w, 8 + s, 2), bitfieldExtract(w, 16 + s, 2),
+                      bitfieldExtract(w, 24 + s, 2)) - 2);
+}
+
 // the low (h = 0) or high (h = 4) nibbles of a word's four bytes, signed, or through the table
 ACC4 nibbles4(uint w, int h, bool lookup) {
     if (lookup) {
@@ -77,7 +84,9 @@ void main() {
     uint piece = gl_WorkGroupID.z;
     uint from = piece * p.chunk;
     uint to = min(p.k, from + p.chunk);
-    uint run = ((to - from + SLICES - 1) / SLICES + 1) & ~1u;
+    bool crumbs = (p.flags & 64u) != 0;
+    uint align = crumbs ? 3u : 1u;   // runs of whole quads of rows (pairs with nibbles)
+    uint run = ((to - from + SLICES - 1) / SLICES + align) & ~align;
     uint start = min(to, from + slice * run);
     uint end = min(to, start + run);
     bool lookup = (p.flags & 32u) != 0;
@@ -87,7 +96,7 @@ void main() {
     }
     barrier();
     InQuads levels = InQuads(uint64_t(p.q));
-    uint stride = p.n >> 4;   // 16-byte quads per row (per two rows with nibbles)
+    uint stride = p.n >> 4;   // 16-byte quads per row (per two rows with nibbles, four with crumbs)
     ACC4 total[4] = ACC4[4](ACC4(0.0), ACC4(0.0), ACC4(0.0), ACC4(0.0));
     if (c < p.n) {
         uint r = start;
@@ -96,7 +105,47 @@ void main() {
             uint stop = min(end, (g + 1) * p.group);
             ACC4 part[4] = ACC4[4](ACC4(0.0), ACC4(0.0), ACC4(0.0), ACC4(0.0));
             ACC sum = ACC(0.0);
-            if (halves) {
+            if (crumbs) {
+                // four rows per quad; two quads read before either is used
+                for (; r + 8 <= stop; r += 8) {
+                    uint at = (r >> 2) * stride + (c >> 4);
+                    uvec4 w = levels.v[at];
+                    uvec4 v = levels.v[at + stride];
+                    ACC x0 = ACC(LOAD(p.a, r));
+                    ACC x1 = ACC(LOAD(p.a, r + 1));
+                    ACC x2 = ACC(LOAD(p.a, r + 2));
+                    ACC x3 = ACC(LOAD(p.a, r + 3));
+                    ACC x4 = ACC(LOAD(p.a, r + 4));
+                    ACC x5 = ACC(LOAD(p.a, r + 5));
+                    ACC x6 = ACC(LOAD(p.a, r + 6));
+                    ACC x7 = ACC(LOAD(p.a, r + 7));
+                    for (uint j = 0; j < 4; j++) {
+                        part[j] = fma(ACC4(x0), crumbs4(w[j], 0), part[j]);
+                        part[j] = fma(ACC4(x1), crumbs4(w[j], 2), part[j]);
+                        part[j] = fma(ACC4(x2), crumbs4(w[j], 4), part[j]);
+                        part[j] = fma(ACC4(x3), crumbs4(w[j], 6), part[j]);
+                        part[j] = fma(ACC4(x4), crumbs4(v[j], 0), part[j]);
+                        part[j] = fma(ACC4(x5), crumbs4(v[j], 2), part[j]);
+                        part[j] = fma(ACC4(x6), crumbs4(v[j], 4), part[j]);
+                        part[j] = fma(ACC4(x7), crumbs4(v[j], 6), part[j]);
+                    }
+                    sum += ((x0 + x1) + (x2 + x3)) + ((x4 + x5) + (x6 + x7));
+                }
+                for (; r < stop; r += 4) {
+                    uvec4 w = levels.v[(r >> 2) * stride + (c >> 4)];
+                    ACC x0 = ACC(LOAD(p.a, r));
+                    ACC x1 = ACC(LOAD(p.a, r + 1));
+                    ACC x2 = ACC(LOAD(p.a, r + 2));
+                    ACC x3 = ACC(LOAD(p.a, r + 3));
+                    for (uint j = 0; j < 4; j++) {
+                        part[j] = fma(ACC4(x0), crumbs4(w[j], 0), part[j]);
+                        part[j] = fma(ACC4(x1), crumbs4(w[j], 2), part[j]);
+                        part[j] = fma(ACC4(x2), crumbs4(w[j], 4), part[j]);
+                        part[j] = fma(ACC4(x3), crumbs4(w[j], 6), part[j]);
+                    }
+                    sum += (x0 + x1) + (x2 + x3);
+                }
+            } else if (halves) {
                 // two rows per quad: low nibbles row r, high nibbles row r + 1
                 for (; r < stop; r += 2) {
                     uvec4 w = levels.v[(r >> 1) * stride + (c >> 4)];
