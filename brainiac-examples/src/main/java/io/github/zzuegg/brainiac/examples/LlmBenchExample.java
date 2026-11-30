@@ -1162,6 +1162,9 @@ public final class LlmBenchExample {
         }
     }
 
+    /** Positions whose logits perplexity reads at once. */
+    private static final int PERPLEXITY_PIECE = 256;
+
     /** As llama-perplexity: windows of {@code ctx} tokens, each scoring its second half. */
     private static void perplexity(LanguageModel model, PretrainedTokenizer tok, Path file, int ctx, int chunks) {
         String text;
@@ -1178,19 +1181,32 @@ public final class LlmBenchExample {
         long t0 = System.nanoTime();
         for (int w = 0; w < windows; w++) {
             int[] part = java.util.Arrays.copyOfRange(tokens, w * ctx, (w + 1) * ctx);
-            float[] logits = model.nextAll(model.newState(1), new int[][] {part}).to(DType.FLOAT32).toArray();
-            for (int t = ctx / 2; t < ctx - 1; t++) {
-                int row = t * vocab;   // the logits after token t predict token t + 1
-                double max = Double.NEGATIVE_INFINITY;
-                for (int v = 0; v < vocab; v++) {
-                    max = Math.max(max, logits[row + v]);
+            // the first half only gives context; the logits of the second half come back a
+            // piece at a time, since all of them at once outgrow the device (4096 x 248K floats)
+            LanguageModel.State state = model.newState(1);
+            try {
+                int from = ctx / 2;
+                model.next(state, new int[][] {java.util.Arrays.copyOfRange(part, 0, from)}, null);
+                for (int at = from; at < ctx - 1; at += PERPLEXITY_PIECE) {
+                    int to = Math.min(ctx - 1, at + PERPLEXITY_PIECE);
+                    float[] logits = model.nextAll(state, new int[][] {java.util.Arrays.copyOfRange(part, at, to)})
+                            .to(DType.FLOAT32).toArray();
+                    for (int t = at; t < to; t++) {
+                        int row = (t - at) * vocab;   // the logits after token t predict token t + 1
+                        double max = Double.NEGATIVE_INFINITY;
+                        for (int v = 0; v < vocab; v++) {
+                            max = Math.max(max, logits[row + v]);
+                        }
+                        double sum = 0;
+                        for (int v = 0; v < vocab; v++) {
+                            sum += Math.exp(logits[row + v] - max);
+                        }
+                        nll -= logits[row + part[t + 1]] - max - Math.log(sum);
+                        count++;
+                    }
                 }
-                double sum = 0;
-                for (int v = 0; v < vocab; v++) {
-                    sum += Math.exp(logits[row + v] - max);
-                }
-                nll -= logits[row + part[t + 1]] - max - Math.log(sum);
-                count++;
+            } finally {
+                state.close();
             }
             System.out.printf(Locale.ROOT, "[%d]%.4f ", w + 1, Math.exp(nll / count));
         }
