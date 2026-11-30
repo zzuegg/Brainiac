@@ -28,6 +28,11 @@ import org.junit.jupiter.params.provider.ValueSource;
 class Qwen35Test {
 
     static final Device DEVICE = LlamaTest.DEVICE;
+
+    /** The model with a full cache, as Transformers keeps it (Vulkan defaults to 8 bits). */
+    static Qwen35 full(Qwen35 model) {
+        return model.quantizeCache(false);
+    }
     static final int[] TOKENS = {3, 17, 42, 5, 9, 60, 1, 33, 33, 12};
 
     static float[] expected(String file) throws IOException {
@@ -42,7 +47,7 @@ class Qwen35Test {
         "qwen35moe/hadamard.gguf"})
     void stepByStepMatchesTransformers(String file) throws IOException {
         float[] expected = expected(file);
-        try (Qwen35 model = Qwen35.load(resource(file), DEVICE)) {
+        try (Qwen35 model = full(Qwen35.load(resource(file), DEVICE))) {
             int v = model.vocabSize();
             assertEquals(64, v);
             float[] logits = model.nextAll(model.newState(1), new int[][] {TOKENS}).toArray();
@@ -55,7 +60,7 @@ class Qwen35Test {
         "qwen35moe/hadamard.gguf"})
     void aWholePromptMatchesTransformers(String file) throws IOException {
         float[] expected = expected(file);
-        try (Qwen35 model = Qwen35.load(resource(file), DEVICE)) {
+        try (Qwen35 model = full(Qwen35.load(resource(file), DEVICE))) {
             int v = model.vocabSize();
             LanguageModel.State state = model.newState(1);
             float[] last = model.next(state, new int[][] {Arrays.copyOf(TOKENS, 6)}, null).toArray();
@@ -75,7 +80,7 @@ class Qwen35Test {
     @ValueSource(strings = {"qwen35/model.gguf", "qwen35/hadamard.gguf"})
     void aWholePassOnTheDeviceMatchesTransformers(String file) throws IOException {
         float[] expected = expected(file);
-        try (Qwen35 model = Qwen35.load(resource(file), DEVICE, true)) {
+        try (Qwen35 model = full(Qwen35.load(resource(file), DEVICE, true))) {
             int v = model.vocabSize();
             float[] all = model.nextAll(model.newState(1), new int[][] {TOKENS}).toArray();
             assertArrayEquals(expected, all, 2e-4f, "all at once");
@@ -100,7 +105,7 @@ class Qwen35Test {
         String file = "qwen35/model.gguf";
         float[] expected = expected(file);
         float tolerance = quantized ? 3e-2f : 2e-4f;
-        try (Qwen35 model = Qwen35.load(resource(file), DEVICE, true)) {
+        try (Qwen35 model = full(Qwen35.load(resource(file), DEVICE, true))) {
             model.reserveContext(2).quantizeCache(quantized);
             int v = model.vocabSize();
             LanguageModel.State state = model.newState(1);
@@ -120,7 +125,7 @@ class Qwen35Test {
     @ValueSource(strings = {"qwen35/model.gguf", "qwen35/hadamard.gguf"})
     void goesBackOverRejectedGuessesOnTheDevice(String file) throws IOException {
         float[] expected = expected(file);
-        try (Qwen35 model = Qwen35.load(resource(file), DEVICE, true)) {
+        try (Qwen35 model = full(Qwen35.load(resource(file), DEVICE, true))) {
             int v = model.vocabSize();
             for (int keep = 0; keep <= 3; keep++) {
                 LanguageModel.State state = model.newState(1);
@@ -183,7 +188,7 @@ class Qwen35Test {
             tensors.put(mtp + "nextn.shared_head_norm.weight", tensors.get("output_norm.weight"));
             io.github.zzuegg.brainiac.io.GgufWriter.write(file, meta, tensors, false);
         }
-        try (Qwen35 model = Qwen35.load(file, DEVICE, true)) {
+        try (Qwen35 model = full(Qwen35.load(file, DEVICE, true))) {
             assertTrue(model.drafts());
             assertEquals(4, model.config().layers());
             Generator gen = new Generator(model, null);
@@ -199,7 +204,7 @@ class Qwen35Test {
     @ValueSource(strings = {"qwen35/model.gguf", "qwen35moe/model.gguf"})
     void scoresContinuationsFromACopiedState(String file) throws IOException {
         float[] expected = expected(file);
-        try (Qwen35 model = Qwen35.load(resource(file), DEVICE)) {
+        try (Qwen35 model = full(Qwen35.load(resource(file), DEVICE))) {
             int v = model.vocabSize();
             int[] context = Arrays.copyOf(TOKENS, 4);
             int[] rest = Arrays.copyOfRange(TOKENS, 4, TOKENS.length);
@@ -228,7 +233,7 @@ class Qwen35Test {
         try (Gguf g = Gguf.open(resource(file), true)) {
             assertTrue(Qwen35.reads(g));
         }
-        try (Qwen35 model = Qwen35.load(resource(file), DEVICE)) {
+        try (Qwen35 model = full(Qwen35.load(resource(file), DEVICE))) {
             Qwen35.Config c = model.config();
             assertEquals(4, c.layers());
             assertArrayEquals(new boolean[] {true, true, true, false}, c.recurrent());
