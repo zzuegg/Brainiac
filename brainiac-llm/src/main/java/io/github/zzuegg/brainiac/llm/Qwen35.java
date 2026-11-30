@@ -1734,7 +1734,6 @@ public final class Qwen35 implements LanguageModel, SelfDrafting, AutoCloseable 
         }
     }
 
-    /** An attention block's keys and values on the device, {@code [1, kvHeads, length, headDim]}. */
     /** How attention caches on the device keep their keys and values. */
     private record KvSpec(boolean quantized, int reserve) {
     }
