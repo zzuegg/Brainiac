@@ -31,6 +31,7 @@ final class VectorBlockKernels {
     private static final VectorSpecies<Float> F16 = FloatVector.SPECIES_512;
     private static final VectorSpecies<Byte> B8 = ByteVector.SPECIES_64;
     private static final VectorSpecies<Byte> B16 = ByteVector.SPECIES_128;
+    private static final VectorSpecies<Byte> B32 = ByteVector.SPECIES_256;
 
     /** MXFP4's E2M1 values, doubled to whole numbers (the scale is halved to match). */
     private static final byte[] MXFP4 = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
@@ -133,8 +134,8 @@ final class VectorBlockKernels {
             case "Q5_K" -> q5k(m, row, x, at, k);
             case "Q3_K" -> q3k(m, row, x, at, k);
             case "TQ2_0" -> tq20(m, row, x, at, k);
-            case "TQ1_0" -> trits(m, row, x, at, k, 256, 48, 4);
-            case "PTQ1_0" -> trits(m, row, x, at, k, 128, 24, 2);
+            case "TQ1_0" -> LANES >= 16 ? tritsWide(m, row, x, at, k, 256, 48, 4) : trits(m, row, x, at, k, 256, 48, 4);
+            case "PTQ1_0" -> LANES >= 16 ? ptq10(m, row, x, at, k) : trits(m, row, x, at, k, 128, 24, 2);
             case "Q2_0" -> twoBit(m, row, x, at, k, 64);
             case "PQ2_0" -> twoBit(m, row, x, at, k, 128);
             case "Q1_0" -> q10(m, row, x, at, k);
@@ -150,8 +151,41 @@ final class VectorBlockKernels {
     static boolean reordered(String format) {
         return switch (format) {
             case "Q2_0", "PQ2_0", "Q1_0" -> true;
+            case "PTQ1_0" -> LANES >= 16;
             default -> false;
         };
+    }
+
+    /** Inputs per PTQ1_0 block of 128 as {@link #ptq10} reads them: 5 trits for each of 32 bytes. */
+    private static final int PTQ_SPAN = 160;
+
+    /**
+     * Rows of {@code x} reordered for {@link #ptq10}: per block of 128 inputs, 160 positions,
+     * {@code 32 n + lane} holding the input that trit {@code n} of the block's byte {@code lane}
+     * multiplies (24 bytes of five trits, 2 of four, then zeros for the scale and padding).
+     */
+    private static float[] reorderTrits(float[] x, int m, int k) {
+        int blocks = k / 128;
+        float[] y = new float[m * blocks * PTQ_SPAN];
+        for (int r = 0; r < m; r++) {
+            for (int b = 0; b < blocks; b++) {
+                int o = r * k + 128 * b;
+                int yo = (r * blocks + b) * PTQ_SPAN;
+                for (int n = 0; n < 5; n++) {
+                    for (int lane = 0; lane < 16; lane++) {
+                        y[yo + 32 * n + lane] = x[o + 16 * n + lane];
+                    }
+                    for (int lane = 0; lane < 8; lane++) {
+                        y[yo + 32 * n + 16 + lane] = x[o + 80 + 8 * n + lane];
+                    }
+                    if (n < 4) {
+                        y[yo + 32 * n + 24] = x[o + 120 + 2 * n];
+                        y[yo + 32 * n + 25] = x[o + 121 + 2 * n];
+                    }
+                }
+            }
+        }
+        return y;
     }
 
     /**
@@ -160,6 +194,9 @@ final class VectorBlockKernels {
      * {@code 4 i + l}; in every 64 (Q1_0) position {@code 8 b + i} takes input {@code 8 i + b}.
      */
     static float[] reorder(String format, float[] x, int m, int k) {
+        if (format.equals("PTQ1_0")) {
+            return reorderTrits(x, m, k);
+        }
         int per = format.equals("Q1_0") ? 8 : 4;   // values in a byte
         int span = 8 * per;
         float[] y = new float[m * k];
@@ -307,6 +344,108 @@ final class VectorBlockKernels {
     }
 
     /** The five trits of the {@code c} bytes at {@code o}, values {@code n c + i} of x from {@code xo}. */
+    /**
+     * PTQ1_0 with 512-bit vectors, from inputs {@linkplain #reorderTrits reordered}: a block's 26
+     * code bytes (24 of five trits, 2 of four) and the 6 after them are loaded as one 32-byte
+     * vector, each of the five trits of all 32 found with one set of byte operations and widened
+     * 16 at a time; the bytes past the codes meet zero inputs. Bytes are read up to 32 past the
+     * row, so the row's copy is padded.
+     */
+    private static float ptq10(MemorySegment m, long row, float[] x, int at, int k) {
+        int blocks = k / 128;
+        byte[] q = row(m, row, 28 * blocks, 32);
+        int xb = at / k * blocks * PTQ_SPAN;
+        ByteVector minus = ByteVector.broadcast(B32, (byte) -1);
+        FloatVector acc = FloatVector.zero(F16);
+        for (int b = 0; b < blocks; b++) {
+            int o = 28 * b;
+            int xo = xb + PTQ_SPAN * b;
+            ByteVector v = ByteVector.fromArray(B32, q, o);
+            FloatVector s = FloatVector.zero(F16);
+            for (int n = 0; n < 5; n++) {
+                ByteVector t = v.mul(POW3[n]).lanewise(VectorOperators.XOR, (byte) 0x80);
+                ByteVector level = minus.blend((byte) 0, t.compare(VectorOperators.GT, (byte) (85 - 128)))
+                        .blend((byte) 1, t.compare(VectorOperators.GT, (byte) (170 - 128)));
+                s = ((FloatVector) level.convertShape(VectorOperators.B2F, F16, 0))
+                        .fma(FloatVector.fromArray(F16, x, xo + 32 * n), s);
+                s = ((FloatVector) level.convertShape(VectorOperators.B2F, F16, 1))
+                        .fma(FloatVector.fromArray(F16, x, xo + 32 * n + 16), s);
+            }
+            acc = s.fma(FloatVector.broadcast(F16, f16(q, o + 26)), acc);
+        }
+        return acc.reduceLanes(VectorOperators.ADD);
+    }
+
+    /**
+     * {@link #trits} with 512-bit vectors and no reduction per run: the {@code qs} bytes of a
+     * block in runs of 16 (then 8), each run's five trits per byte widened 16 (8) at a time and
+     * multiplied by x, the block's partial sums scaled into the running sums. Written out in one
+     * method, as {@link #q6kGroup} explains.
+     */
+    private static float tritsWide(MemorySegment m, long row, float[] x, int at, int k, int block, int qs, int qh) {
+        int bytes = qs + qh + 2;
+        byte[] q = row(m, row, bytes * (k / block));
+        FloatVector acc = FloatVector.zero(F16);
+        FloatVector acc8 = FloatVector.zero(F8);
+        ByteVector minus16 = ByteVector.broadcast(B16, (byte) -1);
+        ByteVector minus8 = ByteVector.broadcast(B8, (byte) -1);
+        float tail = 0;
+        for (int b = 0; b < k / block; b++) {
+            int o = bytes * b;
+            int xo = at + block * b;
+            float d = f16(q, o + qs + qh);
+            FloatVector s = FloatVector.zero(F16);
+            int j = 0;
+            // runs of 32, then 16, then 8, as in trits: byte i of a run of c gives values n c + i,
+            // so a run of 32 is read as its two halves for each n
+            int c = 32;
+            for (; j + c <= qs; j += c) {
+                for (int h = 0; h < c; h += 16) {
+                    ByteVector v = ByteVector.fromArray(B16, q, o + j + h);
+                    for (int n = 0; n < 5; n++) {
+                        ByteVector t = v.mul(POW3[n]).lanewise(VectorOperators.XOR, (byte) 0x80);
+                        ByteVector level = minus16.blend((byte) 0, t.compare(VectorOperators.GT, (byte) (85 - 128)))
+                                .blend((byte) 1, t.compare(VectorOperators.GT, (byte) (170 - 128)));
+                        s = ((FloatVector) level.convertShape(VectorOperators.B2F, F16, 0))
+                                .fma(FloatVector.fromArray(F16, x, xo + 5 * j + n * c + h), s);
+                    }
+                }
+            }
+            FloatVector s8 = FloatVector.zero(F8);
+            for (; j + 16 <= qs; j += 16) {
+                ByteVector v = ByteVector.fromArray(B16, q, o + j);
+                for (int n = 0; n < 5; n++) {
+                    ByteVector t = v.mul(POW3[n]).lanewise(VectorOperators.XOR, (byte) 0x80);
+                    ByteVector level = minus16.blend((byte) 0, t.compare(VectorOperators.GT, (byte) (85 - 128)))
+                            .blend((byte) 1, t.compare(VectorOperators.GT, (byte) (170 - 128)));
+                    s = ((FloatVector) level.convertShape(VectorOperators.B2F, F16, 0))
+                            .fma(FloatVector.fromArray(F16, x, xo + 5 * j + n * 16), s);
+                }
+            }
+            for (; j + 8 <= qs; j += 8) {
+                ByteVector v = ByteVector.fromArray(B8, q, o + j);
+                for (int n = 0; n < 5; n++) {
+                    ByteVector t = v.mul(POW3[n]).lanewise(VectorOperators.XOR, (byte) 0x80);
+                    ByteVector level = minus8.blend((byte) 0, t.compare(VectorOperators.GT, (byte) (85 - 128)))
+                            .blend((byte) 1, t.compare(VectorOperators.GT, (byte) (170 - 128)));
+                    s8 = ((FloatVector) level.convertShape(VectorOperators.B2F, F8, 0))
+                            .fma(FloatVector.fromArray(F8, x, xo + 5 * j + n * 8), s8);
+                }
+            }
+            float dot = 0;
+            for (int n = 0; n < 4; n++) {
+                for (int h = 0; h < qh; h++) {
+                    int t = ((q[o + qs + h] * POW3[n]) & 0xFF) * 3 >>> 8;
+                    dot += (t - 1) * x[xo + 5 * qs + n * qh + h];
+                }
+            }
+            acc = s.fma(FloatVector.broadcast(F16, d), acc);
+            acc8 = s8.fma(FloatVector.broadcast(F8, d), acc8);
+            tail += d * dot;
+        }
+        return acc.reduceLanes(VectorOperators.ADD) + acc8.reduceLanes(VectorOperators.ADD) + tail;
+    }
+
     private static float tritRun(byte[] q, int o, int c, float[] x, int xo) {
         FloatVector s = FloatVector.zero(F8);
         ByteVector minus = ByteVector.broadcast(B8, (byte) -1);
@@ -366,9 +505,14 @@ final class VectorBlockKernels {
      * module path, with MXFP4 in bounds checks and scoped loads), and Q8_0 ran at 0.1 GMAC/s.
      */
     private static byte[] row(MemorySegment m, long row, int bytes) {
+        return row(m, row, bytes, 0);
+    }
+
+    /** As {@link #row(MemorySegment, long, int)}, in an array at least {@code padding} bytes longer. */
+    private static byte[] row(MemorySegment m, long row, int bytes, int padding) {
         byte[] q = ROW.get();
-        if (q.length < bytes) {
-            q = new byte[bytes];
+        if (q.length < bytes + padding) {
+            q = new byte[bytes + padding];
             ROW.set(q);
         }
         MemorySegment.copy(m, ValueLayout.JAVA_BYTE, row, q, 0, bytes);
