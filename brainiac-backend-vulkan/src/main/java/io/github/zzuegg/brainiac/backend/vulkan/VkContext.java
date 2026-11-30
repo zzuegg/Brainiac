@@ -760,7 +760,7 @@ final class VkContext {
         drainReleased();
         ArrayDeque<Slot> list = free.get(size);
         Slot s = list == null ? null : list.poll();
-        if (s == null && size > SMALL_SLOT) {
+        if (s == null && size > SMALL_SLOT && POOL_LARGER) {
             // a pooled slot a little larger: buffers sized by the tokens of a step (or a cache's
             // contents) come in many sizes, and each new one otherwise took new device memory
             // while freed ones of other sizes sat in the pool, until it spilled
@@ -768,10 +768,10 @@ final class VkContext {
         }
         if (s == null) {
             boolean over = allocated + (size > SMALL_SLOT ? size : CHUNK) > budget && allocated > 0;
-            if (over && size > SMALL_SLOT) {
+            if (over && size > SMALL_SLOT && POOL_LARGER) {
                 s = larger(size, 2 * size);
             }
-            if (s == null && over && (!deviceFull() || pooledDedicated() >= size)) {
+            if (s == null && over && (!deviceFull() || RECLAIM_WHEN_FULL && pooledDedicated() >= size)) {
                 reclaim();   // when the device was full: gives back the blocks new ones would spill past
                 list = free.get(size);
                 s = list == null ? null : list.poll();
@@ -784,6 +784,15 @@ final class VkContext {
         peakInUse = Math.max(peakInUse, inUse);
         return s;
     }
+
+    /** Whether a slot a little larger than asked may come from the pool, {@code -Dbrainiac.vulkan.poolLarger}. */
+    private static final boolean POOL_LARGER = !"false".equals(System.getProperty("brainiac.vulkan.poolLarger"));
+    /**
+     * Whether pooled blocks are given back once the device filled up, before new ones spill,
+     * {@code -Dbrainiac.vulkan.reclaimWhenFull}.
+     */
+    private static final boolean RECLAIM_WHEN_FULL =
+            !"false".equals(System.getProperty("brainiac.vulkan.reclaimWhenFull"));
 
     /** A pooled dedicated slot of {@code size} to {@code most} bytes, or null. */
     private Slot larger(long size, long most) {
