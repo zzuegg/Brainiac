@@ -853,8 +853,24 @@ final class VkContext {
         Slot s;
         while ((s = released.poll()) != null) {
             inUse -= s.bytes;
+            fresh.add(s);
+        }
+    }
+
+    /**
+     * Slots released since the last command was recorded, kept out of the pool until the next one
+     * is: the operation being recorded may already hold one, taken from a tensor the garbage
+     * collector freed after its slot or address was read (Java ends a local's life at its last
+     * use). Handed out again, it would alias that operation's inputs; given back to the device by
+     * {@link #reclaim}, the command would use a destroyed buffer and the device would be lost.
+     */
+    private final List<Slot> fresh = new ArrayList<>();
+
+    private void pool() {
+        for (Slot s : fresh) {
             free.computeIfAbsent(s.bytes, k -> new ArrayDeque<>()).add(s);
         }
+        fresh.clear();
     }
 
     /**
@@ -864,6 +880,11 @@ final class VkContext {
      * ask for again.
      */
     void reclaim() {
+        reclaim(false);
+    }
+
+    /** @param between whether no operation is being recorded, so slots just released may go too */
+    void reclaim(boolean between) {
         reclaims++;
         finish();
         System.gc();
@@ -873,6 +894,9 @@ final class VkContext {
             Thread.currentThread().interrupt();
         }
         drainReleased();
+        if (between) {
+            pool();
+        }
         for (var it = dedicated.iterator(); it.hasNext(); ) {
             Block b = it.next();
             ArrayDeque<Slot> list = free.get(b.size);
@@ -981,7 +1005,7 @@ final class VkContext {
      * even if the device filled up before: for after much memory was released.
      */
     void trim() {
-        reclaim();
+        reclaim(true);
         fullAt = -1;
     }
 
@@ -1588,6 +1612,9 @@ final class VkContext {
 
     private void recorded(Batch b) {
         b.count++;
+        if (!fresh.isEmpty()) {
+            pool();
+        }
         if (b.count >= SUBMIT_EVERY) {
             submit();
         } else if (b.count >= SUBMIT_IDLE) {

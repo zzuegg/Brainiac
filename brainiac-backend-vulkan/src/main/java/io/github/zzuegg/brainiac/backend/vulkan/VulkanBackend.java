@@ -278,7 +278,7 @@ public final class VulkanBackend implements Backend {
     /** Tests: new device-local blocks fail from now on, so memory spills; false lifts that. */
     synchronized void simulateFullDevice(boolean full) {
         if (full) {
-            vk.reclaim();   // pooled blocks freed, so new tensors need new blocks
+            vk.reclaim(true);   // pooled blocks freed, so new tensors need new blocks
         }
         vk.simulatedLimit = full ? Math.max(1, vk.allocated()) : 0;
     }
