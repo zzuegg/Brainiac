@@ -166,8 +166,10 @@ final class Qwen35Kernels {
     /**
      * The rotation of what comes before a product, in the same kernel: {@code ints[2]} = 1 for
      * RMSNorm of the rows by {@code x3}'s weights, 2 for SwiGLU of {@code x0} (gate) and {@code
-     * x1} (up); no permutation. A work group per block (any power of two up to {@value
-     * #LARGEST_BLOCK}), in turn over the blocks when there are more blocks than groups.
+     * x1} (up); no permutation. With {@code ints[3]} = F != 0 SwiGLU reads gate and up from one
+     * product {@code [n, 2F]} in {@code x0}, gate in each row's first F columns. A work group per
+     * block (any power of two up to {@value #LARGEST_BLOCK}), in turn over the blocks when there
+     * are more blocks than groups.
      */
     static final Kernel ROTATE_FUSED = Kernel.of("qwen35_rotate_fused", 4, """
             shared float sh[4096];
@@ -202,11 +204,18 @@ final class Qwen35Kernels {
                         scale *= inversesqrt(red[0] / float(width) + p.floats[0]);
                     }
                     for (uint e = l; e < b; e += GROUP) {
-                        float v = float(LOAD(p.x0, base + e));
+                        float v = mode == 3u ? 0.0 : float(LOAD(p.x0, base + e));
                         if (mode == 1u) {
                             v *= float(LOAD(p.x3, c0 + e));
                         } else if (mode == 2u) {
                             v = v / (1.0 + exp(-v)) * float(LOAD(p.x1, base + e));
+                        } else if (mode == 3u) {
+                            // gate and up side by side in each row of one product
+                            uint f = uint(p.ints[3]);
+                            uint i = base + e;
+                            uint at = (i / f) * 2u * f + i % f;
+                            v = float(LOAD(p.x0, at));
+                            v = v / (1.0 + exp(-v)) * float(LOAD(p.x0, at + f));
                         }
                         sh[e] = v * float(LOAD(p.x2, c0 + e));
                     }
@@ -232,8 +241,15 @@ final class Qwen35Kernels {
                 int mode = ints[2];
                 double[] x = new double[out.length];
                 for (int g = 0; g < out.length; g++) {
-                    int c = g % width;
-                    float v = (float) in[0][g];
+                    float v;
+                    if (mode == 3) {
+                        int f = ints[3];
+                        int at = (g / f) * 2 * f + g % f;
+                        v = (float) in[0][at];
+                        v = v / (1 + (float) Math.exp(-v)) * (float) in[0][at + f];
+                    } else {
+                        v = (float) in[0][g];
+                    }
                     if (mode == 2) {
                         v = v / (1 + (float) Math.exp(-v)) * (float) in[1][g];
                     }
@@ -259,6 +275,13 @@ final class Qwen35Kernels {
             float eps) {
         return Tensor.custom(ROTATE_FUSED, x.shape(), DType.FLOAT32, new int[] {width, block, mode, 0},
                 new float[] {eps}, x, up == null ? x : up, signs, norm == null ? signs : norm);
+    }
+
+    /** {@link #ROTATE_FUSED}'s SwiGLU (mode 3) of gate and up side by side in {@code gateUp} {@code [n, 2 width]}. */
+    static Tensor rotateSwiGlu(Tensor gateUp, Tensor signs, int width, int block) {
+        int n = gateUp.shape().dim(0);
+        return Tensor.custom(ROTATE_FUSED, Shape.of(n, width), DType.FLOAT32, new int[] {width, block, 3, width},
+                new float[] {0}, gateUp, gateUp, signs, signs);
     }
 
     static Tensor rotate(Tensor x, Tensor signs, int width, int block, int nk, int rep) {

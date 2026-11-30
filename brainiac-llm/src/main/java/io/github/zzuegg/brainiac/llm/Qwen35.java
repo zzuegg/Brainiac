@@ -358,11 +358,17 @@ public final class Qwen35 implements LanguageModel, SelfDrafting, AutoCloseable 
             h = dead(dead, Hadamard.shared(d, f.gate(), f.up())
                     ? f.gate().rotation().fused(1, x, null, w.postNorm(), d, c.eps())
                     : rmsNorm(x, w.postNorm(), c.eps()));
-            Tensor gate = f.gate().apply(h, dead);
-            Tensor up = f.up().apply(h, dead);
-            Tensor act = Hadamard.shared(f.down().in(), f.down())
-                    ? f.down().rotation().fused(2, gate, up, null, f.down().in(), c.eps())
-                    : gate.activation(ActivationOp.SILU, 0).mul(up);
+            Tensor act;
+            if (w.gateUp() != null) {
+                Tensor in = dead(dead, f.gate().rotation().forward(h, d));
+                act = f.down().rotation().fusedSwiGlu(dead(dead, in.matmul(w.gateUp())), f.down().in());
+            } else {
+                Tensor gate = f.gate().apply(h, dead);
+                Tensor up = f.up().apply(h, dead);
+                act = Hadamard.shared(f.down().in(), f.down())
+                        ? f.down().rotation().fused(2, gate, up, null, f.down().in(), c.eps())
+                        : gate.activation(ActivationOp.SILU, 0).mul(up);
+            }
             Tensor down = f.down().apply(dead(dead, act), dead);
             dead.add(x);
             x = x.add(down);
@@ -555,7 +561,12 @@ public final class Qwen35 implements LanguageModel, SelfDrafting, AutoCloseable 
 
     /** A block's norms and small weights on the device. */
     private record OnDevice(Tensor attnNorm, Tensor postNorm, Tensor conv, Tensor dtBias, Tensor a, Tensor norm,
-            Tensor qNorm, Tensor kNorm) {
+            Tensor qNorm, Tensor kNorm, Tensor gateUp) {
+
+        OnDevice(Tensor attnNorm, Tensor postNorm, Tensor conv, Tensor dtBias, Tensor a, Tensor norm, Tensor qNorm,
+                Tensor kNorm) {
+            this(attnNorm, postNorm, conv, dtBias, a, norm, qNorm, kNorm, null);
+        }
 
         static OnDevice of(Block b, Device device) {
             DeltaNet dn = b.delta();
@@ -563,9 +574,36 @@ public final class Qwen35 implements LanguageModel, SelfDrafting, AutoCloseable 
             return new OnDevice(vector(b.attnNorm(), device), vector(b.postNorm(), device),
                     dn == null ? null : vector(dn.conv(), device), dn == null ? null : vector(dn.dtBias(), device),
                     dn == null ? null : vector(dn.a(), device), dn == null ? null : vector(dn.norm(), device),
-                    at == null ? null : vector(at.qNorm(), device), at == null ? null : vector(at.kNorm(), device));
+                    at == null ? null : vector(at.qNorm(), device), at == null ? null : vector(at.kNorm(), device),
+                    gateUp(b.ffn()));
+        }
+
+        /**
+         * A dense FFN's gate and up as one product {@code [d, 2F]} (one product of twice the
+         * columns keeps more of the GPU busy than two), when both are packed alike, their inputs
+         * rotated alike and the SwiGLU after them rotated with the down projection; else null.
+         */
+        private static Tensor gateUp(Ffn ffn) {
+            if (!GATE_UP || !(ffn instanceof Dense f) || f.gate().rotation() == null
+                    || !Hadamard.shared(f.gate().in(), f.gate(), f.up()) || f.down().rotation() == null
+                    || !Hadamard.shared(f.down().in(), f.down())) {
+                return null;
+            }
+            Tensor joined = Tensor.concatPacked(f.gate().w(), f.up().w());
+            if (joined != null) {
+                // only the pass on the device reads them, and it reads the joined product
+                f.gate().w().release();
+                f.up().w().release();
+            }
+            return joined;
         }
     }
+
+    /** Whether dense FFNs read gate and up in one product ({@code -Dbrainiac.llm.gateUp=false}: two). */
+    private static final boolean GATE_UP = !"false".equals(System.getProperty("brainiac.llm.gateUp"));
+
+    /** Whether products of one input are joined into one on a GPU (see {@link Proj#join}). */
+    private static final boolean JOIN = !"false".equals(System.getProperty("brainiac.llm.join"));
 
     @Override
     public void close() {
@@ -854,6 +892,15 @@ public final class Qwen35 implements LanguageModel, SelfDrafting, AutoCloseable 
          * {@link #shared} found take it as it is.
          */
         Tensor fused(int mode, Tensor x, Tensor up, Tensor norm, int width, float eps) {
+            return fused(width, s -> Qwen35Kernels.rotateFused(mode, x, up, norm, s, width, block, eps), x.device());
+        }
+
+        /** As {@link #fused} for SwiGLU of gate and up side by side in one product {@code [n, 2 width]}. */
+        Tensor fusedSwiGlu(Tensor gateUp, int width) {
+            return fused(width, s -> Qwen35Kernels.rotateSwiGlu(gateUp, s, width, block), gateUp.device());
+        }
+
+        private Tensor fused(int width, java.util.function.Function<Tensor, Tensor> kernel, Device device) {
             float[] v = signs(width);
             synchronized (memo) {
                 if (v == null) {
@@ -864,8 +911,8 @@ public final class Qwen35 implements LanguageModel, SelfDrafting, AutoCloseable 
                     });
                 }
                 float[] key = v;
-                Tensor s = memo.onDevice.computeIfAbsent(v, a -> Tensor.of(Shape.of(key.length), key, x.device()));
-                Tensor out = Qwen35Kernels.rotateFused(mode, x, up, norm, s, width, block, eps);
+                Tensor s = memo.onDevice.computeIfAbsent(v, a -> Tensor.of(Shape.of(key.length), key, device));
+                Tensor out = kernel.apply(s);
                 memo.in = out;
                 memo.out = out;
                 memo.signs = v;
@@ -940,6 +987,37 @@ public final class Qwen35 implements LanguageModel, SelfDrafting, AutoCloseable 
                 rotation.forward(in, rows, this.in);
             }
             return Tensor.of(Shape.of(rows, this.in), in, device).matmul(w).toArray();
+        }
+
+        /**
+         * Products of one input as one product, side by side ({@code [in, sum of out]}): on a GPU
+         * one product of more columns keeps more of it busy, in one dispatch instead of several.
+         * Null when they are not packed alike, their inputs are not rotated alike, or on the CPU
+         * ({@code -Dbrainiac.llm.join=false}: never). The parts are given back to the device.
+         */
+        static Proj join(Proj... ps) {
+            Device device = ps[0].device();
+            boolean plain = Arrays.stream(ps).allMatch(p -> p.rotation() == null);
+            if (!JOIN || device.kind() == Device.Kind.CPU || !(plain || Hadamard.shared(ps[0].in(), ps))) {
+                return null;
+            }
+            Tensor[] ws = new Tensor[ps.length];
+            int out = 0;
+            for (int i = 0; i < ps.length; i++) {
+                if (ps[i].in() != ps[0].in()) {
+                    return null;
+                }
+                ws[i] = ps[i].w();
+                out += ps[i].out();
+            }
+            Tensor joined = Tensor.concatPacked(ws);
+            if (joined == null) {
+                return null;
+            }
+            for (Tensor w : ws) {
+                w.release();
+            }
+            return new Proj(joined, ps[0].rotation(), ps[0].in(), out, device);
         }
 
         /** {@code x W} of rows on the device, left there; what it made is noted in {@code dead}. */
@@ -1172,6 +1250,15 @@ public final class Qwen35 implements LanguageModel, SelfDrafting, AutoCloseable 
 
         static Attention load(Gguf g, Config c, String p, Device device, Rotations rot) {
             Proj qkv = g.contains(p + "attn_q.weight") ? null : Proj.of(g, p + "attn_qkv.weight", device, rot);
+            if (qkv == null) {
+                Proj q = Proj.of(g, p + "attn_q.weight", device, rot);
+                Proj k = Proj.of(g, p + "attn_k.weight", device, rot);
+                Proj v = Proj.of(g, p + "attn_v.weight", device, rot);
+                Proj joined = Proj.join(q, k, v);
+                return new Attention(joined == null ? q : null, joined == null ? k : null, joined == null ? v : null,
+                        joined, Proj.of(g, p + "attn_output.weight", device, rot), floats(g, p + "attn_q_norm.weight"),
+                        floats(g, p + "attn_k_norm.weight"));
+            }
             return new Attention(qkv == null ? Proj.of(g, p + "attn_q.weight", device, rot) : null,
                     qkv == null ? Proj.of(g, p + "attn_k.weight", device, rot) : null,
                     qkv == null ? Proj.of(g, p + "attn_v.weight", device, rot) : null, qkv,
@@ -1338,6 +1425,19 @@ public final class Qwen35 implements LanguageModel, SelfDrafting, AutoCloseable 
             // newer converters join [attn_qkv | attn_gate] and [ssm_beta | ssm_alpha] into one matrix each
             boolean joinedQkvz = g.contains(p + "attn_qkv_gate.weight");
             boolean joined = g.contains(p + "ssm_beta_alpha.weight");
+            if (!joinedQkvz && !joined) {
+                // joined here on a GPU when they can be, as such a converter would
+                Proj qkv = Proj.of(g, p + "attn_qkv.weight", device, rot);
+                Proj z = Proj.of(g, p + "attn_gate.weight", device, rot);
+                Proj beta = Proj.of(g, p + "ssm_beta.weight", device, rot);
+                Proj alpha = Proj.of(g, p + "ssm_alpha.weight", device, rot);
+                Proj qkvz = Proj.join(qkv, z);
+                Proj ba = Proj.join(beta, alpha);
+                return new DeltaNet(qkvz != null ? qkvz : qkv, qkvz != null ? null : z, ba != null ? null : beta,
+                        ba != null ? null : alpha, ba, floats(g, p + "ssm_conv1d.weight"), floats(g, p + "ssm_dt.bias"),
+                        floats(g, p + "ssm_a"), floats(g, p + "ssm_norm.weight"), Proj.of(g, p + "ssm_out.weight",
+                        device, rot));
+            }
             return new DeltaNet(Proj.of(g, p + (joinedQkvz ? "attn_qkv_gate.weight" : "attn_qkv.weight"), device, rot),
                     joinedQkvz ? null : Proj.of(g, p + "attn_gate.weight", device, rot),
                     joined ? null : Proj.of(g, p + "ssm_beta.weight", device, rot),

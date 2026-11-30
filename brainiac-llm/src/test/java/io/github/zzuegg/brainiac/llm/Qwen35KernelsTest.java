@@ -50,4 +50,31 @@ class Qwen35KernelsTest {
                 Tensor.of(Shape.of(width), signs, DEVICE), width, block, nk, rep);
         assertArrayEquals(want, got.to(DType.FLOAT32).toArray(), 1e-4f);
     }
+
+    /** SwiGLU of gate and up side by side in one product, as of the two apart. */
+    @ParameterizedTest
+    @CsvSource({"1, 2048, 512", "3, 1536, 512", "4, 4096, 4096"})
+    void swiGluOfOneProductAsOfTwo(int rows, int width, int block) {
+        Random r = new Random(rows + width);
+        float[] gu = new float[rows * 2 * width];
+        float[] gate = new float[rows * width];
+        float[] up = new float[rows * width];
+        float[] signs = new float[width];
+        for (int i = 0; i < gu.length; i++) {
+            gu[i] = (float) r.nextGaussian();
+        }
+        for (int t = 0; t < rows; t++) {
+            System.arraycopy(gu, t * 2 * width, gate, t * width, width);
+            System.arraycopy(gu, t * 2 * width + width, up, t * width, width);
+        }
+        for (int i = 0; i < width; i++) {
+            signs[i] = r.nextBoolean() ? 1 : -1;
+        }
+        Tensor s = Tensor.of(Shape.of(width), signs, DEVICE);
+        float[] want = Qwen35Kernels.rotateFused(2, Tensor.of(Shape.of(rows, width), gate, DEVICE),
+                Tensor.of(Shape.of(rows, width), up, DEVICE), null, s, width, block, 0).to(DType.FLOAT32).toArray();
+        float[] got = Qwen35Kernels.rotateSwiGlu(Tensor.of(Shape.of(rows, 2 * width), gu, DEVICE), s, width, block)
+                .to(DType.FLOAT32).toArray();
+        assertArrayEquals(want, got, 1e-4f);
+    }
 }
