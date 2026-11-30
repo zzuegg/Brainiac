@@ -2,7 +2,7 @@
 #extension GL_GOOGLE_include_directive : require
 #include "common.glsl"
 #include "packed.glsl"
-// z = a x packed for one row of a, as matmul_packed with ROWS = 1, but each invocation computes
+// z = a x packed for up to ROWS rows of a, as matmul_packed, but each invocation computes
 // sixteen adjacent columns from one 16-byte load per row (8-bit levels) or per two rows (4-bit
 // levels and codebook indices), so a warp keeps four times the bytes in flight per load. Some
 // GPUs (NVIDIA's, 32 lanes) need that to reach their memory bandwidth on decode-sized products.
@@ -10,6 +10,10 @@
 // rows per quad; then k and the groups are multiples of 4), no high planes.
 // A work group covers 16 * QUADS columns with SLICES invocations per sixteen columns, each over
 // its own run of rows; the z index picks a piece of `chunk` rows, added up as in matmul_packed.
+// Compiled for ROWS = 1, 2 and 4; rows past m repeat row 0 and are not stored.
+#ifndef ROWS
+#define ROWS 1
+#endif
 #define QUADS 32
 #define SLICES 8
 layout(local_size_x = QUADS, local_size_y = SLICES) in;
@@ -53,6 +57,12 @@ vec4 offsets4(uint g, uint c, vec4 s) {
     return factors4(p.offsets, p.offsetCodes, (p.flags & 8u) != 0, (g / p.perSuper) * p.n + c, g * p.n + c)
             + s * p.shift;
 }
+
+// adds row r's levels l0 .. l3 of the sixteen columns, times each row of a, to part (and a to sum)
+#define ACCUMULATE(r, l0, l1, l2, l3) { ACC4 v0 = (l0); ACC4 v1 = (l1); ACC4 v2 = (l2); ACC4 v3 = (l3); \
+    for (uint i = 0; i < ROWS; i++) { ACC x = ACC(LOAD(p.a, rowOf[i] + (r))); \
+        part[i][0] = fma(ACC4(x), v0, part[i][0]); part[i][1] = fma(ACC4(x), v1, part[i][1]); \
+        part[i][2] = fma(ACC4(x), v2, part[i][2]); part[i][3] = fma(ACC4(x), v3, part[i][3]); sum[i] += x; } }
 
 // the four signed bytes of a word
 ACC4 bytes4(uint w) {
@@ -98,109 +108,105 @@ void main() {
     barrier();
     InQuads levels = InQuads(uint64_t(p.q));
     uint stride = p.n >> 4;   // 16-byte quads per row (per two rows with nibbles, four with crumbs)
-    ACC4 total[4] = ACC4[4](ACC4(0.0), ACC4(0.0), ACC4(0.0), ACC4(0.0));
+    uint rowOf[ROWS];
+    for (uint i = 0; i < ROWS; i++) {
+        rowOf[i] = (i < p.m ? i : 0) * p.k;
+    }
+    ACC4 total[ROWS][4];
+    for (uint i = 0; i < ROWS; i++) {
+        for (uint j = 0; j < 4; j++) {
+            total[i][j] = ACC4(0.0);
+        }
+    }
     if (c < p.n) {
         uint r = start;
         while (r < end) {
             uint g = r / p.group;
             uint stop = min(end, (g + 1) * p.group);
-            ACC4 part[4] = ACC4[4](ACC4(0.0), ACC4(0.0), ACC4(0.0), ACC4(0.0));
-            ACC sum = ACC(0.0);
+            ACC4 part[ROWS][4];
+            ACC sum[ROWS];
+            for (uint i = 0; i < ROWS; i++) {
+                for (uint j = 0; j < 4; j++) {
+                    part[i][j] = ACC4(0.0);
+                }
+                sum[i] = ACC(0.0);
+            }
             if (crumbs) {
                 // four rows per quad; two quads read before either is used
                 for (; r + 8 <= stop; r += 8) {
                     uint at = (r >> 2) * stride + (c >> 4);
                     uvec4 w = levels.v[at];
                     uvec4 v = levels.v[at + stride];
-                    ACC x0 = ACC(LOAD(p.a, r));
-                    ACC x1 = ACC(LOAD(p.a, r + 1));
-                    ACC x2 = ACC(LOAD(p.a, r + 2));
-                    ACC x3 = ACC(LOAD(p.a, r + 3));
-                    ACC x4 = ACC(LOAD(p.a, r + 4));
-                    ACC x5 = ACC(LOAD(p.a, r + 5));
-                    ACC x6 = ACC(LOAD(p.a, r + 6));
-                    ACC x7 = ACC(LOAD(p.a, r + 7));
-                    for (uint j = 0; j < 4; j++) {
-                        part[j] = fma(ACC4(x0), crumbs4(w[j], 0), part[j]);
-                        part[j] = fma(ACC4(x1), crumbs4(w[j], 2), part[j]);
-                        part[j] = fma(ACC4(x2), crumbs4(w[j], 4), part[j]);
-                        part[j] = fma(ACC4(x3), crumbs4(w[j], 6), part[j]);
-                        part[j] = fma(ACC4(x4), crumbs4(v[j], 0), part[j]);
-                        part[j] = fma(ACC4(x5), crumbs4(v[j], 2), part[j]);
-                        part[j] = fma(ACC4(x6), crumbs4(v[j], 4), part[j]);
-                        part[j] = fma(ACC4(x7), crumbs4(v[j], 6), part[j]);
-                    }
-                    sum += ((x0 + x1) + (x2 + x3)) + ((x4 + x5) + (x6 + x7));
+                    ACCUMULATE(r, crumbs4(w[0], 0), crumbs4(w[1], 0), crumbs4(w[2], 0), crumbs4(w[3], 0));
+                    ACCUMULATE(r + 1, crumbs4(w[0], 2), crumbs4(w[1], 2), crumbs4(w[2], 2), crumbs4(w[3], 2));
+                    ACCUMULATE(r + 2, crumbs4(w[0], 4), crumbs4(w[1], 4), crumbs4(w[2], 4), crumbs4(w[3], 4));
+                    ACCUMULATE(r + 3, crumbs4(w[0], 6), crumbs4(w[1], 6), crumbs4(w[2], 6), crumbs4(w[3], 6));
+                    ACCUMULATE(r + 4, crumbs4(v[0], 0), crumbs4(v[1], 0), crumbs4(v[2], 0), crumbs4(v[3], 0));
+                    ACCUMULATE(r + 5, crumbs4(v[0], 2), crumbs4(v[1], 2), crumbs4(v[2], 2), crumbs4(v[3], 2));
+                    ACCUMULATE(r + 6, crumbs4(v[0], 4), crumbs4(v[1], 4), crumbs4(v[2], 4), crumbs4(v[3], 4));
+                    ACCUMULATE(r + 7, crumbs4(v[0], 6), crumbs4(v[1], 6), crumbs4(v[2], 6), crumbs4(v[3], 6));
                 }
                 for (; r < stop; r += 4) {
                     uvec4 w = levels.v[(r >> 2) * stride + (c >> 4)];
-                    ACC x0 = ACC(LOAD(p.a, r));
-                    ACC x1 = ACC(LOAD(p.a, r + 1));
-                    ACC x2 = ACC(LOAD(p.a, r + 2));
-                    ACC x3 = ACC(LOAD(p.a, r + 3));
+                    ACCUMULATE(r, crumbs4(w[0], 0), crumbs4(w[1], 0), crumbs4(w[2], 0), crumbs4(w[3], 0));
+                    ACCUMULATE(r + 1, crumbs4(w[0], 2), crumbs4(w[1], 2), crumbs4(w[2], 2), crumbs4(w[3], 2));
+                    ACCUMULATE(r + 2, crumbs4(w[0], 4), crumbs4(w[1], 4), crumbs4(w[2], 4), crumbs4(w[3], 4));
+                    ACCUMULATE(r + 3, crumbs4(w[0], 6), crumbs4(w[1], 6), crumbs4(w[2], 6), crumbs4(w[3], 6));
+                }
+                for (uint i = 0; i < ROWS; i++) {
                     for (uint j = 0; j < 4; j++) {
-                        part[j] = fma(ACC4(x0), crumbs4(w[j], 0), part[j]);
-                        part[j] = fma(ACC4(x1), crumbs4(w[j], 2), part[j]);
-                        part[j] = fma(ACC4(x2), crumbs4(w[j], 4), part[j]);
-                        part[j] = fma(ACC4(x3), crumbs4(w[j], 6), part[j]);
+                        part[i][j] -= ACC4(2.0 * sum[i]);   // the levels as stored are 2 more
                     }
-                    sum += (x0 + x1) + (x2 + x3);
                 }
             } else if (halves) {
                 // two rows per quad: low nibbles row r, high nibbles row r + 1
                 for (; r < stop; r += 2) {
                     uvec4 w = levels.v[(r >> 1) * stride + (c >> 4)];
-                    ACC x0 = ACC(LOAD(p.a, r));
-                    ACC x1 = ACC(LOAD(p.a, r + 1));
-                    for (uint j = 0; j < 4; j++) {
-                        part[j] = fma(ACC4(x0), nibbles4(w[j], 0, lookup), part[j]);
-                        part[j] = fma(ACC4(x1), nibbles4(w[j], 4, lookup), part[j]);
-                    }
-                    sum += x0 + x1;
+                    ACCUMULATE(r, nibbles4(w[0], 0, lookup), nibbles4(w[1], 0, lookup), nibbles4(w[2], 0, lookup),
+                               nibbles4(w[3], 0, lookup));
+                    ACCUMULATE(r + 1, nibbles4(w[0], 4, lookup), nibbles4(w[1], 4, lookup),
+                               nibbles4(w[2], 4, lookup), nibbles4(w[3], 4, lookup));
                 }
             } else {
                 for (; r < stop; r++) {
                     uvec4 w = levels.v[r * stride + (c >> 4)];
-                    ACC x = ACC(LOAD(p.a, r));
-                    for (uint j = 0; j < 4; j++) {
-                        part[j] = fma(ACC4(x), bytes4(w[j]), part[j]);
-                    }
-                    sum += x;
-                }
-            }
-            if (crumbs) {
-                for (uint j = 0; j < 4; j++) {
-                    part[j] -= ACC4(2.0 * sum);
+                    ACCUMULATE(r, bytes4(w[0]), bytes4(w[1]), bytes4(w[2]), bytes4(w[3]));
                 }
             }
             for (uint j = 0; j < 4; j++) {
                 vec4 sf = scales4(g, c + 4 * j);
-                total[j] = fma(part[j], ACC4(sf), total[j]);
-                if ((p.flags & 2u) != 0) {
-                    total[j] = fma(ACC4(sum), ACC4(offsets4(g, c + 4 * j, sf)), total[j]);
+                vec4 of = (p.flags & 2u) != 0 ? offsets4(g, c + 4 * j, sf) : vec4(0.0);
+                for (uint i = 0; i < ROWS; i++) {
+                    total[i][j] = fma(part[i][j], ACC4(sf), total[i][j]);
+                    if ((p.flags & 2u) != 0) {
+                        total[i][j] = fma(ACC4(sum[i]), ACC4(of), total[i][j]);
+                    }
                 }
             }
         }
     }
     uint quads = p.n / 4;
-    for (uint j = 0; j < 4; j++) {
-        sums[slice][quad][j] = total[j];
-    }
-    barrier();
-    if (slice == 0 && c < p.n) {
+    for (uint i = 0; i < ROWS; i++) {
         for (uint j = 0; j < 4; j++) {
-            ACC4 t = sums[0][quad][j];
-            for (uint s = 1; s < SLICES; s++) {
-                t += sums[s][quad][j];
-            }
-            if (p.pieces > 1) {
-                p.parts.v[piece * quads + c / 4 + j] = t;
-            } else {
-                for (uint i = 0; i < 4; i++) {
-                    STORE(p.z, c + 4 * j + i, t[i]);
+            sums[slice][quad][j] = total[i][j];
+        }
+        barrier();
+        if (slice == 0 && i < p.m && c < p.n) {
+            for (uint j = 0; j < 4; j++) {
+                ACC4 t = sums[0][quad][j];
+                for (uint s = 1; s < SLICES; s++) {
+                    t += sums[s][quad][j];
+                }
+                if (p.pieces > 1) {
+                    p.parts.v[(piece * p.m + i) * quads + c / 4 + j] = t;
+                } else {
+                    for (uint e = 0; e < 4; e++) {
+                        STORE(p.z, i * p.n + c + 4 * j + e, t[e]);
+                    }
                 }
             }
         }
+        barrier();
     }
     if (p.pieces == 1) {
         return;
@@ -219,12 +225,14 @@ void main() {
     if (slice < 4 && c < p.n) {
         // four invocations per sixteen columns add up the pieces
         uint j = slice;
-        ACC4 t = ACC4(0.0);
-        for (uint q = 0; q < p.pieces; q++) {
-            t += p.parts.v[q * quads + c / 4 + j];
-        }
-        for (uint i = 0; i < 4; i++) {
-            STORE(p.z, c + 4 * j + i, t[i]);
+        for (uint i = 0; i < p.m; i++) {
+            ACC4 t = ACC4(0.0);
+            for (uint q = 0; q < p.pieces; q++) {
+                t += p.parts.v[(q * p.m + i) * quads + c / 4 + j];
+            }
+            for (uint e = 0; e < 4; e++) {
+                STORE(p.z, i * p.n + c + 4 * j + e, t[e]);
+            }
         }
     }
     if (quad == 0 && slice == 0) {

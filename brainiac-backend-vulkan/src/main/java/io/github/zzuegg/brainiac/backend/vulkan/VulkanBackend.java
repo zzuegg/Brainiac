@@ -1994,6 +1994,11 @@ public final class VulkanBackend implements Backend {
      * products (17408 columns) gained, by a tenth, and the narrower ones lost.
      */
     private static final int PACKED_CRUMBS_WIDE = Integer.getInteger("brainiac.vulkan.packedCrumbsWide", 16384);
+    /**
+     * As {@link #PACKED_CRUMBS_WIDE} for products of 2 to 4 rows, as speculative decoding checks
+     * guesses with ({@code -Dbrainiac.vulkan.packedCrumbsWideRows}).
+     */
+    private static final int PACKED_CRUMBS_WIDE_ROWS = Integer.getInteger("brainiac.vulkan.packedCrumbsWideRows", 0);
     /** Whether factored scales stay factored on the device ({@code -Dbrainiac.vulkan.packedFactors=false}: float32 per group). */
     private static final boolean PACKED_FACTORS = !"false".equals(System.getProperty("brainiac.vulkan.packedFactors"));
 
@@ -2569,9 +2574,10 @@ public final class VulkanBackend implements Backend {
         VkStorage x = as(vs(a), z.dtype);
         // one row, sixteen columns per invocation from 16-byte loads, where the tuning chose it
         boolean crumbs = (p.flags() & Packed.CRUMBS) != 0;
-        boolean wide = m == 1 && n % 16 == 0 && ((p.layout() >> 8) & 15) == 0 && (crumbs
-                ? n >= PACKED_CRUMBS_WIDE && k % 4 == 0 && p.group() % 4 == 0
-                : tuning.get("packedWide") != 0);
+        boolean wide = n % 16 == 0 && ((p.layout() >> 8) & 15) == 0 && (crumbs
+                ? n >= (m == 1 ? PACKED_CRUMBS_WIDE : PACKED_CRUMBS_WIDE_ROWS) && m <= 4 && k % 4 == 0
+                        && p.group() % 4 == 0
+                : m == 1 && tuning.get("packedWide") != 0);
         int columnGroups = ceil(n, wide ? 512 : 128);
         // enough pieces to fill the device, of at least PACKED_PIECE rows each, as matvec does:
         // with 256 a 896-wide model ran only 28 work groups and decoded at half f16's speed
@@ -2587,7 +2593,8 @@ public final class VulkanBackend implements Backend {
         push.putLong(z.address()).putLong(split.partsAddress()).putLong(counters.address()).putInt(m).putInt(k)
                 .putInt(n).putInt(p.group()).putInt(p.layout()).putInt(chunk).putInt(pieces).putInt(split.counter())
                 .putInt(p.perSuper()).putFloat(p.shift());
-        vk.dispatch(shader(wide ? "matmul_packed_wide" : "matmul_packed" + rows, z.dtype), columnGroups, 1, pieces,
+        String name = wide ? "matmul_packed_wide" + (rows == 1 ? "" : rows) : "matmul_packed" + rows;
+        vk.dispatch(shader(name, z.dtype), columnGroups, 1, pieces,
                 split.writes(z), p.reads(x));
         split.release();
         done(x, vs(a));
