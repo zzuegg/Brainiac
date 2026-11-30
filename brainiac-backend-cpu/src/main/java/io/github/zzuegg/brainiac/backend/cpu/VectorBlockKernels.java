@@ -343,7 +343,6 @@ final class VectorBlockKernels {
         return sum;
     }
 
-    /** The five trits of the {@code c} bytes at {@code o}, values {@code n c + i} of x from {@code xo}. */
     /**
      * PTQ1_0 with 512-bit vectors, from inputs {@linkplain #reorderTrits reordered}: a block's 26
      * code bytes (24 of five trits, 2 of four) and the 6 after them are loaded as one 32-byte
@@ -446,6 +445,7 @@ final class VectorBlockKernels {
         return acc.reduceLanes(VectorOperators.ADD) + acc8.reduceLanes(VectorOperators.ADD) + tail;
     }
 
+    /** The five trits of the {@code c} bytes at {@code o}, values {@code n c + i} of x from {@code xo}. */
     private static float tritRun(byte[] q, int o, int c, float[] x, int xo) {
         FloatVector s = FloatVector.zero(F8);
         ByteVector minus = ByteVector.broadcast(B8, (byte) -1);
