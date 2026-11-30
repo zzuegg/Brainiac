@@ -30,7 +30,12 @@ import java.util.function.Function;
  * llmbench model.gguf knowledge [--mmlu mmlu.jsonl] [--arc arc.jsonl] [--hellaswag hs.jsonl]
  *                               [--limit 300] [--ppl wiki.test.raw] [--ctx 512] [--chunks 40]
  * llmbench model.gguf draft [--draft 3] [--tg 128] [--reps 3] [--prompt text.txt]
+ * llmbench model.gguf steps [--draft 4] [--tg 32]
  * </pre>
+ *
+ * <p>{@code steps} times the parts of a speculative step, each {@code --tg} times after a
+ * 64-token prompt: the model reading 1 to {@code --draft} + 1 tokens at once (and going back),
+ * the draft block starting after 1 to {@code --draft} + 1 kept tokens, and one more guess.
  *
  * <p>{@code draft} compares greedy generation after a text prompt with and without the
  * model's own draft block ({@link Generator#speculative(int[], int, Generator.Options,
@@ -94,7 +99,7 @@ public final class LlmBenchExample {
         String want = deviceName.toLowerCase(Locale.ROOT);
         Device device = want.equals("cpu") ? Device.cpu() : Device.available().stream()
                 .filter(d -> d.name().toLowerCase(Locale.ROOT).contains(want)).findFirst()
-                .orElseThrow(() -> new IllegalArgumentException("no device matches " + want));
+                .orElseThrow(() -> new IllegalArgumentException("no device matches " + want + "; there are " + Device.available()));
         long start = System.nanoTime();
         LanguageModel model = Qwen35.reads(path) ? Qwen35.load(path, device)
                 : Llama.load(path, device, device.kind() == Device.Kind.GPU ? DType.FLOAT16 : DType.FLOAT32);
@@ -105,7 +110,8 @@ public final class LlmBenchExample {
             case "speed" -> speed(model, pp, tg, reps);
             case "knowledge" -> knowledge(model, path, sets, limit, ppl, ctx, chunks);
             case "draft" -> draft(model, path, draft, tg, reps, promptFile);
-            default -> throw new IllegalArgumentException("speed, knowledge or draft, not " + what);
+            case "steps" -> steps(model, draft, tg);
+            default -> throw new IllegalArgumentException("speed, knowledge, draft or steps, not " + what);
         }
     }
 
@@ -229,6 +235,69 @@ public final class LlmBenchExample {
                 last.accepted(), last.proposed(), 100.0 * last.accepted() / Math.max(1, last.proposed()),
                 last.modelSteps(), last.output().tokens().length, same);
         System.out.println("text: " + tok.decode(last.output().tokens(), true).replace('\n', ' '));
+    }
+
+    private static void steps(LanguageModel model, int most, int times) {
+        if (!(model instanceof io.github.zzuegg.brainiac.llm.SelfDrafting self) || !self.drafts()) {
+            throw new IllegalArgumentException("the model has no draft block");
+        }
+        Random random = new Random(1);
+        int vocab = model.vocabSize();
+        int[] prompt = randomTokens(random, vocab, 64);
+        System.out.println("| part            |   ms  |");
+        System.out.println("| --------------- | ----- |");
+        for (int round = 0; round < 2; round++) {   // the first round warms up
+            LanguageModel.State state = self.draftingState();
+            model.next(state, new int[][] {prompt}, null).toArray();
+            long t0 = System.nanoTime();
+            for (int r = 0; r < times; r++) {
+                model.next(state, new int[][] {{random.nextInt(vocab)}}, null).toArray();
+            }
+            if (round == 1) {
+                System.out.printf(Locale.ROOT, "| read 1          | %5.2f |%n", (System.nanoTime() - t0) / 1e6 / times);
+            }
+            int base = state.length();
+            for (int n = 2; n <= most + 1; n++) {
+                t0 = System.nanoTime();
+                for (int r = 0; r < times; r++) {
+                    model.nextAll(state, new int[][] {randomTokens(random, vocab, n)}).toArray();
+                    state = state.truncate(base);
+                }
+                if (round == 1) {
+                    System.out.printf(Locale.ROOT, "| read %d (+back)  | %5.2f |%n", n,
+                            (System.nanoTime() - t0) / 1e6 / times);
+                }
+            }
+            state.close();
+            // the draft block after a step: reads the step's pairs, then guesses on
+            state = self.draftingState();
+            model.next(state, new int[][] {prompt}, null).toArray();
+            self.draftStart(state, prompt);
+            model.next(state, new int[][] {{random.nextInt(vocab)}}, null).toArray();
+            self.draftStart(state, new int[] {random.nextInt(vocab)});
+            base = state.length();
+            for (int n = 2; n <= most + 1; n++) {
+                long start = 0;
+                long guess = 0;
+                for (int r = 0; r < times; r++) {
+                    model.nextAll(state, new int[][] {randomTokens(random, vocab, n)}).toArray();
+                    long t1 = System.nanoTime();
+                    self.draftStart(state, randomTokens(random, vocab, n));
+                    long t2 = System.nanoTime();
+                    self.draftNext(state, random.nextInt(vocab));
+                    long t3 = System.nanoTime();
+                    self.draftRewind(state);
+                    start += t2 - t1;
+                    guess += t3 - t2;
+                    state = state.truncate(base);
+                }
+                if (round == 1) {
+                    System.out.printf(Locale.ROOT, "| draft start %d   | %5.2f |%n", n, start / 1e6 / times);
+                    System.out.printf(Locale.ROOT, "| draft guess     | %5.2f |%n", guess / 1e6 / times);
+                }
+            }
+            state.close();
+        }
     }
 
     // ---------------------------------------------------------------- knowledge
