@@ -964,6 +964,23 @@ class VulkanBackendTest {
         packedMatches(6, 16, m, 208, 77, true, false);
     }
 
+    /**
+     * Asserts a product through packed weights: sums in another order err with the largest
+     * value, and on matrix cores (many rows, where the device has them) the values are
+     * rounded to float16 as well, up to 2^-11 of each |x w| in the sum.
+     */
+    private static void assertProduct(float[] expected, float[] actual, Tensor x, Tensor w, String what) {
+        double scale = 1;
+        for (float v : expected) {
+            scale = Math.max(scale, Math.abs(v));
+        }
+        float[] magnitude = x.to(CPU).abs().matmul(w.to(CPU).abs()).toArray();
+        assertEquals(expected.length, actual.length, what);
+        for (int i = 0; i < expected.length; i++) {
+            assertEquals(expected[i], actual[i], 5e-5 * scale + 1e-3 * magnitude[i], what + " at " + i);
+        }
+    }
+
     /** Ternary levels (TQ1_0, PTQ1_0) in groups of 128, kept four to a byte on the device. */
     @ParameterizedTest
     @org.junit.jupiter.params.provider.ValueSource(ints = {1, 2, 3, 4, 8, 12, 70, 256})
@@ -990,13 +1007,7 @@ class VulkanBackendTest {
             }
             String what = "ternary levels, " + m + " x " + rows + " x " + cols;
             assertArrayEquals(onCpu.toArray(), onGpu.toArray(), 1e-6f, what);
-            float[] actual = x.to(gpu).matmul(onGpu).toArray();
-            // on matrix cores (many rows, where the device has them) the values are rounded to
-            // float16: an error of up to 2^-11 of each |x w|
-            float[] magnitude = x.abs().matmul(onCpu.to(CPU).abs()).toArray();
-            for (int i = 0; i < expected.length; i++) {
-                assertEquals(expected[i], actual[i], 5e-5 * scale + 1e-3 * magnitude[i], what + " at " + i);
-            }
+            assertProduct(expected, x.to(gpu).matmul(onGpu).toArray(), x, onCpu, what);
             assertTrue(onGpu.bytes() <= (long) rows * cols / 4 + 4L * scales.length, what + ": four levels a byte");
         }
     }
@@ -1028,8 +1039,7 @@ class VulkanBackendTest {
             }
             String what = "table levels, " + m + " x " + rows + " x " + cols;
             assertArrayEquals(onCpu.toArray(), onGpu.toArray(), 1e-6f, what);
-            assertArrayEquals(expected, x.to(gpu).matmul(onGpu).toArray(),
-                    (float) (5e-5 * scale), what);
+            assertProduct(expected, x.to(gpu).matmul(onGpu).toArray(), x, onCpu, what);
             assertTrue(onGpu.bytes()
                     < (long) rows * cols * 3 / 4, what + ": 4-bit indices and float16 scales");
         }
@@ -1103,19 +1113,16 @@ class VulkanBackendTest {
         for (float v : expected) {
             scale = Math.max(scale, Math.abs(v));
         }
-        // sums in another order: errors grow with the largest value
-        float close = (float) (5e-5 * scale);
-        assertArrayEquals(expected, x.to(gpu).matmul(onGpu).toArray(), close, what);
-        assertArrayEquals(expected, x.to(gpu).matmul(onGpu.to(CPU).to(gpu)).toArray(),
-                close, what);
+        assertProduct(expected, x.to(gpu).matmul(onGpu).toArray(), x, onCpu, what);
+        assertProduct(expected, x.to(gpu).matmul(onGpu.to(CPU).to(gpu)).toArray(), x, onCpu, what);
         // uploaded in the background, staged and copied without the backend's lock
         Tensor later = Tensor.packed(w, gpu, true);
         Tensor.evaluate(List.of(later));
-        assertArrayEquals(expected, x.to(gpu).matmul(later).toArray(), close, what + ", uploaded in the background");
+        assertProduct(expected, x.to(gpu).matmul(later).toArray(), x, onCpu, what + ", uploaded in the background");
         // uploaded on this thread, with no copy kept in host memory
         Tensor now = Tensor.packed(w, gpu, true);
         Tensor.prefetchNow(List.of(now));
-        assertArrayEquals(expected, x.to(gpu).matmul(now).toArray(), close, what + ", uploaded at once");
+        assertProduct(expected, x.to(gpu).matmul(now).toArray(), x, onCpu, what + ", uploaded at once");
         now.release();   // freed at once, with no host copy to use again
         assertThrows(IllegalStateException.class, () -> x.to(gpu).matmul(now).toArray());
         for (DType type : List.of(DType.FLOAT64, DType.FLOAT16, DType.BFLOAT16)) {
