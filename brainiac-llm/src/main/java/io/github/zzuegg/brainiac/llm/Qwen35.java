@@ -581,10 +581,12 @@ public final class Qwen35 implements LanguageModel, SelfDrafting, AutoCloseable 
         /**
          * A dense FFN's gate and up as one product {@code [d, 2F]} (one product of twice the
          * columns keeps more of the GPU busy than two), when both are packed alike, their inputs
-         * rotated alike and the SwiGLU after them rotated with the down projection; else null.
+         * rotated alike and the SwiGLU after them rotated with the down projection, on a GPU;
+         * else null. (On the CPU, joining some packed formats rounds their scales again.)
          */
         private static Tensor gateUp(Ffn ffn) {
-            if (!GATE_UP || !(ffn instanceof Dense f) || f.gate().rotation() == null
+            if (!GATE_UP || !(ffn instanceof Dense f) || f.gate().device().kind() == Device.Kind.CPU
+                    || f.gate().rotation() == null
                     || !Hadamard.shared(f.gate().in(), f.gate(), f.up()) || f.down().rotation() == null
                     || !Hadamard.shared(f.down().in(), f.down())) {
                 return null;
