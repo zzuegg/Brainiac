@@ -41,7 +41,8 @@ import java.util.function.Function;
  * with {@code --only n} only the model reading {@code n} tokens at once, as a profile of it needs.
  *
  * <p>{@code matmuls} (no model) times products of 1 to 8 rows by ternary matrices of a 27B
- * model's shapes, {@code --tg} times each, in the backend's settings that choose the kernel.
+ * model's shapes, {@code --tg} times each, in the backend's settings that choose the kernel;
+ * the products go through copies of the matrix larger than the GPU's caches together.
  *
  * <p>{@code draft} compares greedy generation after a text prompt with and without the
  * model's own draft block ({@link Generator#speculative(int[], int, Generator.Options,
@@ -335,8 +336,9 @@ public final class LlmBenchExample {
 
     private static void matmuls(Device device, int times) {
         int[][] shapes = {{5120, 17408}, {17408, 5120}, {5120, 10240}, {5120, 6144}, {6144, 5120}, {5120, 12288}};
-        String[][] settings = {{"256", "16384", "0"}, {"512", "16384", "0"}, {"1024", "16384", "0"},
-                {"256", "0", "1000000000"}, {"256", "1000000000", "1000000000"}, {"512", "1000000000", "1000000000"}};
+        // four columns per invocation, or sixteen (for 1, 3 and 4 rows), each from 256 and 512 work groups
+        String[][] settings = {{"256", "1000000000", "1000000000"}, {"512", "1000000000", "1000000000"},
+                {"256", "0", "0"}, {"512", "0", "0"}};
         System.out.println("microseconds per product; settings: packedGroups/packedCrumbsWide/packedCrumbsWideRows");
         StringBuilder head = new StringBuilder("| k x n         | m |");
         for (String[] s : settings) {
@@ -353,8 +355,15 @@ public final class LlmBenchExample {
             }
             float[] scales = new float[k / 128 * n];
             java.util.Arrays.fill(scales, 0.01f);
-            Tensor w = Tensor.packed(io.github.zzuegg.brainiac.tensor.spi.PackedMatrix.of(levels, scales, k, n, 2, 128),
-                    Device.cpu()).to(device);
+            // copies enough to pass through 256 MB, so that the weights come from memory as in a
+            // model, not from the last-level cache (64 MB on an RX 9070 XT)
+            Tensor packed = Tensor.packed(io.github.zzuegg.brainiac.tensor.spi.PackedMatrix.of(levels, scales, k, n, 2,
+                    128), Device.cpu());
+            int copies = (int) Math.max(2, (256L << 20) / ((long) k * n / 4));
+            Tensor[] ws = new Tensor[copies];
+            for (int i = 0; i < copies; i++) {
+                ws[i] = packed.to(device);
+            }
             for (int m = 1; m <= 8; m++) {
                 Tensor x = Tensor.uniform(io.github.zzuegg.brainiac.tensor.Shape.of(m, k), -1, 1, r).to(device);
                 StringBuilder line = new StringBuilder(String.format(Locale.ROOT, "| %5d x %5d | %d |", k, n, m));
@@ -365,10 +374,10 @@ public final class LlmBenchExample {
                     double best = Double.MAX_VALUE;
                     for (int rep = 0; rep < 3; rep++) {
                         List<Tensor> outs = new ArrayList<>();
-                        x.matmul(w).toArray();
+                        x.matmul(ws[0]).toArray();
                         long t0 = System.nanoTime();
                         for (int i = 0; i < times; i++) {
-                            outs.add(x.matmul(w));
+                            outs.add(x.matmul(ws[i % copies]));
                         }
                         Tensor.evaluate(outs);
                         outs.getLast().toArray();
@@ -380,7 +389,9 @@ public final class LlmBenchExample {
                 System.out.println(line);
                 x.release();
             }
-            w.release();
+            for (Tensor w : ws) {
+                w.release();
+            }
         }
         System.clearProperty("brainiac.vulkan.packedGroups");
     }

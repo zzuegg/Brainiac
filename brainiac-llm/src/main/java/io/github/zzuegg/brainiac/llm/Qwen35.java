@@ -1524,11 +1524,20 @@ public final class Qwen35 implements LanguageModel, SelfDrafting, AutoCloseable 
             } else {
                 dead.add(ssm0);
             }
-            state.conv = Qwen35Kernels.conv(conv0, mixed, mixedStride, w.conv(), n, cd, kernel);
-            state.ssm = Qwen35Kernels.delta(state.conv, (kernel - 1) * cd, ssm0, ssm0At, keep, bs, as, baStride,
+            Tensor xs = Qwen35Kernels.conv(conv0, mixed, mixedStride, w.conv(), n, cd, kernel);
+            state.conv = xs;
+            state.ssm = Qwen35Kernels.delta(xs, (kernel - 1) * cd, ssm0, ssm0At, false, bs, as, baStride,
                     alphaAt, w.dtBias(), w.a(), n, nk, nv, dk, dv, c.eps());
-            state.ssmAt = keep ? (n - 1) * states : 0;
-            return this.out.apply(dead(dead, Qwen35Kernels.gatedNorm(state.ssm, (keep ? n : 1) * states, w.norm(),
+            state.ssmAt = 0;
+            if (keep) {
+                // the delta rule's state after fewer tokens is computed again when guesses are
+                // rejected: cheaper than writing it after every token of every pass
+                state.redo(j -> Qwen35Kernels.delta(xs, (kernel - 1) * cd, ssm0, ssm0At, false, bs, as, baStride,
+                        alphaAt, w.dtBias(), w.a(), j, nk, nv, dk, dv, c.eps()),
+                        bs == as ? List.of(xs, bs) : List.of(xs, bs, as));
+                dead.removeIf(t -> t == bs || t == as);   // kept until the next pass or a step back
+            }
+            return this.out.apply(dead(dead, Qwen35Kernels.gatedNorm(state.ssm, states, w.norm(),
                     gate, gateStride, gateAt, n, vd, dv, c.eps())), dead);
         }
     }
@@ -1636,6 +1645,12 @@ public final class Qwen35 implements LanguageModel, SelfDrafting, AutoCloseable 
         Tensor ssmBefore;
         int ssmBeforeAt;
         int n;
+        /**
+         * After a kept pass: the state after its first j tokens, computed again from {@code
+         * ssmBefore} (cheaper than keeping the state after every token), and what that reads.
+         */
+        java.util.function.IntFunction<Tensor> redo;
+        List<Tensor> redoReads = List.of();
 
         RecurrentOnDevice(Config c, Device device) {
             kernel = c.convKernel();
@@ -1661,6 +1676,12 @@ public final class Qwen35 implements LanguageModel, SelfDrafting, AutoCloseable 
             this.n = n;
         }
 
+        /** Notes how to compute the state after the first j tokens again, and what that reads. */
+        void redo(java.util.function.IntFunction<Tensor> redo, List<Tensor> reads) {
+            this.redo = redo;
+            this.redoReads = reads;
+        }
+
         /** Forgets the way back of the last pass. */
         void commit() {
             if (window != null) {
@@ -1668,7 +1689,18 @@ public final class Qwen35 implements LanguageModel, SelfDrafting, AutoCloseable 
                 ssmBefore.release();
                 window = null;
                 ssmBefore = null;
+                forgetRedo();
             }
+        }
+
+        private void forgetRedo() {
+            for (Tensor t : redoReads) {
+                if (t != conv) {   // the convolution's state, still in use after a commit
+                    t.release();
+                }
+            }
+            redo = null;
+            redoReads = List.of();
         }
 
         /** Keeps the first {@code j} tokens of the last pass. */
@@ -1682,15 +1714,22 @@ public final class Qwen35 implements LanguageModel, SelfDrafting, AutoCloseable 
             }
             Tensor c = window.slice(0, j, j + kernel - 1).reshape((kernel - 1) * cd);
             Tensor.evaluate(List.of(c));
-            conv.release();
-            conv = c;
+            ssm.release();
             if (j == 0) {
-                ssm.release();
                 ssm = ssmBefore;
                 ssmAt = ssmBeforeAt;
             } else {
+                ssm = redo.apply(j);
+                Tensor.evaluate(List.of(ssm));   // before what it reads is released
+                ssmAt = 0;
                 ssmBefore.release();
-                ssmAt = (j - 1) * states;
+            }
+            Tensor old = conv;
+            conv = c;
+            boolean read = redoReads.stream().anyMatch(t -> t == old);
+            forgetRedo();
+            if (!read) {
+                old.release();
             }
             window.release();
             window = null;
