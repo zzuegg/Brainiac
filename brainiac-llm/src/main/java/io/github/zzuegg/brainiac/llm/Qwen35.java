@@ -1844,15 +1844,15 @@ public final class Qwen35 implements LanguageModel, SelfDrafting, AutoCloseable 
             this.length = length;
         }
 
+        /** Positions a copy has room for past what it holds, before it grows. */
+        static final int COPY_ROOM = 1024;
+
         /**
          * A copy in two parts, so that a whole state's layers are copied with two waits for the
          * device instead of two each: {@link #emptyCopy} makes the buffers (to evaluate in
          * {@code fresh}), {@link #fillCopy} writes the positions (to evaluate in {@code written},
          * then release {@code after}).
          */
-        /** Positions a copy has room for past what it holds, before it grows. */
-        static final int COPY_ROOM = 1024;
-
         KvOnDevice emptyCopy(List<Tensor> fresh) {
             KvOnDevice c = new KvOnDevice(spec);
             if (length > 0) {
