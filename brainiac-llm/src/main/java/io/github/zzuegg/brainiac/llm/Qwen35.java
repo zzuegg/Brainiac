@@ -1844,6 +1844,11 @@ public final class Qwen35 implements LanguageModel, SelfDrafting, AutoCloseable 
             this.length = length;
         }
 
+        void tensors(java.util.Set<Tensor> into) {
+            into.add(keys);
+            into.add(values);
+        }
+
         /** Positions a copy has room for past what it holds, before it grows. */
         static final int COPY_ROOM = 1024;
 
@@ -1952,6 +1957,14 @@ public final class Qwen35 implements LanguageModel, SelfDrafting, AutoCloseable 
             ssmAt = 0;
             written.add(conv);
             written.add(ssm);
+        }
+
+        void tensors(java.util.Set<Tensor> into) {
+            into.add(conv);
+            into.add(ssm);
+            into.add(window);
+            into.add(ssmBefore);
+            into.addAll(redoReads);
         }
 
         void checkpoint(Tensor window, Tensor ssmBefore, int ssmBeforeAt, int n) {
@@ -2091,6 +2104,28 @@ public final class Qwen35 implements LanguageModel, SelfDrafting, AutoCloseable 
             return (Recurrent) layers[layer];
         }
 
+        /** Gives back the device memory of this row's states: it is not used again. */
+        void release() {
+            java.util.Set<Tensor> all = java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
+            for (Object layer : layers) {
+                if (layer instanceof KvOnDevice k) {
+                    k.tensors(all);
+                } else if (layer instanceof RecurrentOnDevice r) {
+                    r.tensors(all);
+                }
+            }
+            mtpCache.tensors(all);
+            all.addAll(hidden);
+            if (mtpHidden != null) {
+                all.add(mtpHidden);
+            }
+            all.remove(null);
+            all.forEach(Tensor::release);
+            hidden.clear();
+            mtpHidden = null;
+            java.util.Arrays.fill(layers, null);
+        }
+
         Row copy() {
             Row r = new Row(layers.length, kv);
             // the device's copies made and filled for all layers at once: two waits, not two a layer
@@ -2150,6 +2185,19 @@ public final class Qwen35 implements LanguageModel, SelfDrafting, AutoCloseable 
                 r[i] = rows[which[i]].copy();
             }
             return new Cache(r, length);
+        }
+
+        private boolean closed;
+
+        /** Gives back the device memory at once instead of when the state is garbage collected. */
+        @Override
+        public void close() {
+            if (!closed) {
+                closed = true;
+                for (Row row : rows) {
+                    row.release();
+                }
+            }
         }
 
         @Override
