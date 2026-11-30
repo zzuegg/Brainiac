@@ -1773,6 +1773,52 @@ public final class Tensor {
     }
 
     /**
+     * {@link #attention(Tensor, Tensor, Tensor, float, boolean)} over the first {@code keys}
+     * positions of {@code k} and {@code v} only, as a key/value cache written step by step
+     * ({@link #write}) into buffers longer than what it holds: the rest is not read. Keys and
+     * values kept as {@linkplain #quantizedRows quantized rows} are read as such where the
+     * backend has a kernel for it.
+     *
+     * @param q queries {@code [batch, heads, tq, dk]}
+     * @param k keys {@code [batch, kvHeads, rows, dk]}
+     * @param v values {@code [batch, kvHeads, rows, dv]}
+     * @param scale the score scale
+     * @param causal whether query {@code i} sees keys only up to {@code i + keys - tq}
+     * @param keys how many positions to read, at most {@code rows}
+     * @return the output {@code [batch, heads, tq, dv]} and each row's log-sum-exp
+     */
+    public static Tensor[] attention(Tensor q, Tensor k, Tensor v, float scale, boolean causal, int keys) {
+        int[] d = attentionShape(q, k, v);
+        if (keys < 1 || keys > d[4]) {
+            throw new IllegalArgumentException("cannot read " + keys + " of " + d[4] + " keys");
+        }
+        boolean quantized = k.storage instanceof RowQuantizedStorage && v.storage instanceof RowQuantizedStorage;
+        int[] e = java.util.Arrays.copyOf(d, 8);
+        e[4] = keys;
+        e[7] = d[4];
+        Backend backend = q.backend();
+        if (!backend.hasAttentionPrefix(e, q.dtype(), quantized)) {
+            Tensor ks = k.slice(2, 0, keys);
+            Tensor vs = v.slice(2, 0, keys);
+            Tensor[] out = attention(q, ks, vs, scale, causal);
+            Tensor.evaluate(java.util.List.of(out));
+            ks.release();
+            vs.release();
+            return out;
+        }
+        Storage out = backend.allocateUninitialized((long) d[0] * d[1] * d[3] * d[6], q.dtype());
+        Storage lse = backend.allocateUninitialized((long) d[0] * d[1] * d[3], q.dtype());
+        if (quantized) {
+            backend.attentionQuantized(q.storage(), (RowQuantizedStorage) k.storage, (RowQuantizedStorage) v.storage,
+                    e, scale, causal, null, new long[4], out, lse);
+        } else {
+            backend.attention(q.storage(), k.storage(), v.storage(), e, scale, causal, out, lse);
+        }
+        return new Tensor[] {new Tensor(Shape.of(d[0], d[1], d[3], d[6]), q.device, out),
+                new Tensor(Shape.of(d[0], d[1], d[3]), q.device, lse)};
+    }
+
+    /**
      * The discrete Fourier transform along the second-to-last axis, of complex values stored as
      * (real, imaginary) pairs in a last axis of size 2:
      * {@code X[k] = sum_j x[j] e^(-2 pi i jk / n)}. Any length; powers of two are fastest.

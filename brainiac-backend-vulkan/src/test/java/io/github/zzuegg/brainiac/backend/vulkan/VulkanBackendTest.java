@@ -728,6 +728,35 @@ class VulkanBackendTest {
         }
     }
 
+    /** Attention over the filled front of a longer cache, plain and 8-bit, as over that front alone. */
+    @ParameterizedTest
+    @org.junit.jupiter.params.provider.CsvSource({"24, 4, 1, 70, 256", "24, 4, 3, 300, 256", "4, 2, 2, 5, 16",
+        "2, 1, 1, 1000, 8"})
+    void attentionReadsTheFrontOfACache(int h, int kvh, int tq, int keys, int d) {
+        int rows = keys + 37;
+        Tensor q = random(61, 1, h, tq, d);
+        Tensor k = random(62, 1, kvh, rows, d);
+        Tensor v = random(63, 1, kvh, rows, d);
+        float scale = 0.2f;
+        float[] expected = Tensor.attention(q, k.slice(2, 0, keys), v.slice(2, 0, keys), scale, true)[0].toArray();
+        Tensor qg = q.to(gpu);
+        Tensor kg = k.to(gpu);
+        Tensor vg = v.to(gpu);
+        assertArrayEquals(expected, Tensor.attention(qg, kg, vg, scale, true, keys)[0].toArray(), 1e-4f);
+        assertArrayEquals(expected, Tensor.attention(q, k, v, scale, true, keys)[0].toArray(), 1e-5f, "on the CPU");
+        Tensor kc = Tensor.quantizedRows(k.shape(), DType.FLOAT32, CPU);
+        Tensor vc = Tensor.quantizedRows(v.shape(), DType.FLOAT32, CPU);
+        kc.write(2, 0, k);
+        vc.write(2, 0, v);
+        float[] eight = Tensor.attention(q, kc.unpacked().slice(2, 0, keys), vc.unpacked().slice(2, 0, keys), scale,
+                true)[0].toArray();
+        Tensor kq = Tensor.quantizedRows(k.shape(), DType.FLOAT32, gpu);
+        Tensor vq = Tensor.quantizedRows(v.shape(), DType.FLOAT32, gpu);
+        kq.write(2, 0, kg);
+        vq.write(2, 0, vg);
+        assertArrayEquals(eight, Tensor.attention(qg, kq, vq, scale, true, keys)[0].toArray(), 1e-3f, "8-bit");
+    }
+
     /** One kernel for RMSNorm, against the operations Llama builds it from; the input a pending sum. */
     @ParameterizedTest
     @org.junit.jupiter.params.provider.CsvSource({"1, 576", "5, 2048", "3, 100", "2, 7"})

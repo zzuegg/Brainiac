@@ -73,8 +73,10 @@ void main() {
     uint h = (row / p.tq) % p.heads;
     uint b = row / (p.tq * p.heads);
     uint kvh = h / (p.heads / p.kvHeads);
-    uint kBase = (b * p.kvHeads + kvh) * p.tk * p.dk;
-    uint vBase = (b * p.kvHeads + kvh) * p.tk * p.dv;
+    // hasBias 2: no bias, and each head's keys and values are the first tk of sb rows (a cache)
+    uint rowsPerHead = p.hasBias == 2u ? p.sb : p.tk;
+    uint kBase = (b * p.kvHeads + kvh) * rowsPerHead * p.dk;
+    uint vBase = (b * p.kvHeads + kvh) * rowsPerHead * p.dv;
     if (tid < p.dk) {
         qs[tid] = float(LOAD(p.q, row * p.dk + tid));
     }
@@ -100,7 +102,7 @@ void main() {
                 dot = fma(qs[d], float(LOAD(p.k, kr + d)), dot);
             }
             s = dot * p.scale;
-            if (p.hasBias != 0) {
+            if (p.hasBias == 1u) {
                 s += float(LOAD(p.bias, b * p.sb + h * p.sh + i * p.si + j * p.sj));
             }
         }

@@ -38,12 +38,18 @@ import java.util.function.Function;
  * llmbench model.gguf steps [--draft 4] [--tg 32] [--only n]
  * llmbench - matmuls [--tg 200]
  * llmbench model.gguf sweep [--widths 17408,5120] [--tg 32] [--reps 3]
+ * llmbench model.gguf context [--ctx 32768] [--chunk 2048] [--tg 32] [--kv8] [--reserve n]
  * llmbench model.gguf bfcl --data bfcl-v3-dir [--categories simple,multiple,parallel,parallel_multiple]
  *                          [--limit n] [--max 512] [--think] [--mtp 1] [--show 3] [--out results.jsonl]
  *                          [--template chat.jinja]
  * llmbench model.gguf ifeval --data ifeval_input_data.jsonl [--limit n] [--max 1536] [--think] [--mtp 1]
  *                            [--show 3] [--out results.jsonl]
  * </pre>
+ *
+ * <p>{@code context} reads {@code --ctx} random tokens {@code --chunk} at a time, then
+ * generates {@code --tg}: whether a context fits, and how fast it is read and continued. Any
+ * mode takes {@code --kv8}, the attention cache in 8 bits, and (Qwen3.5) {@code --reserve n},
+ * room for {@code n} positions in the cache from the start.
  *
  * <p>{@code bfcl} scores tool calls on the Berkeley Function Calling Leaderboard's single-turn
  * categories ({@link FunctionCalling}): each question with its functions goes through the
@@ -103,7 +109,7 @@ public final class LlmBenchExample {
         int tg = 128;
         int reps = 3;
         int limit = -1;
-        int ctx = 512;
+        int ctx = -1;
         int chunks = 40;
         List<String[]> sets = new ArrayList<>();
         Path ppl = null;
@@ -119,6 +125,9 @@ public final class LlmBenchExample {
         int show = 0;
         Path out = null;
         Path template = null;
+        boolean kv8 = false;
+        int reserve = 0;
+        int chunk = 2048;
         for (int i = 2; i < args.length; i++) {
             switch (args[i]) {
                 case "--device" -> deviceName = args[++i];
@@ -144,6 +153,9 @@ public final class LlmBenchExample {
                 case "--show" -> show = Integer.parseInt(args[++i]);
                 case "--out" -> out = Path.of(args[++i]);
                 case "--template" -> template = Path.of(args[++i]);
+                case "--kv8" -> kv8 = true;
+                case "--reserve" -> reserve = Integer.parseInt(args[++i]);
+                case "--chunk" -> chunk = Integer.parseInt(args[++i]);
                 default -> throw new IllegalArgumentException("unknown option " + args[i]);
             }
         }
@@ -158,15 +170,21 @@ public final class LlmBenchExample {
         long start = System.nanoTime();
         LanguageModel model = Qwen35.reads(path) ? Qwen35.load(path, device)
                 : Llama.load(path, device, device.kind() == Device.Kind.GPU ? DType.FLOAT16 : DType.FLOAT32);
+        if (model instanceof Qwen35 qwen) {
+            qwen.quantizeCache(kv8).reserveContext(reserve);
+        } else if (kv8 && model instanceof Llama llama) {
+            llama.quantizeCache(true);
+        }
         System.out.printf(Locale.ROOT, "%s on %s, %d threads, loaded in %.1f s%n", model, device,
                 Integer.getInteger("brainiac.cpu.threads", Runtime.getRuntime().availableProcessors()),
                 (System.nanoTime() - start) / 1e9);
         switch (what) {
             case "speed" -> speed(model, pp, tg, reps);
-            case "knowledge" -> knowledge(model, path, sets, limit < 0 ? 300 : limit, ppl, ctx, chunks);
+            case "knowledge" -> knowledge(model, path, sets, limit < 0 ? 300 : limit, ppl, ctx < 0 ? 512 : ctx, chunks);
             case "draft" -> draft(model, path, draft, tg, reps, promptFile);
             case "steps" -> steps(model, draft, tg, only);
             case "sweep" -> sweep(model, widths, tg, reps);
+            case "context" -> context(model, ctx < 0 ? 32768 : ctx, chunk, tg);
             case "bfcl" -> bfcl(new Chat(model, path, template, think, mtp, show, out), data, categories, limit,
                     max < 0 ? 512 : max);
             case "ifeval" -> ifeval(new Chat(model, path, template, think, mtp, show, out), data, limit, max < 0 ? 1536 : max);
@@ -197,6 +215,31 @@ public final class LlmBenchExample {
             rates[r] = tg / generate(model, randomTokens(random, vocab, 1)[0], tg);
         }
         row("tg" + tg, rates);
+    }
+
+    /**
+     * A long context: {@code ctx} random tokens read {@code chunk} at a time, reporting the
+     * reading rate as it goes, then {@code tg} tokens generated one at a time after them.
+     */
+    private static void context(LanguageModel model, int ctx, int chunk, int tg) {
+        Random random = new Random(1);
+        int vocab = model.vocabSize();
+        LanguageModel.State state = model.newState(1);
+        float[] logits = null;
+        long t0 = System.nanoTime();
+        for (int at = 0; at < ctx; at += chunk) {
+            long t1 = System.nanoTime();
+            int n = Math.min(chunk, ctx - at);
+            logits = model.next(state, new int[][] {randomTokens(random, vocab, n)}, null).toArray();
+            System.out.printf(Locale.ROOT, "read %d tokens, %.1f t/s for the last %d, %.0f s in all%n", at + n,
+                    n / ((System.nanoTime() - t1) / 1e9), n, (System.nanoTime() - t0) / 1e9);
+        }
+        long t1 = System.nanoTime();
+        for (int i = 0; i < tg; i++) {
+            logits = model.next(state, new int[][] {{argmax(logits)}}, null).toArray();
+        }
+        System.out.printf(Locale.ROOT, "then %d tokens generated at %.1f t/s after %d%n", tg,
+                tg / ((System.nanoTime() - t1) / 1e9), ctx);
     }
 
     /** Seconds to read a prompt at once. */

@@ -219,9 +219,47 @@ public final class Qwen35 implements LanguageModel, SelfDrafting, AutoCloseable 
         return config.vocab();
     }
 
+    private volatile boolean quantizedCache = Boolean.getBoolean("brainiac.llm.kv8");
+    private volatile int reservedContext = Integer.getInteger("brainiac.llm.context", 0);
+
+    /**
+     * Sets whether states made from now on keep the attention blocks' keys and values on the
+     * device as 8-bit levels with a scale per head and position: a quarter of float32's
+     * memory, for long texts, at a small loss of accuracy; attention reads the levels
+     * directly where the backend has a kernel for it. Also {@code -Dbrainiac.llm.kv8=true}.
+     *
+     * @param quantized whether to quantize the cache
+     * @return this model
+     */
+    public Qwen35 quantizeCache(boolean quantized) {
+        this.quantizedCache = quantized;
+        return this;
+    }
+
+    /**
+     * Sets how many positions the attention caches of states made from now on take room for
+     * at once, so a long text never makes them grow (which copies them, and while it does
+     * holds old and new together); 0, the default, starts small and doubles. Also
+     * {@code -Dbrainiac.llm.context=n}.
+     *
+     * @param tokens the positions, or 0
+     * @return this model
+     */
+    public Qwen35 reserveContext(int tokens) {
+        if (tokens < 0) {
+            throw new IllegalArgumentException("tokens must be at least 0, got " + tokens);
+        }
+        this.reservedContext = tokens;
+        return this;
+    }
+
+    private KvSpec kvSpec() {
+        return new KvSpec(quantizedCache, reservedContext);
+    }
+
     @Override
     public State newState(int batch) {
-        return new Cache(config, batch);
+        return new Cache(config, batch, kvSpec());
     }
 
     @Override
@@ -447,7 +485,7 @@ public final class Qwen35 implements LanguageModel, SelfDrafting, AutoCloseable 
         if (mtp == null) {
             throw new UnsupportedOperationException("this model has no multi-token-prediction block on the device");
         }
-        Cache c = new Cache(config, 1);
+        Cache c = new Cache(config, 1, kvSpec());
         c.rows[0].drafting = true;
         return c;
     }
@@ -1417,7 +1455,8 @@ public final class Qwen35 implements LanguageModel, SelfDrafting, AutoCloseable 
                     c.eps(), true);
             dead.add(qh);
             cache.append(kh, vh, keep, dead);
-            Tensor[] out = Tensor.attention(qh, cache.keys, cache.values, (float) (1 / Math.sqrt(hd)), true);
+            Tensor[] out = Tensor.attention(qh, cache.keys, cache.values, (float) (1 / Math.sqrt(hd)), true,
+                    cache.length());
             dead.addAll(List.of(out));
             return o.apply(dead(dead, Qwen35Kernels.gate(out[0], qs, qStride, qAt, n, heads, hd)), dead);
         }
@@ -1696,28 +1735,77 @@ public final class Qwen35 implements LanguageModel, SelfDrafting, AutoCloseable 
     }
 
     /** An attention block's keys and values on the device, {@code [1, kvHeads, length, headDim]}. */
+    /** How attention caches on the device keep their keys and values. */
+    private record KvSpec(boolean quantized, int reserve) {
+    }
+
+    /**
+     * An attention block's keys and values on the device, {@code [1, kvHeads, capacity, hd]}:
+     * each step writes its own into place, attention reads the first {@code length}, and the
+     * buffers grow (doubling, or to {@link KvSpec#reserve} at once) only when full. Going back
+     * is shortening {@code length}.
+     */
     private static final class KvOnDevice {
+        final KvSpec spec;
         Tensor keys;
         Tensor values;
+        int length;
 
         /** The length before the last append, kept for {@link #truncate}; -1 when not kept. */
         int before = -1;
 
+        KvOnDevice(KvSpec spec) {
+            this.spec = spec;
+        }
+
         int length() {
+            return length;
+        }
+
+        int capacity() {
             return keys == null ? 0 : keys.shape().dim(2);
         }
 
-        /** Appends a step's keys and values; what is replaced is noted in {@code dead}. */
+        /** Appends a step's keys and values; the step's own are noted in {@code dead}. */
         void append(Tensor k, Tensor v, boolean keep, List<Tensor> dead) {
-            before = keep ? length() : -1;
-            if (keys == null) {
-                keys = k;
-                values = v;
+            before = keep ? length : -1;
+            int n = k.shape().dim(2);
+            reserve(length + n, k);
+            keys.write(2, length, k);
+            values.write(2, length, v);
+            length += n;
+            dead.add(k);
+            dead.add(v);
+        }
+
+        /** Room for {@code need} positions, of keys like {@code like}. */
+        private void reserve(int need, Tensor like) {
+            int capacity = capacity();
+            if (need <= capacity) {
                 return;
             }
-            dead.addAll(List.of(keys, values, k, v));
-            keys = Tensor.concat(2, keys, k);
-            values = Tensor.concat(2, values, v);
+            int grown = Math.max(need, capacity > 0 ? 2 * capacity : spec.reserve() > 0 ? spec.reserve() : 256);
+            Shape shape = Shape.of(1, like.shape().dim(1), grown, like.shape().dim(3));
+            Tensor k = spec.quantized() ? Tensor.quantizedRows(shape, like.dtype(), like.device())
+                    : Tensor.zeros(shape, like.dtype(), like.device());
+            Tensor v = spec.quantized() ? Tensor.quantizedRows(shape, like.dtype(), like.device())
+                    : Tensor.zeros(shape, like.dtype(), like.device());
+            Tensor.evaluate(List.of(k, v));
+            if (length > 0) {
+                Tensor ks = keys.slice(2, 0, length);
+                Tensor vs = values.slice(2, 0, length);
+                k.write(2, 0, ks);
+                v.write(2, 0, vs);
+                Tensor.evaluate(List.of(k, v));
+                ks.release();
+                vs.release();
+            }
+            if (keys != null) {
+                keys.release();
+                values.release();
+            }
+            keys = k;
+            values = v;
         }
 
         /** Keeps the first {@code j} of the last append's positions. */
@@ -1729,27 +1817,28 @@ public final class Qwen35 implements LanguageModel, SelfDrafting, AutoCloseable 
             before = -1;
         }
 
-        /** Keeps the first {@code length} positions. */
+        /** Keeps the first {@code length} positions; what follows is overwritten by the next steps. */
         void cut(int length) {
-            if (length == length()) {
-                return;
+            if (length < 0 || length > this.length) {
+                throw new IllegalArgumentException("cannot keep " + length + " of " + this.length + " positions");
             }
-            Tensor k = keys;
-            Tensor v = values;
-            keys = length == 0 ? null : k.slice(2, 0, length);
-            values = length == 0 ? null : v.slice(2, 0, length);
-            if (keys != null) {
-                Tensor.evaluate(List.of(keys, values));
-            }
-            k.release();
-            v.release();
+            this.length = length;
         }
 
         KvOnDevice copy() {
-            KvOnDevice c = new KvOnDevice();
-            // a row's own copies: a step releases what it replaces
-            c.keys = keys == null ? null : keys.copy();
-            c.values = values == null ? null : values.copy();
+            KvOnDevice c = new KvOnDevice(spec);
+            // a row's own buffers, as long as these
+            if (length > 0) {
+                Tensor ks = keys.slice(2, 0, length);
+                Tensor vs = values.slice(2, 0, length);
+                c.reserve(capacity(), ks);
+                c.keys.write(2, 0, ks);
+                c.values.write(2, 0, vs);
+                Tensor.evaluate(List.of(c.keys, c.values));
+                ks.release();
+                vs.release();
+                c.length = length;
+            }
             return c;
         }
     }
@@ -1891,13 +1980,17 @@ public final class Qwen35 implements LanguageModel, SelfDrafting, AutoCloseable 
         final List<Tensor> hidden = new ArrayList<>();
         int hiddenStart;
         /** The draft block's cache, its length up to the pairs it read, its last state and next position. */
-        final KvOnDevice mtpCache = new KvOnDevice();
+        final KvOnDevice mtpCache;
+        /** How its attention caches on the device are kept. */
+        final KvSpec kv;
         int mtpLength;
         Tensor mtpHidden;
         int mtpNext;
 
-        Row(int n) {
+        Row(int n, KvSpec kv) {
             layers = new Object[n];
+            this.kv = kv;
+            mtpCache = new KvOnDevice(kv);
         }
 
         KvCache attention(int layer) {
@@ -1909,7 +2002,7 @@ public final class Qwen35 implements LanguageModel, SelfDrafting, AutoCloseable 
 
         KvOnDevice attentionOnDevice(int layer) {
             if (layers[layer] == null) {
-                layers[layer] = new KvOnDevice();
+                layers[layer] = new KvOnDevice(kv);
             }
             return (KvOnDevice) layers[layer];
         }
@@ -1929,7 +2022,7 @@ public final class Qwen35 implements LanguageModel, SelfDrafting, AutoCloseable 
         }
 
         Row copy() {
-            Row r = new Row(layers.length);
+            Row r = new Row(layers.length, kv);
             for (int i = 0; i < layers.length; i++) {
                 if (layers[i] instanceof KvCache k) {
                     r.layers[i] = k.copy();
@@ -1951,10 +2044,10 @@ public final class Qwen35 implements LanguageModel, SelfDrafting, AutoCloseable 
         final Row[] rows;
         int length;
 
-        Cache(Config c, int batch) {
+        Cache(Config c, int batch, KvSpec kv) {
             rows = new Row[batch];
             for (int b = 0; b < batch; b++) {
-                rows[b] = new Row(c.layers());
+                rows[b] = new Row(c.layers(), kv);
             }
         }
 

@@ -580,6 +580,21 @@ public interface Backend {
     }
 
     /**
+     * Whether {@link #attention(Storage, Storage, Storage, int[], float, boolean, Storage, Storage)}
+     * (or {@link #attentionQuantized}, with no bias, if {@code quantized}) takes a {@code shape}
+     * with an eighth number: the rows each key and value head's buffer holds, of which the
+     * first {@code tk} are read, as a key/value cache filled step by step holds them.
+     *
+     * @param shape {@code batch, heads, kvHeads, tq, tk, dk, dv, rows}
+     * @param type the queries' type
+     * @param quantized whether the keys and values are quantized rows
+     * @return whether to call it so
+     */
+    default boolean hasAttentionPrefix(int[] shape, DType type, boolean quantized) {
+        return false;
+    }
+
+    /**
      * Whether {@link #attentionQuantized} runs for these sizes.
      *
      * @param shape {@code batch, heads, kvHeads, tq, tk, dk, dv}

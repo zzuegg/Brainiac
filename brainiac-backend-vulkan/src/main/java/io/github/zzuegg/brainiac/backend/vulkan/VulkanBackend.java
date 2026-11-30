@@ -1639,6 +1639,27 @@ public final class VulkanBackend implements Backend {
     }
 
     @Override
+    public boolean hasAttentionPrefix(int[] shape, DType type, boolean quantized) {
+        return quantized ? hasQuantizedAttention(shape, type) : hasAttention(shape, type, false);
+    }
+
+    /**
+     * The rows each head's keys take when the attention reads only the first {@code shape[4]}
+     * of them ({@code shape[7]}, see {@link #hasAttentionPrefix}), or 0 when it reads them all;
+     * the shaders take it in place of the bias's first stride.
+     */
+    private static int prefixMode(int[] shape, Storage bias) {
+        if (shape.length < 8 || shape[7] == shape[4]) {
+            return 0;
+        }
+        if (bias != null || shape[7] < shape[4]) {
+            throw new IllegalArgumentException("the first " + shape[4] + " of " + shape[7] + " keys"
+                    + (bias != null ? " with a bias" : ""));
+        }
+        return shape[7];
+    }
+
+    @Override
     public boolean hasAttentionWithBias(int[] shape, DType type) {
         return hasAttention(shape, type, false);
     }
@@ -1682,9 +1703,11 @@ public final class VulkanBackend implements Backend {
         if (pieces != null) {
             push.putLong(pieces.address());
         }
+        int prefix = prefixMode(shape, bias);
         push.putInt(shape[1]).putInt(shape[2]).putInt(shape[3])
                 .putInt(shape[4]).putInt(shape[5]).putInt(shape[6]).putFloat(scale).putInt(causal ? 1 : 0)
-                .putInt((int) rows).putInt(bias != null ? 1 : 0).putInt(Math.toIntExact(strides[0]))
+                .putInt((int) rows).putInt(prefix > 0 ? 2 : bias != null ? 1 : 0)
+                .putInt(prefix > 0 ? prefix : Math.toIntExact(strides[0]))
                 .putInt(Math.toIntExact(strides[1])).putInt(Math.toIntExact(strides[2]))
                 .putInt(Math.toIntExact(strides[3]));
         if (pieces == null) {
@@ -1818,11 +1841,13 @@ public final class VulkanBackend implements Backend {
             eager(vs(bias));
         }
         long rows = (long) shape[0] * shape[1] * shape[3];
+        int prefix = prefixMode(shape, bias);
         vk.push().putLong(xq.address()).putLong(qk.levels().address()).putLong(qk.scales().address())
                 .putLong(qv.levels().address()).putLong(qv.scales().address()).putLong(z.address())
                 .putLong(l.address()).putLong(xb.address()).putInt(shape[1]).putInt(shape[2]).putInt(shape[3])
                 .putInt(shape[4]).putInt(shape[5]).putInt(shape[6]).putFloat(scale).putInt(causal ? 1 : 0)
-                .putInt((int) rows).putInt(bias != null ? 1 : 0).putInt(Math.toIntExact(strides[0]))
+                .putInt((int) rows).putInt(prefix > 0 ? 2 : bias != null ? 1 : 0)
+                .putInt(prefix > 0 ? prefix : Math.toIntExact(strides[0]))
                 .putInt(Math.toIntExact(strides[1])).putInt(Math.toIntExact(strides[2]))
                 .putInt(Math.toIntExact(strides[3]));
         vk.dispatch(shader("attention_q8", z.dtype), rows, new VkContext.Slot[] {z.slot(), l.slot()}, xq.slot(),

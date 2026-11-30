@@ -93,6 +93,29 @@ class Qwen35Test {
         }
     }
 
+    /** Caches that grow from 2 positions, and 8-bit ones, read as the default cache does. */
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void cachesThatGrowOrAreQuantizedMatchTransformers(boolean quantized) throws IOException {
+        String file = "qwen35/model.gguf";
+        float[] expected = expected(file);
+        float tolerance = quantized ? 3e-2f : 2e-4f;
+        try (Qwen35 model = Qwen35.load(resource(file), DEVICE, true)) {
+            model.reserveContext(2).quantizeCache(quantized);
+            int v = model.vocabSize();
+            LanguageModel.State state = model.newState(1);
+            float[] last = model.next(state, new int[][] {Arrays.copyOf(TOKENS, 3)}, null).toArray();
+            assertArrayEquals(Arrays.copyOfRange(expected, 2 * v, 3 * v), last, tolerance, "prompt");
+            LanguageModel.State copy = state.fork();
+            for (int t = 3; t < TOKENS.length; t++) {
+                float[] next = model.next(copy, new int[][] {{TOKENS[t]}}, null).toArray();
+                assertArrayEquals(Arrays.copyOfRange(expected, t * v, (t + 1) * v), next, tolerance, "token " + t);
+            }
+            float[] again = model.next(state, new int[][] {{TOKENS[3]}}, null).toArray();
+            assertArrayEquals(Arrays.copyOfRange(expected, 3 * v, 4 * v), again, tolerance, "original");
+        }
+    }
+
     @ParameterizedTest
     @ValueSource(strings = {"qwen35/model.gguf", "qwen35/hadamard.gguf"})
     void goesBackOverRejectedGuessesOnTheDevice(String file) throws IOException {
