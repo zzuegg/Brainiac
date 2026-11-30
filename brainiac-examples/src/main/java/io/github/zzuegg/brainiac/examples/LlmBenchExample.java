@@ -661,6 +661,18 @@ public final class LlmBenchExample {
             return rendered(messages, tools, true);
         }
 
+        @Override
+        String rate() {
+            io.github.zzuegg.brainiac.llm.PrefixCache cache = generator.prefixCache();
+            if (cache == null) {
+                return super.rate();
+            }
+            long reused = cache.reusedTokens();
+            long read = cache.computedTokens();
+            return super.rate() + String.format(Locale.ROOT, "; prompts: %d tokens taken from the cache, %d read (%.0f%%"
+                    + " reused)", reused, read, 100.0 * reused / Math.max(1, reused + read));
+        }
+
         private String rendered(List<java.util.Map<String, Object>> messages, List<java.util.Map<String, Object>> tools,
                 boolean generationPrompt) {
             java.util.Map<String, Object> vars = new java.util.HashMap<>();
