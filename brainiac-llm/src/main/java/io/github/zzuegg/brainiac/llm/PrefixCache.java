@@ -84,6 +84,9 @@ public final class PrefixCache {
         return computedTokens;
     }
 
+    /** Whether a copied state failed to go back: from then on a longer state is not tried. */
+    private boolean cannotGoBack;
+
     /**
      * Reads a prompt, reusing the longest cached prefix, and caches the state after it.
      *
@@ -100,14 +103,18 @@ public final class PrefixCache {
         int m = match(prompt, found);
         int keep = Math.min(m, prompt.length - 1);   // the last token is read again to get its logits
         Node source = keep > 0 ? stateBelow(found[0]) : null;
+        if (source != null && source.state.length() > keep && cannotGoBack) {
+            source = within(prompt, keep);   // not copied only to fail going back again
+        }
         if (source != null) {
             state = source.state.fork();
             if (state.length() > keep) {
                 try {
                     state = state.truncate(keep);
-                } catch (UnsupportedOperationException cannotGoBack) {
+                } catch (UnsupportedOperationException e) {
                     // a recurrent state goes back only a little way (Qwen3.5's delta nets): start
                     // instead from the longest state the prompt holds whole
+                    cannotGoBack = true;
                     state.close();
                     state = null;
                     source = within(prompt, keep);

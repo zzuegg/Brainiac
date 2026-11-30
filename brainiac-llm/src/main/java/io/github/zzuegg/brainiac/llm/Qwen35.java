@@ -1844,6 +1844,46 @@ public final class Qwen35 implements LanguageModel, SelfDrafting, AutoCloseable 
             this.length = length;
         }
 
+        /**
+         * A copy in two parts, so that a whole state's layers are copied with two waits for the
+         * device instead of two each: {@link #emptyCopy} makes the buffers (to evaluate in
+         * {@code fresh}), {@link #fillCopy} writes the positions (to evaluate in {@code written},
+         * then release {@code after}).
+         */
+        /** Positions a copy has room for past what it holds, before it grows. */
+        static final int COPY_ROOM = 1024;
+
+        KvOnDevice emptyCopy(List<Tensor> fresh) {
+            KvOnDevice c = new KvOnDevice(spec);
+            if (length > 0) {
+                // room for what it holds and a little more, not all of this one's: a cached copy
+                // with the whole reservation of a long text kept the card's memory full
+                int room = Math.min(capacity(), (length + COPY_ROOM + 255) / 256 * 256);
+                Shape shape = Shape.of(1, keys.shape().dim(1), room, keys.shape().dim(3));
+                c.keys = spec.quantized() ? Tensor.quantizedRows(shape, keys.dtype(), keys.device())
+                        : Tensor.zeros(shape, keys.dtype(), keys.device());
+                c.values = spec.quantized() ? Tensor.quantizedRows(shape, values.dtype(), values.device())
+                        : Tensor.zeros(shape, values.dtype(), values.device());
+                fresh.add(c.keys);
+                fresh.add(c.values);
+            }
+            return c;
+        }
+
+        void fillCopy(KvOnDevice c, List<Tensor> written, List<Tensor> after) {
+            if (length > 0) {
+                Tensor ks = keys.slice(2, 0, length);
+                Tensor vs = values.slice(2, 0, length);
+                c.keys.write(2, 0, ks);
+                c.values.write(2, 0, vs);
+                written.add(c.keys);
+                written.add(c.values);
+                after.add(ks);
+                after.add(vs);
+                c.length = length;
+            }
+        }
+
         KvOnDevice copy() {
             KvOnDevice c = new KvOnDevice(spec);
             // a row's own buffers, as long as these
@@ -1894,15 +1934,24 @@ public final class Qwen35 implements LanguageModel, SelfDrafting, AutoCloseable 
             ssm = Tensor.zeros(Shape.of(states), device);
         }
 
-        RecurrentOnDevice(RecurrentOnDevice other) {
+        /**
+         * A copy of the other's state (only the state: not the reads after it, nor the way back),
+         * noted in {@code written}, to evaluate before the other steps on (its next step releases
+         * the tensors a pending copy would read), and then release {@code after}.
+         */
+        RecurrentOnDevice(RecurrentOnDevice other, List<Tensor> written, List<Tensor> after) {
             kernel = other.kernel;
             cd = other.cd;
             states = other.states;
             conv = other.conv.copy();   // a row's own: a step releases what it replaces
-            ssm = other.ssm.copy();
-            // copied now: the other row's next step releases the tensors a pending copy would read
-            Tensor.evaluate(List.of(conv, ssm));
-            ssmAt = other.ssmAt;
+            Tensor state = other.ssm.size() == states ? other.ssm : other.ssm.slice(0, other.ssmAt, other.ssmAt + states);
+            ssm = state.copy();
+            if (state != other.ssm) {
+                after.add(state);   // the view, released once the copy is made
+            }
+            ssmAt = 0;
+            written.add(conv);
+            written.add(ssm);
         }
 
         void checkpoint(Tensor window, Tensor ssmBefore, int ssmBeforeAt, int n) {
@@ -2044,17 +2093,29 @@ public final class Qwen35 implements LanguageModel, SelfDrafting, AutoCloseable 
 
         Row copy() {
             Row r = new Row(layers.length, kv);
+            // the device's copies made and filled for all layers at once: two waits, not two a layer
+            List<Tensor> fresh = new ArrayList<>();
+            for (int i = 0; i < layers.length; i++) {
+                if (layers[i] instanceof KvOnDevice k) {
+                    r.layers[i] = k.emptyCopy(fresh);
+                }
+            }
+            Tensor.evaluate(fresh);
+            List<Tensor> written = new ArrayList<>();
+            List<Tensor> after = new ArrayList<>();
             for (int i = 0; i < layers.length; i++) {
                 if (layers[i] instanceof KvCache k) {
                     r.layers[i] = k.copy();
                 } else if (layers[i] instanceof Recurrent s) {
                     r.layers[i] = new Recurrent(s.conv.clone(), s.ssm.clone());
                 } else if (layers[i] instanceof KvOnDevice k) {
-                    r.layers[i] = k.copy();
+                    k.fillCopy((KvOnDevice) r.layers[i], written, after);
                 } else if (layers[i] instanceof RecurrentOnDevice s) {
-                    r.layers[i] = new RecurrentOnDevice(s);
+                    r.layers[i] = new RecurrentOnDevice(s, written, after);
                 }
             }
+            Tensor.evaluate(written);
+            after.forEach(Tensor::release);
             r.position = position;
             r.lastLogits = lastLogits;
             return r;
