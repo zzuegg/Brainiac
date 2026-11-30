@@ -601,8 +601,12 @@ public final class Qwen35 implements LanguageModel, SelfDrafting, AutoCloseable 
         }
     }
 
-    /** Whether dense FFNs read gate and up in one product ({@code -Dbrainiac.llm.gateUp=false}: two). */
-    private static final boolean GATE_UP = !"false".equals(System.getProperty("brainiac.llm.gateUp"));
+    /**
+     * Whether dense FFNs read gate and up in one product ({@code -Dbrainiac.llm.gateUp=true}). Off:
+     * in a 27B ternary model on an RX 9070 XT the joined product (34816 columns) took 11% longer
+     * than the two apart, which run side by side in more work groups.
+     */
+    private static final boolean GATE_UP = "true".equals(System.getProperty("brainiac.llm.gateUp"));
 
     /** Whether products of one input are joined into one on a GPU (see {@link Proj#join}). */
     private static final boolean JOIN = !"false".equals(System.getProperty("brainiac.llm.join"));
@@ -687,7 +691,7 @@ public final class Qwen35 implements LanguageModel, SelfDrafting, AutoCloseable 
             return g.blocks(name);
         }
         if (g.packable(name)) {
-            return g.packedTransposed(name, device, null, later && JOIN);
+            return g.packedTransposed(name, device, null, later);
         }
         return g.tensor(name, device, DType.FLOAT32).transpose();
     }
@@ -988,7 +992,12 @@ public final class Qwen35 implements LanguageModel, SelfDrafting, AutoCloseable 
 
         /** As {@link #of(Gguf, String, Device, Rotations)} for a product to be {@linkplain #join joined}: not uploaded yet. */
         static Proj toJoin(Gguf g, String name, Device device, Rotations rot) {
-            return of(g, name, device, rot, true);
+            return of(g, name, device, rot, JOIN);
+        }
+
+        /** As {@link #toJoin} for a dense FFN's gate or up, joined only with {@link #GATE_UP}. */
+        static Proj toJoinGateUp(Gguf g, String name, Device device, Rotations rot) {
+            return of(g, name, device, rot, GATE_UP);
         }
 
         private static Proj of(Gguf g, String name, Device device, Rotations rot, boolean later) {
@@ -1060,8 +1069,8 @@ public final class Qwen35 implements LanguageModel, SelfDrafting, AutoCloseable 
                 attention = Attention.load(g, c, p, device, rot);
             }
             Ffn ffn = c.experts() > 0 ? Experts.load(g, c, p, device, rot)
-                    : new Dense(Proj.toJoin(g, p + "ffn_gate.weight", device, rot),
-                            Proj.toJoin(g, p + "ffn_up.weight", device, rot),
+                    : new Dense(Proj.toJoinGateUp(g, p + "ffn_gate.weight", device, rot),
+                            Proj.toJoinGateUp(g, p + "ffn_up.weight", device, rot),
                             Proj.of(g, p + "ffn_down.weight", device, rot));
             return new Block(floats(g, p + "attn_norm.weight"), floats(g, p + "post_attention_norm.weight"), ffn,
                     attention, delta);
