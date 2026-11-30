@@ -670,7 +670,9 @@ public final class LlmBenchExample {
             long reused = cache.reusedTokens();
             long read = cache.computedTokens();
             return super.rate() + String.format(Locale.ROOT, "; prompts: %d tokens taken from the cache, %d read (%.0f%%"
-                    + " reused)", reused, read, 100.0 * reused / Math.max(1, reused + read));
+                    + " reused); time in templates %.1f s, tokenizing %.1f s, caching the conversation %.1f s,"
+                    + " generating %.1f s", reused, read, 100.0 * reused / Math.max(1, reused + read), renderNanos / 1e9,
+                    encodeNanos / 1e9, cacheNanos / 1e9, generateNanos / 1e9);
         }
 
         private String rendered(List<java.util.Map<String, Object>> messages, List<java.util.Map<String, Object>> tools,
@@ -688,21 +690,41 @@ public final class LlmBenchExample {
             return template.render(messages, generationPrompt, vars);
         }
 
+        /** Where the time of the steps went: templates, tokenizing, caching the conversation, generating. */
+        private long renderNanos;
+        private long encodeNanos;
+        private long cacheNanos;
+        private long generateNanos;
+
         @Override
         Reply ask(List<java.util.Map<String, Object>> messages, List<java.util.Map<String, Object>> tools, int max) {
+            long r0 = System.nanoTime();
             String prompt = shown(messages, tools);
+            renderNanos += System.nanoTime() - r0;
             Generator.Options o = Generator.Options.greedy(max).withStopTokens(stops);
             long t0 = System.nanoTime();
             if (generator.prefixCache() != null) {
                 // cache the conversation without the generation prompt: the next step's prompt
                 // continues it, while the template may write this step's answer differently
-                int[] base = generator.encode(rendered(messages, tools, false));
+                long a = System.nanoTime();
+                String text = rendered(messages, tools, false);
+                long b = System.nanoTime();
+                int[] base = generator.encode(text);
+                long c = System.nanoTime();
                 if (base.length > 0) {
                     generator.prefixCache().prefill(base).state().close();
                 }
+                renderNanos += b - a;
+                encodeNanos += c - b;
+                cacheNanos += System.nanoTime() - c;
             }
-            Generator.Output r = mtp > 0 ? generator.speculative(generator.encode(prompt), mtp, o, null).output()
-                    : generator.generate(new int[][] {generator.encode(prompt)}, o, null).getFirst();
+            long e0 = System.nanoTime();
+            int[] ids = generator.encode(prompt);
+            long g0 = System.nanoTime();
+            encodeNanos += g0 - e0;
+            Generator.Output r = mtp > 0 ? generator.speculative(ids, mtp, o, null).output()
+                    : generator.generate(new int[][] {ids}, o, null).getFirst();
+            generateNanos += System.nanoTime() - g0;
             nanos.addAndGet(System.nanoTime() - t0);
             tokens.addAndGet(r.tokens().length);
             String text = r.text();
