@@ -1798,7 +1798,12 @@ public final class Qwen35 implements LanguageModel, SelfDrafting, AutoCloseable 
             if (need <= capacity) {
                 return;
             }
-            int grown = Math.max(need, capacity > 0 ? 2 * capacity : spec.reserve() > 0 ? spec.reserve() : 256);
+            // doubling, but past a reservation (a text sized to fill the device) only an eighth
+            // more: twice 128K positions held old and new together and spilled 11 GB to the host
+            int step = capacity == 0 ? (spec.reserve() > 0 ? spec.reserve() : 256)
+                    : spec.reserve() > 0 && capacity >= spec.reserve() ? capacity + Math.max(1024, capacity / 8)
+                    : 2 * capacity;
+            int grown = Math.max(need, step);
             Shape shape = Shape.of(1, like.shape().dim(1), grown, like.shape().dim(3));
             Tensor k = spec.quantized() ? Tensor.quantizedRows(shape, like.dtype(), like.device())
                     : Tensor.zeros(shape, like.dtype(), like.device());
