@@ -123,7 +123,8 @@ abstract class CompileShaders @Inject constructor(private val exec: ExecOperatio
             val base = src.name.removeSuffix(".comp")
             for ((name, defines) in variants[base] ?: listOf(base to emptyList())) {
                 // cooperative matrices: float16, and float32 rounded to it
-                for (type in if (base == "random") listOf("") else if (base == "matmul_coop") listOf("f16", "f32") else types) {
+                for (type in if (base == "random") listOf("") else if (base == "matmul_coop") listOf("f16", "f32")
+                        else if (base == "matmul_coop_q8" || base == "quantize_act8") listOf("f32") else types) {
                     val file = if (type.isEmpty()) "$name.spv" else "${name}_$type.spv"
                     val typeDefine = if (type.isEmpty()) emptyList() else listOf("-DTYPE_" + type.uppercase())
                     exec.exec {

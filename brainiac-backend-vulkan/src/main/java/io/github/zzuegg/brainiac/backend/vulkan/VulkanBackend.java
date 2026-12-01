@@ -2758,6 +2758,11 @@ public final class VulkanBackend implements Backend {
 
     /** matmul's tiles over a packed matrix: no unpacked copy of it, read as levels. */
     private void matmulPackedTiled(VkStorage x, Packed p, int m, int k, int n, VkStorage z) {
+        if (z.dtype == DType.FLOAT32 && x.dtype == DType.FLOAT32 && vk.coopInt8 && coop(DType.FLOAT16, m)
+                && p.group() % 64 == 0 && k % p.group() == 0 && n % 4 == 0) {
+            matmulPackedInt8(x, p, m, k, n, z);
+            return;
+        }
         boolean single = z.dtype == DType.FLOAT32 && !coop(z.dtype, m);
         boolean coop = coop(z.dtype, m) || COOP_FLOAT32 && coop(DType.FLOAT16, m) && single;
         Tuning.CoopShape shape = !coop ? null
@@ -2786,6 +2791,46 @@ public final class VulkanBackend implements Backend {
                 : tileM == 64 ? "matmul64p" : "matmul32p";
         vk.dispatch(shader(name, z.dtype), ceil(n, tileN), ceil(m, tileM), splits, target.slot(), p.reads(rows));
         done(rows, x);
+        if (splits > 1) {
+            reduce(ReduceOp.SUM.ordinal(), target, z, mn, splits, mn);
+            target.release();
+        }
+    }
+
+    /**
+     * A float32 product with a packed matrix on 8-bit integer cooperative matrices
+     * (matmul_coop_q8.comp): the rows quantized to 8 bits per group of the matrix's scales
+     * first (quantize_act8.comp), as llama.cpp reads prompts. Twice the float16 matrices' rate.
+     */
+    private void matmulPackedInt8(VkStorage x, Packed p, int m, int k, int n, VkStorage z) {
+        int group = p.group();
+        long work = (long) m * (k / group);
+        VkStorage levels = raw((long) m * k / 4, null);           // four 8-bit levels a word
+        VkStorage factors = raw(2 * work, null);                    // scale and sum of levels per row and group
+        eager(x);
+        vk.push().putLong(x.address()).putLong(levels.address()).putLong(factors.address()).putInt(k).putInt(group)
+                .putInt(Math.toIntExact(work));
+        vk.dispatch(shader("quantize_act8", DType.FLOAT32), groups(work), new VkContext.Slot[] {levels.slot(),
+                factors.slot()}, x.slot());
+        int tile = 128;
+        long tiles = (long) ceil(m, tile) * ceil(n, tile);
+        int splits = 1;
+        int chunk = k;
+        if (tiles < splitBelow() && k >= 1024) {
+            splits = (int) Math.min(ceil(k, group), Math.max(2, 2 * splitBelow() / tiles));
+            chunk = ceil(ceil(k, splits), group) * group;   // pieces start at group boundaries
+            splits = ceil(k, chunk);
+        }
+        long mn = (long) m * n;
+        VkStorage target = splits == 1 ? z : raw(splits * mn, z.dtype, null);
+        java.nio.ByteBuffer push = vk.push().putLong(levels.address()).putLong(factors.address());
+        p.push(push);
+        push.putLong(target.address()).putInt(m).putInt(k).putInt(n).putInt((int) mn).putInt(splits).putInt(chunk)
+                .putInt(group).putInt(p.layout()).putInt(p.perSuper()).putFloat(p.shift());
+        VkContext.Slot[] reads = p.reads(levels, factors);
+        vk.dispatch(shader("matmul_coop_q8", DType.FLOAT32), ceil(n, tile), ceil(m, tile), splits, target.slot(), reads);
+        levels.release();
+        factors.release();
         if (splits > 1) {
             reduce(ReduceOp.SUM.ordinal(), target, z, mn, splits, mn);
             target.release();

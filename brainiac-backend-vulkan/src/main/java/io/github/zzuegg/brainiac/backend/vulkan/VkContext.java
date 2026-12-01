@@ -155,6 +155,12 @@ final class VkContext {
      * x 16 float16 with float32 sums); {@code -Dbrainiac.vulkan.coopmat=false} turns their use off.
      */
     final boolean coopMatrix;
+    /**
+     * Whether 16 x 16 x 16 8-bit integer cooperative matrices with 32-bit sums run too (with
+     * shaderInt8), for packed products over many rows; {@code -Dbrainiac.vulkan.coopInt8=false}
+     * turns their use off.
+     */
+    final boolean coopInt8;
     private final int family;
     private final long commandPool;
     private final long pipelineLayout;
@@ -377,6 +383,8 @@ final class VkContext {
             storage16 = chosen.storage16;
             int16 = chosen.int16;
             coopMatrix = chosen.coopMatrix;
+            coopInt8 = coopMatrix && coopMatrixInt8(physical)
+                    && !"false".equals(System.getProperty("brainiac.vulkan.coopInt8"));
             try (MemoryStack st = stackPush()) {
                 // chained by address: LWJGL's typed pNext setters insert a struct in front of
                 // the existing chain and would drop the links made before
@@ -385,7 +393,7 @@ final class VkContext {
                 VkPhysicalDeviceCooperativeMatrixFeaturesKHR coop = VkPhysicalDeviceCooperativeMatrixFeaturesKHR
                         .calloc(st).sType$Default().cooperativeMatrix(true).pNext(sizes.address());
                 VkPhysicalDeviceVulkan12Features f12 = VkPhysicalDeviceVulkan12Features.calloc(st).sType$Default()
-                        .bufferDeviceAddress(true).vulkanMemoryModel(coopMatrix).shaderFloat16(coopMatrix)
+                        .bufferDeviceAddress(true).vulkanMemoryModel(coopMatrix).shaderFloat16(coopMatrix).shaderInt8(coopInt8)
                         .pNext(coopMatrix ? coop.address() : 0);
                 VkPhysicalDeviceVulkan11Features f11 = VkPhysicalDeviceVulkan11Features.calloc(st).sType$Default()
                         .pNext(f12.address()).storageBuffer16BitAccess(storage16);
@@ -682,6 +690,35 @@ final class VkContext {
                         && c.CType() == KHRCooperativeMatrix.VK_COMPONENT_TYPE_FLOAT32_KHR
                         && c.ResultType() == KHRCooperativeMatrix.VK_COMPONENT_TYPE_FLOAT32_KHR
                         && c.scope() == KHRCooperativeMatrix.VK_SCOPE_SUBGROUP_KHR) {
+                    return true;
+                }
+            }
+            return false;
+        }
+    }
+
+    /** Whether a device has 16 x 16 x 16 signed 8-bit cooperative matrices with 32-bit sums in subgroups, and shaderInt8. */
+    private static boolean coopMatrixInt8(VkPhysicalDevice pd) {
+        try (MemoryStack st = stackPush()) {
+            VkPhysicalDeviceVulkan12Features f12 = VkPhysicalDeviceVulkan12Features.calloc(st).sType$Default();
+            vkGetPhysicalDeviceFeatures2(pd, VkPhysicalDeviceFeatures2.calloc(st).sType$Default().pNext(f12.address()));
+            if (!f12.shaderInt8()) {
+                return false;
+            }
+            IntBuffer ip = st.mallocInt(1);
+            KHRCooperativeMatrix.vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR(pd, ip, null);
+            VkCooperativeMatrixPropertiesKHR.Buffer props = VkCooperativeMatrixPropertiesKHR.calloc(ip.get(0), st);
+            for (int i = 0; i < props.capacity(); i++) {
+                props.get(i).sType$Default();
+            }
+            KHRCooperativeMatrix.vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR(pd, ip, props);
+            for (VkCooperativeMatrixPropertiesKHR c : props) {
+                if (c.MSize() == 16 && c.NSize() == 16 && c.KSize() == 16
+                        && c.AType() == KHRCooperativeMatrix.VK_COMPONENT_TYPE_SINT8_KHR
+                        && c.BType() == KHRCooperativeMatrix.VK_COMPONENT_TYPE_SINT8_KHR
+                        && c.CType() == KHRCooperativeMatrix.VK_COMPONENT_TYPE_SINT32_KHR
+                        && c.ResultType() == KHRCooperativeMatrix.VK_COMPONENT_TYPE_SINT32_KHR
+                        && !c.saturatingAccumulation() && c.scope() == KHRCooperativeMatrix.VK_SCOPE_SUBGROUP_KHR) {
                     return true;
                 }
             }
