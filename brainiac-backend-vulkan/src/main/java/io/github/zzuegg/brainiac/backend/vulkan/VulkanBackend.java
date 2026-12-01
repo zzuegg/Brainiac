@@ -258,7 +258,11 @@ public final class VulkanBackend implements Backend {
     /** Device time per shader ({@code -Dbrainiac.vulkan.profile=true}): total, then the largest. */
     private String profile() {
         long total = vk.shaderNanos.values().stream().mapToLong(Long::longValue).sum();
-        return String.format(java.util.Locale.ROOT, "; device time %.1f ms: ", total / 1e6)
+        // the dispatches' own time; the batches' time from start to end (with the barriers and
+        // what is not a dispatch); the time from the first batch's start to the last one's end
+        // (with the device idle between batches, waiting for the host)
+        return String.format(java.util.Locale.ROOT, "; device time %.1f ms in dispatches, %.1f ms in batches, %.1f ms"
+                + " from first to last: ", total / 1e6, vk.batchNanos / 1e6, vk.spanNanos() / 1e6)
                 + vk.shaderNanos.entrySet().stream()
                         .sorted(java.util.Map.Entry.<String, Long>comparingByValue().reversed()).limit(16)
                         .map(e -> {

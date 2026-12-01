@@ -294,6 +294,17 @@ final class VkContext {
     private float timestampPeriod = 1;
     /** Device nanoseconds per shader, with {@link #PROFILE}. */
     final Map<String, Long> shaderNanos = new HashMap<>();
+    /** With {@link #PROFILE}: device nanoseconds from each batch's start to its end, summed. */
+    long batchNanos;
+    /** With {@link #PROFILE}: the device's first batch start and last batch end, in ticks. */
+    long firstTick = -1;
+    long lastTick;
+
+    /** Device nanoseconds from the first batch's start to the last one's end, with {@link #PROFILE}. */
+    long spanNanos() {
+        return firstTick < 0 ? 0 : (long) ((lastTick - firstTick) * (double) timestampPeriod);
+    }
+
     /** Timed dispatches per key of {@link #shaderNanos}. */
     final Map<String, Long> shaderCalls = new HashMap<>();
 
@@ -1340,7 +1351,7 @@ final class VkContext {
                     b.fence = lp.get(0);
                     if (PROFILE) {
                         check(vkCreateQueryPool(device, VkQueryPoolCreateInfo.calloc(st).sType$Default()
-                                .queryType(VK_QUERY_TYPE_TIMESTAMP).queryCount(2 * SUBMIT_EVERY), null, lp),
+                                .queryType(VK_QUERY_TYPE_TIMESTAMP).queryCount(2 * SUBMIT_EVERY + 2), null, lp),
                                 "vkCreateQueryPool");
                         b.queries = lp.get(0);
                     }
@@ -1348,7 +1359,9 @@ final class VkContext {
                 check(vkBeginCommandBuffer(b.commands, VkCommandBufferBeginInfo.calloc(st).sType$Default()
                         .flags(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT)), "vkBeginCommandBuffer");
                 if (PROFILE) {
-                    vkCmdResetQueryPool(b.commands, b.queries, 0, 2 * SUBMIT_EVERY);
+                    vkCmdResetQueryPool(b.commands, b.queries, 0, 2 * SUBMIT_EVERY + 2);
+                    // the batch's own start and end, for the time the device spent on batches at all
+                    vkCmdWriteTimestamp(b.commands, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, b.queries, 2 * SUBMIT_EVERY);
                 }
             }
             current = b;
@@ -1748,6 +1761,9 @@ final class VkContext {
             complete(inFlight.poll());
         }
         try (MemoryStack st = stackPush()) {
+            if (PROFILE) {
+                vkCmdWriteTimestamp(b.commands, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, b.queries, 2 * SUBMIT_EVERY + 1);
+            }
             check(vkEndCommandBuffer(b.commands), "vkEndCommandBuffer");
             VkSubmitInfo si = VkSubmitInfo.calloc(st).sType$Default().pCommandBuffers(st.pointers(b.commands));
             check(vkQueueSubmit(queue, si, b.fence), "vkQueueSubmit");
@@ -1773,6 +1789,16 @@ final class VkContext {
                 waitNanos += System.nanoTime() - t;
             }
             check(vkResetFences(device, fence), "vkResetFences");
+        }
+        if (PROFILE) {
+            try (MemoryStack st = stackPush()) {
+                LongBuffer ticks = st.mallocLong(2);
+                check(vkGetQueryPoolResults(device, b.queries, 2 * SUBMIT_EVERY, 2, ticks, 8,
+                        VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT), "vkGetQueryPoolResults");
+                batchNanos += (long) ((ticks.get(1) - ticks.get(0)) * (double) timestampPeriod);
+                firstTick = firstTick < 0 ? ticks.get(0) : Math.min(firstTick, ticks.get(0));
+                lastTick = Math.max(lastTick, ticks.get(1));
+            }
         }
         if (!b.timed.isEmpty()) {
             try (MemoryStack st = stackPush()) {
