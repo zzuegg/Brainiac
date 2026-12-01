@@ -970,6 +970,12 @@ class VulkanBackendTest {
      * rounded to float16 as well, up to 2^-11 of each |x w| in the sum.
      */
     private static void assertProduct(float[] expected, float[] actual, Tensor x, Tensor w, String what) {
+        assertProduct(expected, actual, x, w, 1e-3, what);
+    }
+
+    /** As above, within {@code relative} of the sum of the magnitudes of the terms. */
+    private static void assertProduct(float[] expected, float[] actual, Tensor x, Tensor w, double relative,
+            String what) {
         double scale = 1;
         for (float v : expected) {
             scale = Math.max(scale, Math.abs(v));
@@ -977,7 +983,7 @@ class VulkanBackendTest {
         float[] magnitude = x.to(CPU).abs().matmul(w.to(CPU).abs()).toArray();
         assertEquals(expected.length, actual.length, what);
         for (int i = 0; i < expected.length; i++) {
-            assertEquals(expected[i], actual[i], 5e-5 * scale + 1e-3 * magnitude[i], what + " at " + i);
+            assertEquals(expected[i], actual[i], 5e-5 * scale + relative * magnitude[i], what + " at " + i);
         }
     }
 
@@ -1007,7 +1013,9 @@ class VulkanBackendTest {
             }
             String what = "ternary levels, " + m + " x " + rows + " x " + cols;
             assertArrayEquals(onCpu.toArray(), onGpu.toArray(), 1e-6f, what);
-            assertProduct(expected, x.to(gpu).matmul(onGpu).toArray(), x, onCpu, what);
+            // three to eight rows may be rounded to 8 bits per group for integer dot products
+            boolean dot = m >= 3 && m <= 8 && cols % 4 == 0;
+            assertProduct(expected, x.to(gpu).matmul(onGpu).toArray(), x, onCpu, dot ? 4e-3 : 1e-3, what);
             assertTrue(onGpu.bytes() <= (long) rows * cols / 4 + 4L * scales.length, what + ": four levels a byte");
         }
     }

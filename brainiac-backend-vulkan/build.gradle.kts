@@ -110,6 +110,7 @@ abstract class CompileShaders @Inject constructor(private val exec: ExecOperatio
             "matmul_packed" to listOf(1, 2, 4, 8).map { "matmul_packed$it" to listOf("-DROWS=$it") },
             "matmul_packed_wide" to listOf("matmul_packed_wide" to emptyList(),
                     "matmul_packed_wide4" to listOf("-DROWS=4")),
+            "matmul_crumbs_dot" to listOf(2, 4, 8).map { "matmul_crumbs_dot$it" to listOf("-DROWS=$it") },
             "matmul_vec" to listOf(1, 2, 4, 8).map { "matmul_vec$it" to listOf("-DROWS=$it") },
             "matmul_vect" to listOf(1, 2, 4, 8).flatMap { listOf("matmul_vect$it" to listOf("-DROWS=$it"), "matmul_vect${it}n" to listOf("-DROWS=$it", "-DLANES=32")) },
             // register arrays sized for the head: 32 keeps more work groups resident
@@ -127,7 +128,7 @@ abstract class CompileShaders @Inject constructor(private val exec: ExecOperatio
             for ((name, defines) in variants[base] ?: listOf(base to emptyList())) {
                 // cooperative matrices: float16, and float32 rounded to it
                 for (type in if (base == "random") listOf("") else if (base == "matmul_coop") listOf("f16", "f32")
-                        else if (base == "matmul_coop_q8" || base == "quantize_act8") listOf("f32") else types) {
+                        else if (base == "matmul_coop_q8" || base == "quantize_act8" || base == "matmul_crumbs_dot") listOf("f32") else types) {
                     val file = if (type.isEmpty()) "$name.spv" else "${name}_$type.spv"
                     val typeDefine = if (type.isEmpty()) emptyList() else listOf("-DTYPE_" + type.uppercase())
                     exec.exec {

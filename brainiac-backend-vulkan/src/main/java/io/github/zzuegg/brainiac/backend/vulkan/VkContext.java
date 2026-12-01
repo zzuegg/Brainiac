@@ -5,6 +5,9 @@ import static org.lwjgl.vulkan.VK12.*;
 
 import org.lwjgl.vulkan.EXTSubgroupSizeControl;
 import org.lwjgl.vulkan.KHRCooperativeMatrix;
+import org.lwjgl.vulkan.KHRShaderIntegerDotProduct;
+import org.lwjgl.vulkan.VkPhysicalDeviceShaderIntegerDotProductFeaturesKHR;
+import org.lwjgl.vulkan.VkPhysicalDeviceShaderIntegerDotProductPropertiesKHR;
 import org.lwjgl.vulkan.VkPhysicalDeviceProperties2;
 import org.lwjgl.vulkan.VkQueryPoolCreateInfo;
 import org.lwjgl.vulkan.VkPhysicalDeviceSubgroupSizeControlFeaturesEXT;
@@ -161,6 +164,13 @@ final class VkContext {
      * on a 9070 XT their per-group scaling made prompts 39% slower than float16 matrices.
      */
     final boolean coopInt8;
+    /**
+     * Whether packed 8-bit integer dot products run (VK_KHR_shader_integer_dot_product), where
+     * the device says they are accelerated, for products of a few rows with 2-bit levels;
+     * {@code -Dbrainiac.vulkan.integerDot=false} turns their use off, {@code =force} uses them
+     * where they are only supported.
+     */
+    final boolean integerDot;
     private final int family;
     private final long commandPool;
     private final long pipelineLayout;
@@ -385,6 +395,8 @@ final class VkContext {
             coopMatrix = chosen.coopMatrix;
             coopInt8 = coopMatrix && coopMatrixInt8(physical)
                     && Boolean.getBoolean("brainiac.vulkan.coopInt8");
+            String dotSwitch = System.getProperty("brainiac.vulkan.integerDot", "");
+            integerDot = !"false".equals(dotSwitch) && integerDot(physical, "force".equals(dotSwitch));
             try (MemoryStack st = stackPush()) {
                 // chained by address: LWJGL's typed pNext setters insert a struct in front of
                 // the existing chain and would drop the links made before
@@ -392,9 +404,11 @@ final class VkContext {
                         .calloc(st).sType$Default().subgroupSizeControl(true).computeFullSubgroups(true);
                 VkPhysicalDeviceCooperativeMatrixFeaturesKHR coop = VkPhysicalDeviceCooperativeMatrixFeaturesKHR
                         .calloc(st).sType$Default().cooperativeMatrix(true).pNext(sizes.address());
+                VkPhysicalDeviceShaderIntegerDotProductFeaturesKHR dot = VkPhysicalDeviceShaderIntegerDotProductFeaturesKHR
+                        .calloc(st).sType$Default().shaderIntegerDotProduct(true).pNext(coopMatrix ? coop.address() : 0);
                 VkPhysicalDeviceVulkan12Features f12 = VkPhysicalDeviceVulkan12Features.calloc(st).sType$Default()
                         .bufferDeviceAddress(true).vulkanMemoryModel(coopMatrix).shaderFloat16(coopMatrix).shaderInt8(coopInt8)
-                        .pNext(coopMatrix ? coop.address() : 0);
+                        .pNext(integerDot ? dot.address() : coopMatrix ? coop.address() : 0);
                 VkPhysicalDeviceVulkan11Features f11 = VkPhysicalDeviceVulkan11Features.calloc(st).sType$Default()
                         .pNext(f12.address()).storageBuffer16BitAccess(storage16);
                 VkPhysicalDeviceFeatures2 f2 = VkPhysicalDeviceFeatures2.calloc(st).sType$Default()
@@ -406,10 +420,20 @@ final class VkContext {
                 // existing chain, which would drop f2's link to f12
                 VkDeviceCreateInfo dci = VkDeviceCreateInfo.calloc(st).sType$Default().pNext(f2.address())
                         .pQueueCreateInfos(q);
+                List<java.nio.ByteBuffer> extensions = new ArrayList<>();
                 if (coopMatrix) {
-                    dci.ppEnabledExtensionNames(st.pointers(
-                            st.UTF8(KHRCooperativeMatrix.VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME),
-                            st.UTF8(EXTSubgroupSizeControl.VK_EXT_SUBGROUP_SIZE_CONTROL_EXTENSION_NAME)));
+                    extensions.add(st.UTF8(KHRCooperativeMatrix.VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME));
+                    extensions.add(st.UTF8(EXTSubgroupSizeControl.VK_EXT_SUBGROUP_SIZE_CONTROL_EXTENSION_NAME));
+                }
+                if (integerDot) {
+                    extensions.add(st.UTF8(KHRShaderIntegerDotProduct.VK_KHR_SHADER_INTEGER_DOT_PRODUCT_EXTENSION_NAME));
+                }
+                if (!extensions.isEmpty()) {
+                    PointerBuffer names = st.mallocPointer(extensions.size());
+                    for (java.nio.ByteBuffer e : extensions) {
+                        names.put(e);
+                    }
+                    dci.ppEnabledExtensionNames(names.flip());
                 }
                 PointerBuffer pp = st.mallocPointer(1);
                 check(vkCreateDevice(physical, dci, null, pp), "vkCreateDevice");
@@ -694,6 +718,23 @@ final class VkContext {
                 }
             }
             return false;
+        }
+    }
+
+    /** Whether a device has packed 4 x 8-bit signed integer dot products, accelerated unless {@code supported} suffices. */
+    private static boolean integerDot(VkPhysicalDevice pd, boolean supported) {
+        if (!hasExtension(pd, KHRShaderIntegerDotProduct.VK_KHR_SHADER_INTEGER_DOT_PRODUCT_EXTENSION_NAME)) {
+            return false;
+        }
+        try (MemoryStack st = stackPush()) {
+            VkPhysicalDeviceShaderIntegerDotProductFeaturesKHR f = VkPhysicalDeviceShaderIntegerDotProductFeaturesKHR
+                    .calloc(st).sType$Default();
+            vkGetPhysicalDeviceFeatures2(pd, VkPhysicalDeviceFeatures2.calloc(st).sType$Default().pNext(f.address()));
+            VkPhysicalDeviceShaderIntegerDotProductPropertiesKHR props = VkPhysicalDeviceShaderIntegerDotProductPropertiesKHR
+                    .calloc(st).sType$Default();
+            vkGetPhysicalDeviceProperties2(pd, VkPhysicalDeviceProperties2.calloc(st).sType$Default()
+                    .pNext(props.address()));
+            return f.shaderIntegerDotProduct() && (supported || props.integerDotProduct4x8BitPackedSignedAccelerated());
         }
     }
 

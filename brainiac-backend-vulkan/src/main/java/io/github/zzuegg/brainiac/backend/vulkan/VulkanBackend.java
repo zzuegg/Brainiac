@@ -2068,6 +2068,42 @@ public final class VulkanBackend implements Backend {
 
     /** Rows up to which a product reads packed levels directly; more unpack first. */
     private static final int PACKED_ROWS = 8;
+
+    /**
+     * From how many float32 rows products with 2-bit levels run on integer dot products
+     * (matmul_crumbs_dot.comp), where the device has them: {@code -Dbrainiac.vulkan.dotRows}.
+     * With four rows the float math of matmul_packed.comp was the limit, not the matrix's bytes.
+     */
+    private static final int DOT_ROWS = Integer.getInteger("brainiac.vulkan.dotRows", 3);
+
+    /** Up to eight rows times a packed matrix of 2-bit levels, the rows quantized to 8 bits per group first. */
+    private void matmulCrumbsDot(VkStorage x, Packed p, int m, int k, int n, VkStorage z) {
+        int group = p.group();
+        long work = (long) m * (k / group);
+        VkStorage levels = raw((long) m * k / 4, null);   // four 8-bit levels a word
+        VkStorage factors = raw(2 * work, null);           // scale and sum of levels per row and group
+        vk.push().putLong(x.address()).putLong(levels.address()).putLong(factors.address()).putInt(k).putInt(group)
+                .putInt(Math.toIntExact(work));
+        vk.dispatch(shader("quantize_act8", DType.FLOAT32), groups(work), new VkContext.Slot[] {levels.slot(),
+                factors.slot()}, x.slot());
+        int columnGroups = ceil(n, 128);
+        int pieces = Math.max(1, Math.min(ceil(k, (int) tuning.get("packedPiece")),
+                (int) tuning.get("packedGroups") / columnGroups));
+        int chunk = ceil(ceil(k, pieces), 4) * 4;   // runs of whole words of levels
+        pieces = ceil(k, chunk);
+        int rows = m <= 2 ? 2 : m <= 4 ? 4 : 8;
+        Pieces split = pieces(pieces, m, n, columnGroups, z.dtype);
+        java.nio.ByteBuffer push = vk.push().putLong(levels.address()).putLong(factors.address());
+        p.push(push);
+        push.putLong(z.address()).putLong(split.partsAddress()).putLong(counters.address()).putInt(m).putInt(k)
+                .putInt(n).putInt(group).putInt(p.layout()).putInt(chunk).putInt(pieces).putInt(split.counter())
+                .putInt(p.perSuper()).putFloat(p.shift());
+        vk.dispatch(shader("matmul_crumbs_dot" + rows, DType.FLOAT32), columnGroups, 1, pieces, split.writes(z),
+                p.reads(levels, factors));
+        split.release();
+        levels.release();
+        factors.release();
+    }
     /** Work groups a split attention aims for, and the fewest keys a piece takes. */
     private static final int ATTENTION_GROUPS = Integer.getInteger("brainiac.vulkan.attentionGroups", 256);
     private static final int ATTENTION_PIECE = Integer.getInteger("brainiac.vulkan.attentionPiece", 32);
@@ -2687,6 +2723,12 @@ public final class VulkanBackend implements Backend {
         VkStorage x = as(vs(a), z.dtype);
         // one row, sixteen columns per invocation from 16-byte loads, where the tuning chose it
         boolean crumbs = (p.flags() & Packed.CRUMBS) != 0;
+        if (crumbs && vk.integerDot && z.dtype == DType.FLOAT32 && m >= DOT_ROWS && n % 4 == 0 && k % 4 == 0
+                && p.group() % 4 == 0 && k % p.group() == 0 && ((p.layout() >> 8) & 15) == 0) {
+            matmulCrumbsDot(x, p, m, k, n, z);
+            done(x, vs(a));
+            return;
+        }
         boolean wide = n % 16 == 0 && ((p.layout() >> 8) & 15) == 0 && (crumbs
                 ? n >= (m == 1 ? packedCrumbsWide() : packedCrumbsWideRows()) && m != 2 && m <= 4 && k % 4 == 0
                         && p.group() % 4 == 0
