@@ -1187,6 +1187,38 @@ public final class Tensor {
      * @param values the new values: this tensor's shape except along {@code axis}; converted to its type
      */
     public void write(int axis, int start, Tensor values) {
+        writeChecked(axis, start, values);
+    }
+
+    /**
+     * Copies the first {@code rows} rows (along axis -2) of a {@linkplain #quantizedRows
+     * quantized-rows} tensor into the start of this one, which differs from it at most along
+     * that axis: as {@code write(-2, 0, source.slice(-2, 0, rows))}, but on backends that can,
+     * the quantized rows are copied as they are, without their values unpacked in between.
+     *
+     * @param source the rows' tensor
+     * @param rows the rows copied from the start of each block
+     */
+    public void copyRows(Tensor source, int rows) {
+        sameDevice(source);
+        int a = shape.rank() - 2;
+        if (storage instanceof RowQuantizedStorage to && source.storage instanceof RowQuantizedStorage from
+                && dtype() == source.dtype() && a >= 0 && rows <= source.shape.dim(a) && rows <= shape.dim(a)) {
+            int[] dims = shape.toArray();
+            int[] s = source.shape.toArray();
+            boolean same = dims.length == s.length;
+            for (int i = 0; same && i < dims.length; i++) {
+                same = i == a || dims[i] == s[i];
+            }
+            long outer = size() / ((long) dims[a] * dims[a + 1]);
+            if (same && backend().copyQuantizedRows(from, s[a], to, dims[a], outer, rows)) {
+                return;
+            }
+        }
+        write(-2, 0, source.slice(-2, 0, rows));
+    }
+
+    private void writeChecked(int axis, int start, Tensor values) {
         sameDevice(values);
         int a = axis(axis);
         if (isPacked() && !(storage instanceof RowQuantizedStorage && a == shape.rank() - 2)) {

@@ -1810,7 +1810,11 @@ public final class Qwen35 implements LanguageModel, SelfDrafting, AutoCloseable 
             Tensor v = spec.quantized() ? Tensor.quantizedRows(shape, like.dtype(), like.device())
                     : Tensor.zeros(shape, like.dtype(), like.device());
             Tensor.evaluate(List.of(k, v));
-            if (length > 0) {
+            if (length > 0 && spec.quantized()) {
+                k.copyRows(keys, length);   // 8-bit rows as they are: unpacked, they took four times the room
+                v.copyRows(values, length);
+                Tensor.evaluate(List.of(k, v));
+            } else if (length > 0) {
                 Tensor ks = keys.slice(2, 0, length);
                 Tensor vs = values.slice(2, 0, length);
                 k.write(2, 0, ks);
@@ -1876,7 +1880,15 @@ public final class Qwen35 implements LanguageModel, SelfDrafting, AutoCloseable 
         }
 
         void fillCopy(KvOnDevice c, List<Tensor> written, List<Tensor> after) {
-            if (length > 0) {
+            if (length > 0 && spec.quantized()) {
+                // 8-bit rows as they are: unpacked to floats on the way, a state's copy for the
+                // prefix cache held four times its attention cache at once
+                c.keys.copyRows(keys, length);
+                c.values.copyRows(values, length);
+                written.add(c.keys);
+                written.add(c.values);
+                c.length = length;
+            } else if (length > 0) {
                 Tensor ks = keys.slice(2, 0, length);
                 Tensor vs = values.slice(2, 0, length);
                 c.keys.write(2, 0, ks);

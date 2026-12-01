@@ -1822,6 +1822,24 @@ public final class VulkanBackend implements Backend {
                 t.scales().slot()}, x.slot());
     }
 
+    @Override
+    public synchronized boolean copyQuantizedRows(RowQuantizedStorage from, int fromBlock, RowQuantizedStorage to,
+            int toBlock, long outer, int rows) {
+        if (!(from instanceof QRows f && to instanceof QRows t) || f.cols() != t.cols()) {
+            return false;
+        }
+        if (rows == 0 || outer == 0) {
+            return true;
+        }
+        long rowBytes = f.levels().bytes() / ((long) f.rows());   // a byte a value, four to a word
+        for (long o = 0; o < outer; o++) {
+            vk.copy(f.levels().slot(), o * fromBlock * rowBytes, t.levels().slot(), o * toBlock * rowBytes,
+                    rows * rowBytes);
+            vk.copy(f.scales().slot(), o * fromBlock * 4L, t.scales().slot(), o * toBlock * 4L, rows * 4L);
+        }
+        return true;
+    }
+
     private void unpackRows(QRows r, VkStorage z) {
         eager(z);
         vk.push().putLong(r.levels().address()).putLong(r.scales().address()).putLong(z.address()).putInt(r.cols())

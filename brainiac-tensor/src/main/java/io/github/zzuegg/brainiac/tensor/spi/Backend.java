@@ -571,6 +571,23 @@ public interface Backend {
      * @param sourceRows rows per block in {@code values}
      * @param start the first row written in each block
      */
+    /**
+     * Copies the first {@code rows} rows of each of {@code outer} blocks from one row-quantized
+     * storage to another of the same columns, as they are: no unpacking and quantizing again.
+     *
+     * @param from the source
+     * @param fromBlock rows per block in {@code from}
+     * @param to the target
+     * @param toBlock rows per block in {@code to}
+     * @param outer the blocks
+     * @param rows the rows copied from the start of each block
+     * @return false when this backend cannot, and the caller copies through unpacked values
+     */
+    default boolean copyQuantizedRows(RowQuantizedStorage from, int fromBlock, RowQuantizedStorage to, int toBlock,
+            long outer, int rows) {
+        return false;
+    }
+
     default void writeQuantizedRows(RowQuantizedStorage target, Storage values, long outer, int blockRows,
             int sourceRows, int start) {
         if (!(target instanceof QuantizedRows rows)) {
