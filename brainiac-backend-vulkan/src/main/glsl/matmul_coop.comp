@@ -80,34 +80,48 @@ shared float scratch[SGR * SGC * 256];   // one 16 x 16 piece per subgroup, for 
 
 #define ACCM coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
 
-// The next step's values are read from memory into registers before this step's products,
-// and written to shared memory after them, so that the reads' latency hides behind the
-// products (one tile in shared memory, as before).
-#define NA ((BM * BK / 4 + LOCAL - 1) / LOCAL)
-#define NB ((BK * BN / 4 + LOCAL - 1) / LOCAL)
-f16vec4 nextA[NA];
-vec4 nextB[NB];   // packed and staged: the levels, scaled when written; otherwise the values
-uint tid;
-uint colBase;
-uint rowBase;
-uint to;
-uint aBase;
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint colBase = gl_WorkGroupID.x * BN;
+    uint rowBase = gl_WorkGroupID.y * BM;
+    uint piece = gl_WorkGroupID.z;
+    uint batch = piece / p.splits;
+    uint from = (piece % p.splits) * p.chunk;
+    uint to = min(p.k, from + p.chunk);
 #ifdef PACKED
-bool stage;
+    uint aBase = 0;
+    bool stage = staged(from, BK);
 #else
-uint bBase;
+    uint aBase = batch * p.strideA;
+    uint bBase = batch * p.strideB;
 #endif
-bool aligned;
-
-void fetch(uint t) {
-    // a: BM x BK as runs of 4 along k, b: BK x BN as runs of 4 along n
-    for (uint s = 0, r4 = tid; s < NA; s++, r4 += LOCAL) {
-        uint row = r4 / (BK / 4);
-        uint c = (r4 % (BK / 4)) * 4;
-        uint gr = rowBase + row;
-        uint gc = t + c;
-        f16vec4 x = f16vec4(0);
-        if (r4 < BM * BK / 4) {
+    // vector loads where every run of 4 starts at a multiple of 4
+    bool aligned = (p.k & 3u) == 0 && (p.n & 3u) == 0 && (from & 3u) == 0;
+    uint sg = gl_SubgroupID;
+    uint sr = sg / SGC;   // rows sr * TM * 16 .. + TM * 16
+    uint sc = sg % SGC;   // columns sc * TN * 16 .. + TN * 16
+    ACCM acc[TM][TN];
+    for (int i = 0; i < TM; i++) {
+        for (int j = 0; j < TN; j++) {
+            acc[i][j] = ACCM(0.0);
+        }
+    }
+    for (uint t = from; t < to; t += BK) {
+#ifdef PACKED
+        if (stage) {
+            for (uint e = tid; e < (BK / 16) * BN; e += LOCAL) {
+                factorsB[e / BN][e % BN] = stagedFactors(t, e / BN, colBase + e % BN);
+            }
+            barrier();
+        }
+#endif
+        // a: BM x BK as runs of 4 along k, b: BK x BN as runs of 4 along n
+        for (uint r4 = tid; r4 < BM * BK / 4; r4 += LOCAL) {
+            uint row = r4 / (BK / 4);
+            uint c = (r4 % (BK / 4)) * 4;
+            uint gr = rowBase + row;
+            uint gc = t + c;
+            f16vec4 x = f16vec4(0);
 #ifdef A_HALF
             if (aligned && gr < p.m && gc + 3 < to) {
                 x = InH4(uint64_t(p.a)).v[(aBase + gr * p.k + gc) >> 2];
@@ -125,66 +139,40 @@ void fetch(uint t) {
                 }
             }
 #endif
-        }
-        nextA[s] = x;
-    }
-    for (uint s = 0, r4 = tid; s < NB; s++, r4 += LOCAL) {
-        uint br = r4 / (BN / 4);
-        uint bc = (r4 % (BN / 4)) * 4;
-        uint gbr = t + br;
-        uint gbc = colBase + bc;
-        vec4 y = vec4(0);
-        if (r4 < BK * BN / 4) {
-#ifdef PACKED
-            if (gbr < to && stage) {
-                if (gbc < p.n) {
-                    y = vec4(levels4At(gbr, gbc));
-                }
-            } else if (gbr < to) {
-                y = vec4(packed4(gbr, gbc));
-            }
-#else
-            if (aligned && gbr < to && gbc + 3 < p.n) {
-                y = vec4(In4(p.b).v[(bBase + gbr * p.n + gbc) >> 2]);
-            } else {
-                for (uint e = 0; e < 4; e++) {
-                    y[e] = gbr < to && gbc + e < p.n ? float(p.b.v[bBase + gbr * p.n + gbc + e]) : 0.0;
-                }
-            }
-#endif
-        }
-        nextB[s] = y;
-    }
-}
-
-// the fetched values into shared memory (after the step's scales and offsets, when staged)
-void place(uint t) {
-    for (uint s = 0, r4 = tid; s < NA; s++, r4 += LOCAL) {
-        if (r4 < BM * BK / 4) {
-            uint row = r4 / (BK / 4);
-            uint c = (r4 % (BK / 4)) * 4;
 #ifdef VEC
-            tileA[(row * SA + c) / 4] = nextA[s];
+            tileA[(row * SA + c) / 4] = x;
 #else
             for (uint e = 0; e < 4; e++) {
-                tileA[row * SA + c + e] = nextA[s][e];
+                tileA[row * SA + c + e] = x[e];
             }
 #endif
         }
-    }
-    for (uint s = 0, r4 = tid; s < NB; s++, r4 += LOCAL) {
-        if (r4 < BK * BN / 4) {
+        for (uint r4 = tid; r4 < BK * BN / 4; r4 += LOCAL) {
             uint br = r4 / (BN / 4);
             uint bc = (r4 % (BN / 4)) * 4;
-            vec4 v = nextB[s];
+            uint gbr = t + br;
+            uint gbc = colBase + bc;
 #ifdef PACKED
-            if (stage) {
-                uint i = (t + br) / p.group - t / p.group;
-                vec2 f0 = factorsB[i][bc], f1 = factorsB[i][bc + 1], f2 = factorsB[i][bc + 2], f3 = factorsB[i][bc + 3];
-                v = v * vec4(f0.x, f1.x, f2.x, f3.x) + vec4(f0.y, f1.y, f2.y, f3.y);
+            f16vec4 y = f16vec4(0);
+            if (gbr < to && stage) {
+                uint i = gbr / p.group - t / p.group;
+                if (gbc < p.n) {
+                    vec2 f0 = factorsB[i][bc], f1 = factorsB[i][bc + 1], f2 = factorsB[i][bc + 2], f3 = factorsB[i][bc + 3];
+                    y = f16vec4(vec4(levels4At(gbr, gbc)) * vec4(f0.x, f1.x, f2.x, f3.x) + vec4(f0.y, f1.y, f2.y, f3.y));
+                }
+            } else if (gbr < to) {
+                y = f16vec4(packed4(gbr, gbc));
+            }
+#else
+            f16vec4 y = f16vec4(0);
+            if (aligned && gbr < to && gbc + 3 < p.n) {
+                y = HALF4(In4(p.b).v[(bBase + gbr * p.n + gbc) >> 2]);
+            } else {
+                for (uint e = 0; e < 4; e++) {
+                    y[e] = gbr < to && gbc + e < p.n ? HALF(p.b.v[bBase + gbr * p.n + gbc + e]) : float16_t(0);
+                }
             }
 #endif
-            f16vec4 y = f16vec4(HALF4(v));
 #ifdef VEC
             tileB[(br * SB + bc) / 4] = y;
 #else
@@ -192,51 +180,6 @@ void place(uint t) {
                 tileB[br * SB + bc + e] = y[e];
             }
 #endif
-        }
-    }
-}
-
-void main() {
-    tid = gl_LocalInvocationID.x;
-    colBase = gl_WorkGroupID.x * BN;
-    rowBase = gl_WorkGroupID.y * BM;
-    uint piece = gl_WorkGroupID.z;
-    uint batch = piece / p.splits;
-    uint from = (piece % p.splits) * p.chunk;
-    to = min(p.k, from + p.chunk);
-#ifdef PACKED
-    aBase = 0;
-    stage = staged(from, BK);
-#else
-    aBase = batch * p.strideA;
-    bBase = batch * p.strideB;
-#endif
-    // vector loads where every run of 4 starts at a multiple of 4
-    aligned = (p.k & 3u) == 0 && (p.n & 3u) == 0 && (from & 3u) == 0;
-    uint sg = gl_SubgroupID;
-    uint sr = sg / SGC;   // rows sr * TM * 16 .. + TM * 16
-    uint sc = sg % SGC;   // columns sc * TN * 16 .. + TN * 16
-    ACCM acc[TM][TN];
-    for (int i = 0; i < TM; i++) {
-        for (int j = 0; j < TN; j++) {
-            acc[i][j] = ACCM(0.0);
-        }
-    }
-    if (from < to) {
-        fetch(from);
-    }
-    for (uint t = from; t < to; t += BK) {
-#ifdef PACKED
-        if (stage) {
-            for (uint e = tid; e < (BK / 16) * BN; e += LOCAL) {
-                factorsB[e / BN][e % BN] = stagedFactors(t, e / BN, colBase + e % BN);
-            }
-            barrier();
-        }
-#endif
-        place(t);
-        if (t + BK < to) {
-            fetch(t + BK);
         }
         barrier();
         for (uint q = 0; q < BK; q += 16) {
