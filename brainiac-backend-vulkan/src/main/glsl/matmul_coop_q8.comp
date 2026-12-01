@@ -12,7 +12,8 @@
 // times the packed matrix's levels, which are small integers. Each group's integer sums are
 // scaled into float32 sums once the group is done: by the row's scale and the column's scale,
 // plus the column's offset times the sum of the row's levels. Groups are a multiple of BK
-// rows, and the pieces of k start at group boundaries.
+// rows, and the pieces of k start at group boundaries. The float sums are kept in each lane's
+// registers, not in float cooperative matrices: AMD's compiler crashes on the latter here.
 #ifndef BM
 #define BM 128
 #endif
@@ -55,10 +56,9 @@ shared uint tileB[BK * SBW];
 shared vec2 rowF[BM];      // the row's scale and sum of levels in the current group
 shared vec2 colF[BN];      // the column's scale and offset in the current group
 shared int sums[SGR * SGC * 256];     // one 16 x 16 piece per subgroup
-shared float scaled[SGR * SGC * 256];
+#define PER (256 / 32)   // a lane's share of a 16 x 16 piece, for subgroups of at least 32
 
 #define ACCI coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
-#define ACCM coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
 
 uint pack4(ivec4 l) {
     return uint(l.x & 0xFF) | (uint(l.y & 0xFF) << 8) | (uint(l.z & 0xFF) << 16) | (uint(l.w & 0xFF) << 24);
@@ -78,11 +78,13 @@ void main() {
     uint sr = sg / SGC;   // rows sr * TM * 16 .. + TM * 16
     uint sc = sg % SGC;   // columns sc * TN * 16 .. + TN * 16
     ACCI acc[TM][TN];
-    ACCM sum[TM][TN];
+    float sum[TM][TN][PER];
     for (int i = 0; i < TM; i++) {
         for (int j = 0; j < TN; j++) {
             acc[i][j] = ACCI(0);
-            sum[i][j] = ACCM(0.0);
+            for (int e = 0; e < PER; e++) {
+                sum[i][j][e] = 0.0;
+            }
         }
     }
     for (uint t = from; t < to; t += BK) {
@@ -149,52 +151,40 @@ void main() {
                     coopMatStore(acc[i][j], sums, sg * 256, 16, gl_CooperativeMatrixLayoutRowMajor);
                     subgroupMemoryBarrierShared();
                     subgroupBarrier();
-                    for (uint e = lane; e < 256; e += gl_SubgroupSize) {
+                    for (uint e = lane, x = 0; e < 256; e += gl_SubgroupSize, x++) {
                         vec2 rf = rowF[sr * TM * 16 + i * 16 + e / 16];
                         vec2 cf = colF[sc * TN * 16 + j * 16 + e % 16];
-                        scaled[sg * 256 + e] = rf.x * (cf.x * float(sums[sg * 256 + e]) + cf.y * rf.y);
+                        sum[i][j][x] += rf.x * (cf.x * float(sums[sg * 256 + e]) + cf.y * rf.y);
                     }
-                    subgroupMemoryBarrierShared();
                     subgroupBarrier();
-                    ACCM s;
-                    coopMatLoad(s, scaled, sg * 256, 16, gl_CooperativeMatrixLayoutRowMajor);
-                    sum[i][j] = sum[i][j] + s;
                     acc[i][j] = ACCI(0);
-                    subgroupBarrier();
                 }
             }
         }
 #endif
         barrier();
     }
-#ifdef NO_FLUSH
-    // (variant, for finding what a driver fails to compile: wrong sums) the integer sums as they are
-    for (uint i = 0; i < TM; i++) {
-        for (uint j = 0; j < TN; j++) {
-            sum[i][j] = ACCM(acc[i][j]);
-        }
-    }
-#endif
     uint zBase = piece * p.strideZ;
-    bool whole = rowBase + BM <= p.m && colBase + BN <= p.n;
     for (uint i = 0; i < TM; i++) {
         for (uint j = 0; j < TN; j++) {
             uint row0 = rowBase + sr * TM * 16 + i * 16;
             uint col0 = colBase + sc * TN * 16 + j * 16;
-            if (whole) {
-                coopMatStore(sum[i][j], p.z.v, zBase + row0 * p.n + col0, p.n, gl_CooperativeMatrixLayoutRowMajor);
-            } else {
-                coopMatStore(sum[i][j], scaled, sg * 256, 16, gl_CooperativeMatrixLayoutRowMajor);
-                subgroupMemoryBarrierShared();
-                subgroupBarrier();
-                for (uint e = lane; e < 256; e += gl_SubgroupSize) {
-                    uint row = row0 + e / 16;
-                    uint col = col0 + e % 16;
-                    if (row < p.m && col < p.n) {
-                        STORE(p.z, zBase + row * p.n + col, scaled[sg * 256 + e]);
-                    }
+#ifdef NO_FLUSH
+            // (variant, for finding what a driver fails to compile: wrong sums) the integer sums as they are
+            coopMatStore(acc[i][j], sums, sg * 256, 16, gl_CooperativeMatrixLayoutRowMajor);
+            subgroupMemoryBarrierShared();
+            subgroupBarrier();
+            for (uint e = lane, x = 0; e < 256; e += gl_SubgroupSize, x++) {
+                sum[i][j][x] = float(sums[sg * 256 + e]);
+            }
+            subgroupBarrier();
+#endif
+            for (uint e = lane, x = 0; e < 256; e += gl_SubgroupSize, x++) {
+                uint row = row0 + e / 16;
+                uint col = col0 + e % 16;
+                if (row < p.m && col < p.n) {
+                    STORE(p.z, zBase + row * p.n + col, sum[i][j][x]);
                 }
-                subgroupBarrier();
             }
         }
     }

@@ -2797,11 +2797,10 @@ public final class VulkanBackend implements Backend {
         }
     }
 
-    /**
-     * A float32 product with a packed matrix on 8-bit integer cooperative matrices
-     * (matmul_coop_q8.comp): the rows quantized to 8 bits per group of the matrix's scales
-     * first (quantize_act8.comp), as llama.cpp reads prompts. Twice the float16 matrices' rate.
-     */
+    // A float32 product with a packed matrix on 8-bit integer cooperative matrices
+    // (matmul_coop_q8.comp): the rows quantized to 8 bits per group of the matrix's scales
+    // first (quantize_act8.comp), as llama.cpp reads prompts. Twice the float16 matrices' rate.
+
     /**
      * Which build of matmul_coop_q8.comp runs, {@code -Dbrainiac.vulkan.q8Variant}: "" (words
      * of levels in shared memory), "b" (bytes), and with "n" the integer sums unscaled (wrong
