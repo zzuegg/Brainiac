@@ -1827,8 +1827,8 @@ public final class Qwen35 implements LanguageModel, SelfDrafting, AutoCloseable 
      * is shortening {@code length}.
      */
     private static final class KvOnDevice {
-        /** From how many positions a cache grows by an eighth instead of doubling. */
-        static final int GENTLE_FROM = 16384;
+        /** From how many positions a cache grows by an eighth instead of doubling ({@code -Dbrainiac.llm.gentleFrom}). */
+        static final int GENTLE_FROM = Integer.getInteger("brainiac.llm.gentleFrom", 16384);
 
         final KvSpec spec;
         Tensor keys;
