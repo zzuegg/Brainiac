@@ -166,9 +166,10 @@ final class VkContext {
     final boolean coopInt8;
     /**
      * Whether packed 8-bit integer dot products run (VK_KHR_shader_integer_dot_product), where
-     * the device says they are accelerated, for products of a few rows with 2-bit levels;
-     * {@code -Dbrainiac.vulkan.integerDot=false} turns their use off, {@code =force} uses them
-     * where they are only supported.
+     * the device says they are accelerated, for products of a few rows with 2-bit levels; only
+     * with {@code -Dbrainiac.vulkan.integerDot=true} ({@code =force}: where they are only
+     * supported): on a 9070 XT the products were 5-13% faster, but quantizing the rows for each
+     * product took more than that.
      */
     final boolean integerDot;
     private final int family;
@@ -396,7 +397,8 @@ final class VkContext {
             coopInt8 = coopMatrix && coopMatrixInt8(physical)
                     && Boolean.getBoolean("brainiac.vulkan.coopInt8");
             String dotSwitch = System.getProperty("brainiac.vulkan.integerDot", "");
-            integerDot = !"false".equals(dotSwitch) && integerDot(physical, "force".equals(dotSwitch));
+            integerDot = ("true".equals(dotSwitch) || "force".equals(dotSwitch))
+                    && integerDot(physical, "force".equals(dotSwitch));
             try (MemoryStack st = stackPush()) {
                 // chained by address: LWJGL's typed pNext setters insert a struct in front of
                 // the existing chain and would drop the links made before
