@@ -2831,7 +2831,7 @@ public final class VulkanBackend implements Backend {
     private static final boolean COOP_DIRECT_A = !"false".equals(System.getProperty("brainiac.vulkan.coopDirectA"));
     /** From how many rows products with rows read straight from memory take tiles of 256 rows
      * ({@code -Dbrainiac.vulkan.coopTallFrom}). */
-    private static final int COOP_TALL_FROM = Integer.getInteger("brainiac.vulkan.coopTallFrom", 1024);
+    private static final int COOP_TALL_FROM = Integer.getInteger("brainiac.vulkan.coopTallFrom", 2048);
     /** The tile shape of products with packed matrices on matrix cores, an index into the compiled ones
      * ({@code -Dbrainiac.vulkan.coopPackedShape}, see {@link Tuning#COOP_SHAPES}); by default the tuned one. */
     private static final Integer COOP_PACKED_SHAPE = Integer.getInteger("brainiac.vulkan.coopPackedShape");
@@ -2850,7 +2850,7 @@ public final class VulkanBackend implements Backend {
         // the rows rounded to float16 once instead of in every tile that reads them
         boolean halfRows = coop && single && COOP_HALF_ROWS;
         // many rows read straight from memory: tiles of 256 rows (on an RX 9070 XT 1.12 times as
-        // fast at 2048 rows; at 512, too few work groups)
+        // fast at 2048 rows; at 1024, 0.9 times: too few work groups)
         if (halfRows && COOP_DIRECT_A && COOP_PACKED_SHAPE == null && m >= COOP_TALL_FROM && m % 256 == 0
                 && k % 64 == 0 && (shape.suffix().isEmpty() || shape.suffix().equals("t44"))) {
             shape = Tuning.COOP_SHAPES.get(4);   // m256
