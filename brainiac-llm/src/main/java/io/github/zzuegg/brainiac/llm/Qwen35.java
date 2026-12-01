@@ -2106,6 +2106,23 @@ public final class Qwen35 implements LanguageModel, SelfDrafting, AutoCloseable 
 
         /** Gives back the device memory of this row's states: it is not used again. */
         void release() {
+            tensors().forEach(Tensor::release);
+            hidden.clear();
+            mtpHidden = null;
+            java.util.Arrays.fill(layers, null);
+        }
+
+        /** The bytes of this row's states on the device. */
+        long bytes() {
+            long bytes = 0;
+            for (Tensor t : tensors()) {
+                bytes += t.bytes();
+            }
+            return bytes;
+        }
+
+        /** This row's tensors on the device, each once. */
+        private java.util.Set<Tensor> tensors() {
             java.util.Set<Tensor> all = java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
             for (Object layer : layers) {
                 if (layer instanceof KvOnDevice k) {
@@ -2120,10 +2137,7 @@ public final class Qwen35 implements LanguageModel, SelfDrafting, AutoCloseable 
                 all.add(mtpHidden);
             }
             all.remove(null);
-            all.forEach(Tensor::release);
-            hidden.clear();
-            mtpHidden = null;
-            java.util.Arrays.fill(layers, null);
+            return all;
         }
 
         Row copy() {
@@ -2198,6 +2212,15 @@ public final class Qwen35 implements LanguageModel, SelfDrafting, AutoCloseable 
                     row.release();
                 }
             }
+        }
+
+        @Override
+        public long bytes() {
+            long bytes = 0;
+            for (Row row : rows) {
+                bytes += row.bytes();
+            }
+            return bytes;
         }
 
         @Override

@@ -146,5 +146,15 @@ public interface LanguageModel {
          */
         default void close() {
         }
+
+        /**
+         * The memory this state holds on its device (on a GPU, its key/value cache and
+         * recurrent states), or 0 when not known. By default 0.
+         *
+         * @return the bytes held
+         */
+        default long bytes() {
+            return 0;
+        }
     }
 }

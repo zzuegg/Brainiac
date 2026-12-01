@@ -74,8 +74,19 @@ public final class Generator {
      * @return this generator
      */
     public Generator cachePrefixes(int capacity) {
+        return cachePrefixes(capacity, Long.MAX_VALUE);
+    }
+
+    /**
+     * Like {@link #cachePrefixes(int)}, the states kept also bounded by their bytes.
+     *
+     * @param capacity the most prompt states kept; 0 turns the cache off and frees it
+     * @param maxBytes the most bytes of states kept
+     * @return this generator
+     */
+    public Generator cachePrefixes(int capacity, long maxBytes) {
         PrefixCache old = prefixes;
-        prefixes = capacity > 0 ? new PrefixCache(model, capacity) : null;
+        prefixes = capacity > 0 ? new PrefixCache(model, capacity, maxBytes) : null;
         if (old != null) {
             old.clear();
         }

@@ -42,7 +42,7 @@ import java.util.function.Function;
  * llmbench model.gguf context [--ctx 32768] [--chunk 2048] [--tg 32] [--kv8|--no-kv8] [--reserve n]
  * llmbench model.gguf bfcl --data bfcl-v3-dir [--categories simple,multiple,parallel,parallel_multiple]
  *                          [--limit n] [--max 512] [--think] [--mtp 1] [--show 3] [--out results.jsonl]
- *                          [--template chat.jinja]
+ *                          [--template chat.jinja] [--prefix-mb 2048]
  * llmbench model.gguf ifeval --data ifeval_input_data.jsonl [--limit n] [--max 1536] [--think] [--mtp 1]
  *                            [--show 3] [--out results.jsonl]
  * llmbench claude-opus-5-5 bfcl|ifeval --api anthropic [--effort low] [--parallel 8] (same options)
@@ -103,6 +103,13 @@ import java.util.function.Function;
  * the text in windows of {@code --ctx} tokens, each scoring the tokens in its second half.
  */
 public final class LlmBenchExample {
+
+    /**
+     * The most megabytes of conversation states a local model's prefix cache keeps ({@code
+     * --prefix-mb}): an agent's states fill a GPU's memory otherwise, and running at its limit
+     * slows every step.
+     */
+    private static long prefixMb = 2048;
 
     private LlmBenchExample() {
     }
@@ -171,6 +178,7 @@ public final class LlmBenchExample {
                 case "--show" -> show = Integer.parseInt(args[++i]);
                 case "--out" -> out = Path.of(args[++i]);
                 case "--template" -> template = Path.of(args[++i]);
+                case "--prefix-mb" -> prefixMb = Long.parseLong(args[++i]);
                 case "--kv8" -> kv8 = true;
                 case "--no-kv8" -> kv8 = false;
                 case "--reserve" -> reserve = Integer.parseInt(args[++i]);
@@ -655,7 +663,7 @@ public final class LlmBenchExample {
             this.mtp = mtp;
             if (mtp == 0) {
                 // an agent's next step repeats the whole conversation: read only what is new
-                generator.cachePrefixes(4);
+                generator.cachePrefixes(4, prefixMb << 20);
             }
         }
 
@@ -673,8 +681,8 @@ public final class LlmBenchExample {
             long reused = cache.reusedTokens();
             long read = cache.computedTokens();
             return super.rate() + String.format(Locale.ROOT, "; prompts: %d tokens taken from the cache, %d read (%.0f%%"
-                    + " reused); time in templates %.1f s, tokenizing %.1f s, caching the conversation %.1f s,"
-                    + " generating %.1f s", reused, read, 100.0 * reused / Math.max(1, reused + read), renderNanos / 1e9,
+                    + " reused), %d states of %d MB kept; time in templates %.1f s, tokenizing %.1f s, caching the conversation %.1f s,"
+                    + " generating %.1f s", reused, read, 100.0 * reused / Math.max(1, reused + read), cache.size(), cache.bytes() >> 20, renderNanos / 1e9,
                     encodeNanos / 1e9, cacheNanos / 1e9, generateNanos / 1e9);
         }
 

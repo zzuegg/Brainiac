@@ -15,8 +15,9 @@ import java.util.Objects;
  * examples or an earlier chat turn read only the part that is new. Cached states hang on the
  * nodes of a radix tree over token ids; a lookup walks the tree as far as the prompt matches,
  * copies a state from below that point and {@linkplain LanguageModel.State#truncate cuts} it
- * back to the match. At most {@code capacity} states are kept, the least recently used going
- * first.
+ * back to the match. At most {@code capacity} states are kept, and at most {@code maxBytes}
+ * of them as their states {@linkplain LanguageModel.State#bytes count} it, the least recently
+ * used going first.
  *
  * <p>It works with any {@link LanguageModel} whose states can be
  * {@linkplain LanguageModel.State#fork copied} and {@linkplain LanguageModel.State#truncate
@@ -51,6 +52,8 @@ public final class PrefixCache {
 
     private final LanguageModel model;
     private final int capacity;
+    private final long maxBytes;
+    private long bytes;
     private final Node root = new Node(new int[0]);
     private int entries;
     private long clock;
@@ -62,11 +65,30 @@ public final class PrefixCache {
      * @param capacity the most states kept
      */
     public PrefixCache(LanguageModel model, int capacity) {
+        this(model, capacity, Long.MAX_VALUE);
+    }
+
+    /**
+     * @param model the model
+     * @param capacity the most states kept
+     * @param maxBytes the most bytes of states kept: on a GPU, what the cache may take of the
+     *     device's memory beside the model and the states in use
+     */
+    public PrefixCache(LanguageModel model, int capacity, long maxBytes) {
         if (capacity < 1) {
             throw new IllegalArgumentException("capacity must be positive, got " + capacity);
         }
+        if (maxBytes < 1) {
+            throw new IllegalArgumentException("maxBytes must be positive, got " + maxBytes);
+        }
         this.model = Objects.requireNonNull(model, "model");
         this.capacity = capacity;
+        this.maxBytes = maxBytes;
+    }
+
+    /** @return the bytes of the states held */
+    public synchronized long bytes() {
+        return bytes;
     }
 
     /** @return the states held */
@@ -173,13 +195,15 @@ public final class PrefixCache {
             i += common;
         }
         if (node.state != null) {
+            bytes -= node.state.bytes();
             node.state.close();
             entries--;
         }
         node.state = state.fork();
         node.used = ++clock;
         entries++;
-        while (entries > capacity) {
+        bytes += node.state.bytes();
+        while (entries > capacity || entries > 0 && bytes > maxBytes) {
             evictOldest();
         }
     }
@@ -260,6 +284,7 @@ public final class PrefixCache {
             n.children.values().forEach(todo::push);
         }
         if (oldest != null) {
+            bytes -= oldest.state.bytes();
             oldest.state.close();
             oldest.state = null;
             entries--;
@@ -280,11 +305,12 @@ public final class PrefixCache {
         }
         root.children.clear();
         entries = 0;
+        bytes = 0;
     }
 
     @Override
     public synchronized String toString() {
-        return "PrefixCache[" + entries + "/" + capacity + " states, " + reusedTokens + " reused, " + computedTokens
+        return "PrefixCache[" + entries + "/" + capacity + " states, " + (bytes >> 20) + " MB, " + reusedTokens + " reused, " + computedTokens
                 + " computed]";
     }
 }
