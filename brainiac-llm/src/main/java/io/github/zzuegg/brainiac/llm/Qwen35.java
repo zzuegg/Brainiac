@@ -47,9 +47,17 @@ public final class Qwen35 implements LanguageModel, SelfDrafting, AutoCloseable 
     /**
      * Prompt tokens per product, {@code -Dbrainiac.llm.chunk}: each weight is decoded once per
      * chunk, and up to {@code brainiac.cpu.blockRows} rows stay on the CPU's in-place block
-     * kernels.
+     * kernels. Also the most tokens per pass that keeps the logits of every token ({@link #nextAll}).
      */
     private static final int CHUNK = Integer.getInteger("brainiac.llm.chunk", 512);
+
+    /**
+     * Prompt tokens per pass on a GPU, {@code -Dbrainiac.llm.deviceChunk}: products of more rows
+     * fill its last wave of work groups better (2048 read a 27B model's prompt 6% faster than
+     * 512 on an RX 9070 XT, for about 730 MB more at the peak).
+     */
+    private static final int DEVICE_CHUNK = Integer.getInteger("brainiac.llm.deviceChunk",
+            Integer.getInteger("brainiac.llm.chunk", 2048));
 
     /**
      * The hyperparameters, from the file's {@code qwen35.*} or {@code qwen35moe.*} keys;
@@ -299,8 +307,9 @@ public final class Qwen35 implements LanguageModel, SelfDrafting, AutoCloseable 
             }
             Row row = cache.rows[b];
             float[] last = null;
-            for (int from = 0; from < real.size(); from += CHUNK) {
-                int[] ids = real.subList(from, Math.min(real.size(), from + CHUNK)).stream().mapToInt(Integer::intValue)
+            int chunk = device.equals(Device.cpu()) ? CHUNK : DEVICE_CHUNK;
+            for (int from = 0; from < real.size(); from += chunk) {
+                int[] ids = real.subList(from, Math.min(real.size(), from + chunk)).stream().mapToInt(Integer::intValue)
                         .toArray();
                 last = forward(row, ids);
             }

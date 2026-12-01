@@ -2794,10 +2794,11 @@ public final class VulkanBackend implements Backend {
             !"false".equalsIgnoreCase(System.getProperty("brainiac.vulkan.coopFloat32"));
     /**
      * Whether such products round the rows to float16 once, before the product, instead of in
-     * every tile ({@code -Dbrainiac.vulkan.coopHalfRows=true}; values past float16's range
-     * then become infinite instead of its largest value).
+     * every tile ({@code -Dbrainiac.vulkan.coopHalfRows=false}: in every tile; values past
+     * float16's range become infinite instead of its largest value). 1-3% faster prompts on an
+     * RX 9070 XT, the same perplexity.
      */
-    private static final boolean COOP_HALF_ROWS = Boolean.getBoolean("brainiac.vulkan.coopHalfRows");
+    private static final boolean COOP_HALF_ROWS = !"false".equals(System.getProperty("brainiac.vulkan.coopHalfRows"));
     /** The tile shape of products with packed matrices on matrix cores, an index into the compiled ones
      * ({@code -Dbrainiac.vulkan.coopPackedShape}, see {@link Tuning#COOP_SHAPES}); by default the tuned one. */
     private static final Integer COOP_PACKED_SHAPE = Integer.getInteger("brainiac.vulkan.coopPackedShape");
