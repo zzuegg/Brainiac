@@ -157,8 +157,8 @@ final class VkContext {
     final boolean coopMatrix;
     /**
      * Whether 16 x 16 x 16 8-bit integer cooperative matrices with 32-bit sums run too (with
-     * shaderInt8), for packed products over many rows; {@code -Dbrainiac.vulkan.coopInt8=false}
-     * turns their use off.
+     * shaderInt8), for packed products over many rows; only with {@code -Dbrainiac.vulkan.coopInt8=true}:
+     * on a 9070 XT their per-group scaling made prompts 39% slower than float16 matrices.
      */
     final boolean coopInt8;
     private final int family;
@@ -384,7 +384,7 @@ final class VkContext {
             int16 = chosen.int16;
             coopMatrix = chosen.coopMatrix;
             coopInt8 = coopMatrix && coopMatrixInt8(physical)
-                    && !"false".equals(System.getProperty("brainiac.vulkan.coopInt8"));
+                    && Boolean.getBoolean("brainiac.vulkan.coopInt8");
             try (MemoryStack st = stackPush()) {
                 // chained by address: LWJGL's typed pNext setters insert a struct in front of
                 // the existing chain and would drop the links made before

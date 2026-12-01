@@ -13,7 +13,9 @@
 // scaled into float32 sums once the group is done: by the row's scale and the column's scale,
 // plus the column's offset times the sum of the row's levels. Groups are a multiple of BK
 // rows, and the pieces of k start at group boundaries. The float sums are kept in each lane's
-// registers, not in float cooperative matrices: AMD's compiler crashes on the latter here.
+// registers, not in float cooperative matrices, and the integer sums are never reset: each
+// group adds the difference since the last (AMD's compiler crashes on either). The integer sums
+// cannot overflow: |levels| <= 127 * 2 over k <= 17408 stays near 4.4 million.
 #ifndef BM
 #define BM 128
 #endif
@@ -79,11 +81,13 @@ void main() {
     uint sc = sg % SGC;   // columns sc * TN * 16 .. + TN * 16
     ACCI acc[TM][TN];
     float sum[TM][TN][PER];
+    int prev[TM][TN][PER];   // the integer sums at the last group's end
     for (int i = 0; i < TM; i++) {
         for (int j = 0; j < TN; j++) {
             acc[i][j] = ACCI(0);
             for (int e = 0; e < PER; e++) {
                 sum[i][j][e] = 0.0;
+                prev[i][j][e] = 0;
             }
         }
     }
@@ -154,10 +158,11 @@ void main() {
                     for (uint e = lane, x = 0; e < 256; e += gl_SubgroupSize, x++) {
                         vec2 rf = rowF[sr * TM * 16 + i * 16 + e / 16];
                         vec2 cf = colF[sc * TN * 16 + j * 16 + e % 16];
-                        sum[i][j][x] += rf.x * (cf.x * float(sums[sg * 256 + e]) + cf.y * rf.y);
+                        int now = sums[sg * 256 + e];
+                        sum[i][j][x] += rf.x * (cf.x * float(now - prev[i][j][x]) + cf.y * rf.y);
+                        prev[i][j][x] = now;
                     }
                     subgroupBarrier();
-                    acc[i][j] = ACCI(0);
                 }
             }
         }
