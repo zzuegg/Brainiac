@@ -139,19 +139,19 @@ void main() {
     }
     barrier();
     float ninf = uintBitsToFloat(0xff800000u);
+    ACCM zero = ACCM(0.0);
     for (uint c = 0; c < last; c += BC) {
         stage(p.k, p.ks, base, c, last);
         barrier();
         // this subgroup's 16 x BC scores: queries times the keys, read as columns
+        // (started from zero by the first product, not set to zero in the loop: AMD's compiler
+        // crashes on accumulators set inside a loop)
         ACCM s[BC / 16];
-        for (uint j = 0; j < BC / 16; j++) {
-            s[j] = ACCM(0.0);
-        }
         for (uint t = 0; t < DT; t++) {
             for (uint j = 0; j < BC / 16; j++) {
                 MB kb;
                 coopMatLoad(kb, buf, KV_AT + (j * 16) * (D / 2) + t * 8, D / 2, gl_CooperativeMatrixLayoutColumnMajor);
-                s[j] = coopMatMulAdd(qa[t], kb, s[j]);
+                s[j] = coopMatMulAdd(qa[t], kb, t == 0 ? zero : s[j]);
             }
         }
         for (uint j = 0; j < BC / 16; j++) {
