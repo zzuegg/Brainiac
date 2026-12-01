@@ -14,6 +14,7 @@ import java.nio.ByteOrder;
 import java.nio.file.Files;
 import java.util.Arrays;
 
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
@@ -265,6 +266,26 @@ class Qwen35Test {
             assertEquals(4, c.valueHeads());
             assertEquals(file.startsWith("qwen35moe") ? 8 : 0, c.experts());
             assertEquals(file.startsWith("qwen35moe") ? 2 : 0, c.expertsUsed());
+        }
+    }
+
+    @Test
+    void stepsAfterALongPassContinueItsStates() throws IOException {
+        // a pass over more than COMPACT_AFTER tokens moves its delta nets' states into buffers of their own
+        try (Qwen35 model = full(Qwen35.load(resource("qwen35/model.gguf"), DEVICE, true))) {
+            int v = model.vocabSize();
+            int[] tokens = new int[48];
+            for (int t = 0; t < tokens.length; t++) {
+                tokens[t] = (t * 37 + 11) % v;
+            }
+            float[] all = model.nextAll(model.newState(1), new int[][] {tokens}).toArray();
+            LanguageModel.State state = model.newState(1);
+            model.next(state, new int[][] {Arrays.copyOf(tokens, 40)}, null);
+            for (int t = 40; t < tokens.length; t++) {
+                float[] next = model.next(state, new int[][] {{tokens[t]}}, null).toArray();
+                assertArrayEquals(Arrays.copyOfRange(all, t * v, (t + 1) * v), next, 1e-3f, "token " + t);
+            }
+            state.close();
         }
     }
 }

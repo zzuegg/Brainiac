@@ -397,8 +397,13 @@ public final class Qwen35 implements LanguageModel, SelfDrafting, AutoCloseable 
                     ? first[0].rotation().fused(1, x, null, w.attnNorm(), d, c.eps())
                     : rmsNorm(x, w.attnNorm(), c.eps()));
             Tensor y;
+            RecurrentOnDevice compact = null;
             if (b.delta() != null) {
-                y = b.delta().forward(h, n, row.deltaOnDevice(i, c, device), w, c, keep, dead);
+                RecurrentOnDevice r = row.deltaOnDevice(i, c, device);
+                y = b.delta().forward(h, n, r, w, c, keep, dead);
+                if (!keep && n > COMPACT_AFTER) {
+                    compact = r;
+                }
             } else {
                 if (rope == null) {
                     rope = rope(row.position, n, c, device);
@@ -426,6 +431,9 @@ public final class Qwen35 implements LanguageModel, SelfDrafting, AutoCloseable 
             dead.add(x);
             x = x.add(down);
             Tensor.evaluate(List.of(x));   // nothing deferred still reads what is released
+            if (compact != null) {
+                compact.compact(dead);
+            }
             Tensor.release(dead, List.of(x));
             dead.clear();
         }
@@ -479,6 +487,13 @@ public final class Qwen35 implements LanguageModel, SelfDrafting, AutoCloseable 
     }
 
     /** {@code t}, noted as released after the block. */
+    /**
+     * Passes over more tokens than this leave their delta nets' states in buffers of their own
+     * (see {@link RecurrentOnDevice#compact}): reading a long prompt kept every token's
+     * convolution outputs and reads alive with them, 2 GB at an agent step's peak.
+     */
+    private static final int COMPACT_AFTER = 16;
+
     private static Tensor dead(List<Tensor> dead, Tensor t) {
         dead.add(t);
         return t;
@@ -1969,6 +1984,30 @@ public final class Qwen35 implements LanguageModel, SelfDrafting, AutoCloseable 
             ssmAt = 0;
             written.add(conv);
             written.add(ssm);
+        }
+
+        /**
+         * Moves the states into buffers of their own and gives the pass's (in {@code dead}): those
+         * also hold every token's convolution output and read, which for a long prompt is tens of
+         * megabytes a layer, kept until the next pass.
+         */
+        void compact(List<Tensor> dead) {
+            Tensor c = conv.size() == (long) (kernel - 1) * cd ? null : conv.slice(0, 0, (kernel - 1) * cd);
+            Tensor s = ssm.size() == states ? null : ssm.slice(0, ssmAt, ssmAt + states);
+            if (c != null) {
+                Tensor own = c.copy();
+                dead.add(c);
+                dead.add(conv);
+                conv = own;
+            }
+            if (s != null) {
+                Tensor own = s.copy();
+                dead.add(s);
+                dead.add(ssm);
+                ssm = own;
+                ssmAt = 0;
+            }
+            Tensor.evaluate(List.of(conv, ssm));   // before the buffers they come from are released
         }
 
         void tensors(java.util.Set<Tensor> into) {
