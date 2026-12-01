@@ -2825,6 +2825,9 @@ public final class VulkanBackend implements Backend {
      * RX 9070 XT, the same perplexity.
      */
     private static final boolean COOP_HALF_ROWS = !"false".equals(System.getProperty("brainiac.vulkan.coopHalfRows"));
+    /** Whether float16 rows of whole tiles are read by the cooperative loads straight from memory
+     * instead of staged in shared memory ({@code -Dbrainiac.vulkan.coopDirectA=true}). */
+    private static final boolean COOP_DIRECT_A = Boolean.getBoolean("brainiac.vulkan.coopDirectA");
     /** The tile shape of products with packed matrices on matrix cores, an index into the compiled ones
      * ({@code -Dbrainiac.vulkan.coopPackedShape}, see {@link Tuning#COOP_SHAPES}); by default the tuned one. */
     private static final Integer COOP_PACKED_SHAPE = Integer.getInteger("brainiac.vulkan.coopPackedShape");
@@ -2860,7 +2863,9 @@ public final class VulkanBackend implements Backend {
         p.push(push);
         push.putLong(target.address()).putInt(m).putInt(k).putInt(n).putInt((int) mn).putInt(splits).putInt(chunk)
                 .putInt(p.group()).putInt(p.layout()).putInt(p.perSuper()).putFloat(p.shift());
-        String name = coop ? "matmul_coop_packed" + (halfRows ? "h" : "") + shape.suffix()
+        // whole tiles of rows: read by the cooperative loads straight from memory
+        boolean direct = halfRows && COOP_DIRECT_A && splits == 1 && m % tileM == 0 && k % 64 == 0;
+        String name = coop ? "matmul_coop_packed" + (halfRows ? direct ? "hd" : "h" : "") + shape.suffix()
                 : tileM == 64 ? "matmul64p" : "matmul32p";
         vk.dispatch(shader(name, z.dtype), ceil(n, tileN), ceil(m, tileM), splits, target.slot(), p.reads(rows));
         done(rows, x);

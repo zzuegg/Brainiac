@@ -103,7 +103,9 @@ abstract class CompileShaders @Inject constructor(private val exec: ExecOperatio
                     "v" to listOf("-DVEC"), "t44v" to listOf("-DSGR=2", "-DSGC=4", "-DVEC"), "k64v" to listOf("-DBK=64", "-DVEC"))
                 .flatMap { (v, d) -> listOf("matmul_coop$v" to d, "matmul_coop_packed$v" to d + "-DPACKED",
                         // float32 products whose rows were rounded to float16 once beforehand
-                        "matmul_coop_packedh$v" to d + "-DPACKED" + "-DA_HALF") },
+                        "matmul_coop_packedh$v" to d + "-DPACKED" + "-DA_HALF",
+                        // and with those rows read straight from memory (no shared tile of them)
+                        "matmul_coop_packedhd$v" to d + "-DPACKED" + "-DA_HALF" + "-DA_DIRECT") },
             // the integer product, and variants for finding what a driver fails to compile
             "matmul_coop_q8" to listOf("matmul_coop_q8" to emptyList(), "matmul_coop_q8b" to listOf("-DBYTES"),
                     "matmul_coop_q8n" to listOf("-DNO_FLUSH"), "matmul_coop_q8bn" to listOf("-DBYTES", "-DNO_FLUSH")),

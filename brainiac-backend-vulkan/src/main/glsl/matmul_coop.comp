@@ -66,13 +66,23 @@ layout(buffer_reference, std430, buffer_reference_align = 8) restrict readonly b
 #define HALF4(x) (x)
 #define HALF(x) (x)
 #endif
+// A_DIRECT (with A_HALF): a's pieces load straight from memory, not staged in shared memory
+// (half the shared memory, so more work groups per core); only for whole tiles: m a multiple
+// of BM, k of BK, one piece of k
+#if defined(A_DIRECT) && !defined(A_HALF)
+#error A_DIRECT needs A_HALF
+#endif
 #ifdef VEC
 // staged four values at a time: one 8-byte store each instead of four 2-byte ones
+#ifndef A_DIRECT
 shared f16vec4 tileA[BM * SA / 4];
+#endif
 shared f16vec4 tileB[BK * SB / 4];
 #define V 4
 #else
+#ifndef A_DIRECT
 shared float16_t tileA[BM * SA];
+#endif
 shared float16_t tileB[BK * SB];
 #define V 1
 #endif
@@ -116,6 +126,7 @@ void main() {
         }
 #endif
         // a: BM x BK as runs of 4 along k, b: BK x BN as runs of 4 along n
+#ifndef A_DIRECT
         for (uint r4 = tid; r4 < BM * BK / 4; r4 += LOCAL) {
             uint row = r4 / (BK / 4);
             uint c = (r4 % (BK / 4)) * 4;
@@ -147,6 +158,7 @@ void main() {
             }
 #endif
         }
+#endif
         for (uint r4 = tid; r4 < BK * BN / 4; r4 += LOCAL) {
             uint br = r4 / (BN / 4);
             uint bc = (r4 % (BN / 4)) * 4;
@@ -185,7 +197,12 @@ void main() {
         for (uint q = 0; q < BK; q += 16) {
             coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> ma[TM];
             for (uint i = 0; i < TM; i++) {
+#ifdef A_DIRECT
+                coopMatLoad(ma[i], InH(uint64_t(p.a)).v, aBase + (rowBase + sr * TM * 16 + i * 16) * p.k + t + q, p.k,
+                        gl_CooperativeMatrixLayoutRowMajor);
+#else
                 coopMatLoad(ma[i], tileA, ((sr * TM * 16 + i * 16) * SA + q) / V, SA / V, gl_CooperativeMatrixLayoutRowMajor);
+#endif
             }
             for (uint j = 0; j < TN; j++) {
                 coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> mb;
