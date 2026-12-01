@@ -1871,6 +1871,23 @@ public final class VulkanBackend implements Backend {
         if (bias != null) {
             eager(vs(bias));
         }
+        int group = shape[1] / shape[2];
+        if (bias == null && COOP_ATTENTION && vk.coopMatrix && z.dtype == DType.FLOAT32 && shape[5] == 256
+                && shape[6] == 256 && (long) group * shape[3] >= COOP_ATTENTION_ROWS) {
+            // prompts: flash attention on float16 cooperative matrices
+            int tiles = ceil((long) group * shape[3], 64);
+            long groups = (long) shape[0] * shape[2] * tiles;
+            int prefix = prefixMode(shape, null);
+            vk.push().putLong(xq.address()).putLong(qk.levels().address()).putLong(qk.scales().address())
+                    .putLong(qv.levels().address()).putLong(qv.scales().address()).putLong(z.address())
+                    .putLong(l.address()).putInt(shape[1]).putInt(shape[2]).putInt(shape[3]).putInt(shape[4])
+                    .putInt(prefix > 0 ? prefix : shape[4]).putFloat(scale).putInt(causal ? 1 : 0).putInt(tiles)
+                    .putInt(Math.toIntExact(groups));
+            vk.dispatch(shader("attention_coop_q8", DType.FLOAT32), groups, new VkContext.Slot[] {z.slot(), l.slot()},
+                    xq.slot(), qk.levels().slot(), qk.scales().slot(), qv.levels().slot(), qv.scales().slot());
+            done(xq, vs(q));
+            return;
+        }
         if (bias == null && TILED_ATTENTION) {
             var push = vk.push().putLong(xq.address()).putLong(qk.levels().address()).putLong(qk.scales().address())
                     .putLong(qv.levels().address()).putLong(qv.scales().address());
@@ -1896,6 +1913,15 @@ public final class VulkanBackend implements Backend {
         }
         done(xq, vs(q));
     }
+
+    /**
+     * Whether attention with 8-bit keys and values runs on cooperative matrices from {@code
+     * -Dbrainiac.vulkan.coopAttentionRows} query rows of a key head on (attention_coop_q8.comp:
+     * flash attention for prompts; {@code -Dbrainiac.vulkan.coopAttention=false}: never). The
+     * scalar tiles read a 27B model's prompt at 67 tokens a second at 128K positions.
+     */
+    private static final boolean COOP_ATTENTION = !"false".equals(System.getProperty("brainiac.vulkan.coopAttention"));
+    private static final int COOP_ATTENTION_ROWS = Integer.getInteger("brainiac.vulkan.coopAttentionRows", 64);
 
     /**
      * Whether attention without a bias runs tiled (attention_tile.comp: each block of keys and

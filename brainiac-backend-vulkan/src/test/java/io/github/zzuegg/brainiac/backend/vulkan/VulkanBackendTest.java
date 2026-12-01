@@ -731,7 +731,8 @@ class VulkanBackendTest {
     /** Attention over the filled front of a longer cache, plain and 8-bit, as over that front alone. */
     @ParameterizedTest
     @org.junit.jupiter.params.provider.CsvSource({"24, 4, 1, 70, 256", "24, 4, 3, 300, 256", "4, 2, 2, 5, 16",
-        "2, 1, 1, 1000, 8", "24, 4, 1, 5000, 256", "12, 2, 45, 333, 100", "3, 3, 20, 20, 64"})
+        "2, 1, 1, 1000, 8", "24, 4, 1, 5000, 256", "12, 2, 45, 333, 100", "3, 3, 20, 20, 64", "24, 4, 16, 300, 256",
+        "24, 4, 45, 1000, 256", "24, 4, 70, 70, 256"})
     void attentionReadsTheFrontOfACache(int h, int kvh, int tq, int keys, int d) {
         int rows = keys + 37;
         Tensor q = random(61, 1, h, tq, d);
@@ -754,7 +755,9 @@ class VulkanBackendTest {
         Tensor vq = Tensor.quantizedRows(v.shape(), DType.FLOAT32, gpu);
         kq.write(2, 0, kg);
         vq.write(2, 0, vg);
-        assertArrayEquals(eight, Tensor.attention(qg, kq, vq, scale, true, keys)[0].toArray(), 1e-3f, "8-bit");
+        // from 64 query rows of a key head with heads of 256, on float16 cooperative matrices where the device has them
+        float tolerance = d == 256 && h / kvh * tq >= 64 ? 4e-3f : 1e-3f;
+        assertArrayEquals(eight, Tensor.attention(qg, kq, vq, scale, true, keys)[0].toArray(), tolerance, "8-bit");
     }
 
     /** One kernel for RMSNorm, against the operations Llama builds it from; the input a pending sum. */

@@ -1273,7 +1273,7 @@ final class VkContext {
         } catch (IOException e) {
             throw new UncheckedIOException(e);
         }
-        long p2 = createPipeline(code, name.startsWith("matmul_coop"));
+        long p2 = createPipeline(code, name.startsWith("matmul_coop") || name.startsWith("attention_coop"));
         pipelines.put(name, p2);
         return p2;
     }
