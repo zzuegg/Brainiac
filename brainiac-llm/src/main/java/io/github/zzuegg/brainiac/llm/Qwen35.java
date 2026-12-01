@@ -486,7 +486,6 @@ public final class Qwen35 implements LanguageModel, SelfDrafting, AutoCloseable 
         return x.div(x.square().mean(-1, true).add(eps).sqrt()).mul(w);
     }
 
-    /** {@code t}, noted as released after the block. */
     /**
      * Passes over more tokens than this leave their delta nets' states in buffers of their own
      * (see {@link RecurrentOnDevice#compact}): reading a long prompt kept every token's
@@ -494,6 +493,7 @@ public final class Qwen35 implements LanguageModel, SelfDrafting, AutoCloseable 
      */
     private static final int COMPACT_AFTER = 16;
 
+    /** {@code t}, noted as released after the block. */
     private static Tensor dead(List<Tensor> dead, Tensor t) {
         dead.add(t);
         return t;

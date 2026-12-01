@@ -560,18 +560,6 @@ public interface Backend {
     }
 
     /**
-     * Quantizes rows into storage from {@link #allocateQuantizedRows}: for each of
-     * {@code outer} blocks of {@code blockRows} rows there, rows {@code [o * sourceRows,
-     * (o + 1) * sourceRows)} of {@code values} go to rows {@code start ..} of block {@code o}.
-     *
-     * @param target the quantized rows
-     * @param values the source rows, of any type
-     * @param outer the blocks
-     * @param blockRows rows per block in {@code target}
-     * @param sourceRows rows per block in {@code values}
-     * @param start the first row written in each block
-     */
-    /**
      * Copies the first {@code rows} rows of each of {@code outer} blocks from one row-quantized
      * storage to another of the same columns, as they are: no unpacking and quantizing again.
      *
@@ -588,6 +576,18 @@ public interface Backend {
         return false;
     }
 
+    /**
+     * Quantizes rows into storage from {@link #allocateQuantizedRows}: for each of
+     * {@code outer} blocks of {@code blockRows} rows there, rows {@code [o * sourceRows,
+     * (o + 1) * sourceRows)} of {@code values} go to rows {@code start ..} of block {@code o}.
+     *
+     * @param target the quantized rows
+     * @param values the source rows, of any type
+     * @param outer the blocks
+     * @param blockRows rows per block in {@code target}
+     * @param sourceRows rows per block in {@code values}
+     * @param start the first row written in each block
+     */
     default void writeQuantizedRows(RowQuantizedStorage target, Storage values, long outer, int blockRows,
             int sourceRows, int start) {
         if (!(target instanceof QuantizedRows rows)) {
