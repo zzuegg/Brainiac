@@ -104,6 +104,9 @@ abstract class CompileShaders @Inject constructor(private val exec: ExecOperatio
                 .flatMap { (v, d) -> listOf("matmul_coop$v" to d, "matmul_coop_packed$v" to d + "-DPACKED",
                         // float32 products whose rows were rounded to float16 once beforehand
                         "matmul_coop_packedh$v" to d + "-DPACKED" + "-DA_HALF") },
+            // the integer product, and variants for finding what a driver fails to compile
+            "matmul_coop_q8" to listOf("matmul_coop_q8" to emptyList(), "matmul_coop_q8b" to listOf("-DBYTES"),
+                    "matmul_coop_q8n" to listOf("-DNO_FLUSH"), "matmul_coop_q8bn" to listOf("-DBYTES", "-DNO_FLUSH")),
             "matmul_packed" to listOf(1, 2, 4, 8).map { "matmul_packed$it" to listOf("-DROWS=$it") },
             "matmul_packed_wide" to listOf("matmul_packed_wide" to emptyList(),
                     "matmul_packed_wide4" to listOf("-DROWS=4")),

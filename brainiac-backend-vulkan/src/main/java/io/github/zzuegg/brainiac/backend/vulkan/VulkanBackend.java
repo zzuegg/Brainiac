@@ -2802,6 +2802,13 @@ public final class VulkanBackend implements Backend {
      * (matmul_coop_q8.comp): the rows quantized to 8 bits per group of the matrix's scales
      * first (quantize_act8.comp), as llama.cpp reads prompts. Twice the float16 matrices' rate.
      */
+    /**
+     * Which build of matmul_coop_q8.comp runs, {@code -Dbrainiac.vulkan.q8Variant}: "" (words
+     * of levels in shared memory), "b" (bytes), and with "n" the integer sums unscaled (wrong
+     * results; for finding what a driver fails to compile).
+     */
+    private static final String Q8_VARIANT = System.getProperty("brainiac.vulkan.q8Variant", "");
+
     private void matmulPackedInt8(VkStorage x, Packed p, int m, int k, int n, VkStorage z) {
         int group = p.group();
         long work = (long) m * (k / group);
@@ -2828,7 +2835,8 @@ public final class VulkanBackend implements Backend {
         push.putLong(target.address()).putInt(m).putInt(k).putInt(n).putInt((int) mn).putInt(splits).putInt(chunk)
                 .putInt(group).putInt(p.layout()).putInt(p.perSuper()).putFloat(p.shift());
         VkContext.Slot[] reads = p.reads(levels, factors);
-        vk.dispatch(shader("matmul_coop_q8", DType.FLOAT32), ceil(n, tile), ceil(m, tile), splits, target.slot(), reads);
+        vk.dispatch(shader("matmul_coop_q8" + Q8_VARIANT, DType.FLOAT32), ceil(n, tile), ceil(m, tile), splits,
+                target.slot(), reads);
         levels.release();
         factors.release();
         if (splits > 1) {
