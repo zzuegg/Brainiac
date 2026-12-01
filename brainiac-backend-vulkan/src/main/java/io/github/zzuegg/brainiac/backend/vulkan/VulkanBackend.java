@@ -2829,6 +2829,9 @@ public final class VulkanBackend implements Backend {
      * instead of staged in shared memory ({@code -Dbrainiac.vulkan.coopDirectA=false}: staged). On
      * an RX 9070 XT the halved shared memory makes prompts' products 1.43 times as fast. */
     private static final boolean COOP_DIRECT_A = !"false".equals(System.getProperty("brainiac.vulkan.coopDirectA"));
+    /** From how many rows products with rows read straight from memory take tiles of 256 rows
+     * ({@code -Dbrainiac.vulkan.coopTallFrom}). */
+    private static final int COOP_TALL_FROM = Integer.getInteger("brainiac.vulkan.coopTallFrom", 1024);
     /** The tile shape of products with packed matrices on matrix cores, an index into the compiled ones
      * ({@code -Dbrainiac.vulkan.coopPackedShape}, see {@link Tuning#COOP_SHAPES}); by default the tuned one. */
     private static final Integer COOP_PACKED_SHAPE = Integer.getInteger("brainiac.vulkan.coopPackedShape");
@@ -2846,6 +2849,12 @@ public final class VulkanBackend implements Backend {
                 : COOP_PACKED_SHAPE != null ? Tuning.COOP_SHAPES.get(COOP_PACKED_SHAPE) : coopShape();
         // the rows rounded to float16 once instead of in every tile that reads them
         boolean halfRows = coop && single && COOP_HALF_ROWS;
+        // many rows read straight from memory: tiles of 256 rows (on an RX 9070 XT 1.12 times as
+        // fast at 2048 rows; at 512, too few work groups)
+        if (halfRows && COOP_DIRECT_A && COOP_PACKED_SHAPE == null && m >= COOP_TALL_FROM && m % 256 == 0
+                && k % 64 == 0 && (shape.suffix().isEmpty() || shape.suffix().equals("t44"))) {
+            shape = Tuning.COOP_SHAPES.get(4);   // m256
+        }
         VkStorage rows = halfRows ? as(x, DType.FLOAT16) : x;
         int tileM = coop ? shape.rows() : (long) ceil(m, 64) * ceil(n, 64) >= bigTiles() ? 64 : 32;
         int tileN = coop ? shape.cols() : tileM;
