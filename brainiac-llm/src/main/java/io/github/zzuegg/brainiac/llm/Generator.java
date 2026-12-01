@@ -1266,14 +1266,14 @@ public final class Generator {
             int[] pairs = new int[prompt.length];
             System.arraycopy(prompt, 1, pairs, 0, prompt.length - 1);
             pairs[prompt.length - 1] = token;
-            float[] q = done ? null : self.draftStart(state, pairs);
+            int guess = done ? -1 : self.draftStartBest(state, pairs);
             while (!done) {
                 int[] read = new int[1 + lookahead];
                 read[0] = token;
                 for (int i = 0; i < lookahead; i++) {
-                    read[1 + i] = argmax(q);
+                    read[1 + i] = guess;
                     if (i + 1 < lookahead) {
-                        q = self.draftNext(state, read[1 + i]);
+                        guess = self.draftNextBest(state, read[1 + i]);
                     }
                 }
                 self.draftRewind(state);
@@ -1305,7 +1305,7 @@ public final class Generator {
                 state = state.truncate(base + 1 + keep);
                 int[] next = Arrays.copyOfRange(read, 1, 2 + keep);
                 next[keep] = extra;
-                q = self.draftStart(state, next);
+                guess = self.draftStartBest(state, next);
                 token = extra;
             }
         } else if (options.maxNewTokens() > 0) {

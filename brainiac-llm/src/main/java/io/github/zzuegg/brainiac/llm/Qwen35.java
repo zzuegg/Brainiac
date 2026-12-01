@@ -528,6 +528,15 @@ public final class Qwen35 implements LanguageModel, SelfDrafting, AutoCloseable 
 
     @Override
     public float[] draftStart(State state, int[] tokens) {
+        return draftStart(state, tokens, false);
+    }
+
+    @Override
+    public int draftStartBest(State state, int[] tokens) {
+        return (int) draftStart(state, tokens, true)[0];
+    }
+
+    private float[] draftStart(State state, int[] tokens, boolean best) {
         Row row = draftRow(state);
         if (row.hidden.isEmpty()) {
             throw new IllegalStateException("the model computed no state since the last draft");
@@ -539,7 +548,7 @@ public final class Qwen35 implements LanguageModel, SelfDrafting, AutoCloseable 
         }
         row.mtpCache.cut(row.mtpLength);
         int at = row.hiddenStart;
-        float[] logits = mtp.forward(this, row, h, tokens, at);
+        float[] logits = mtp.forward(this, row, h, tokens, at, best);
         if (row.hidden.size() > 1) {
             h.release();
         }
@@ -554,8 +563,17 @@ public final class Qwen35 implements LanguageModel, SelfDrafting, AutoCloseable 
 
     @Override
     public float[] draftNext(State state, int token) {
+        return draftNext(state, token, false);
+    }
+
+    @Override
+    public int draftNextBest(State state, int token) {
+        return (int) draftNext(state, token, true)[0];
+    }
+
+    private float[] draftNext(State state, int token, boolean best) {
         Row row = draftRow(state);
-        float[] logits = mtp.forward(this, row, row.mtpHidden, new int[] {token}, row.mtpNext);
+        float[] logits = mtp.forward(this, row, row.mtpHidden, new int[] {token}, row.mtpNext, best);
         row.mtpNext++;
         return logits;
     }
@@ -601,8 +619,11 @@ public final class Qwen35 implements LanguageModel, SelfDrafting, AutoCloseable 
                     vector(floats(g, headNorm), device), at, ffn, w);
         }
 
-        /** Reads pairs of states {@code h} and the tokens after them from position {@code at}; the guess after the last. */
-        float[] forward(Qwen35 model, Row row, Tensor h, int[] tokens, int at) {
+        /**
+         * Reads pairs of states {@code h} and the tokens after them from position {@code at}; the
+         * guess after the last: its logits, or with {@code best} only the best token's index.
+         */
+        float[] forward(Qwen35 model, Row row, Tensor h, int[] tokens, int at, boolean best) {
             Config c = model.config;
             Device device = model.device;
             int m = tokens.length;
@@ -623,7 +644,17 @@ public final class Qwen35 implements LanguageModel, SelfDrafting, AutoCloseable 
             dead.add(out);
             Tensor last = m == 1 ? out : dead(dead, out.slice(0, m - 1, m));
             Tensor normed = rmsNorm(last, headNorm, c.eps());
-            float[] logits = model.output.apply(normed, dead).toArray();
+            Tensor all = model.output.apply(normed, dead);
+            float[] logits;
+            if (best) {
+                // only the best token's index back to the host, not the whole vocabulary's logits
+                Tensor index = all.argmax(-1);
+                logits = index.toArray();
+                dead.add(all);
+                dead.add(index);
+            } else {
+                logits = all.toArray();
+            }
             if (row.mtpHidden != null) {
                 row.mtpHidden.release();
             }

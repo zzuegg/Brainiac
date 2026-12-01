@@ -47,6 +47,39 @@ public interface SelfDrafting {
     float[] draftNext(LanguageModel.State state, int token);
 
     /**
+     * {@link #draftStart}'s best guess only, for greedy decoding: a model can find it without
+     * returning the logits.
+     *
+     * @param state a {@link #draftingState}
+     * @param tokens the tokens after each new state
+     * @return the index of the draft's best token after the last of {@code tokens}
+     */
+    default int draftStartBest(LanguageModel.State state, int[] tokens) {
+        return best(draftStart(state, tokens));
+    }
+
+    /**
+     * {@link #draftNext}'s best guess only, for greedy decoding.
+     *
+     * @param state the state
+     * @param token the last guess
+     * @return the index of the draft's best next token
+     */
+    default int draftNextBest(LanguageModel.State state, int token) {
+        return best(draftNext(state, token));
+    }
+
+    private static int best(float[] logits) {
+        int b = 0;
+        for (int i = 1; i < logits.length; i++) {
+            if (logits[i] > logits[b]) {
+                b = i;
+            }
+        }
+        return b;
+    }
+
+    /**
      * Forgets the guesses read by {@link #draftNext} since the last {@link #draftStart}.
      *
      * @param state the state
