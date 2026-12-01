@@ -20,7 +20,7 @@
 #define BN 128
 #endif
 #ifndef BK
-#define BK 64
+#define BK 32   // 64 took 37 KB of shared memory, more than the 32 KB devices must allow
 #endif
 #ifndef SGR
 #define SGR 2

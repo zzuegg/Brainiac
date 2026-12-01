@@ -2759,7 +2759,7 @@ public final class VulkanBackend implements Backend {
     /** matmul's tiles over a packed matrix: no unpacked copy of it, read as levels. */
     private void matmulPackedTiled(VkStorage x, Packed p, int m, int k, int n, VkStorage z) {
         if (z.dtype == DType.FLOAT32 && x.dtype == DType.FLOAT32 && vk.coopInt8 && coop(DType.FLOAT16, m)
-                && p.group() % 64 == 0 && k % p.group() == 0 && n % 4 == 0) {
+                && p.group() % 32 == 0 && k % p.group() == 0 && n % 4 == 0) {
             matmulPackedInt8(x, p, m, k, n, z);
             return;
         }
