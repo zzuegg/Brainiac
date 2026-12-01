@@ -2826,8 +2826,9 @@ public final class VulkanBackend implements Backend {
      */
     private static final boolean COOP_HALF_ROWS = !"false".equals(System.getProperty("brainiac.vulkan.coopHalfRows"));
     /** Whether float16 rows of whole tiles are read by the cooperative loads straight from memory
-     * instead of staged in shared memory ({@code -Dbrainiac.vulkan.coopDirectA=true}). */
-    private static final boolean COOP_DIRECT_A = Boolean.getBoolean("brainiac.vulkan.coopDirectA");
+     * instead of staged in shared memory ({@code -Dbrainiac.vulkan.coopDirectA=false}: staged). On
+     * an RX 9070 XT the halved shared memory makes prompts' products 1.43 times as fast. */
+    private static final boolean COOP_DIRECT_A = !"false".equals(System.getProperty("brainiac.vulkan.coopDirectA"));
     /** The tile shape of products with packed matrices on matrix cores, an index into the compiled ones
      * ({@code -Dbrainiac.vulkan.coopPackedShape}, see {@link Tuning#COOP_SHAPES}); by default the tuned one. */
     private static final Integer COOP_PACKED_SHAPE = Integer.getInteger("brainiac.vulkan.coopPackedShape");
