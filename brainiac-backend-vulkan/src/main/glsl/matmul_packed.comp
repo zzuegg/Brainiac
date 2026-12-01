@@ -35,9 +35,17 @@ shared ACC4 sums[SLICES][QUADS];
 shared int table[16];
 #include "packed_layout.glsl"
 
+#ifdef INTERLEAVED
+// (ROWS = 4) a interleaved beforehand (interleave_rows4.comp): the four rows' values at k = r
+// as one vec4, one load for all four instead of one each
+layout(buffer_reference, std430, buffer_reference_align = 16) restrict readonly buffer InRows4 { vec4 v[]; };
+#define ACCUMULATE(r, l) { ACC4 lv = (l); vec4 x4 = InRows4(p.a).v[r]; for (uint i = 0; i < ROWS; i++) { \
+    ACC x = ACC(x4[i]); part[i] = fma(ACC4(x), lv, part[i]); sum[i] += x; } }
+#else
 // adds row r's levels l of the four columns, times each row of a, to part (and a to sum)
 #define ACCUMULATE(r, l) { ACC4 lv = (l); for (uint i = 0; i < ROWS; i++) { \
     ACC x = ACC(LOAD(p.a, rowOf[i] + (r))); part[i] = fma(ACC4(x), lv, part[i]); sum[i] += x; } }
+#endif
 
 // the levels of columns c .. c + 3 at row r (columns past n read as 0)
 ACC4 levels(uint r, uint c, bool words) {

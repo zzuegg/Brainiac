@@ -107,9 +107,11 @@ abstract class CompileShaders @Inject constructor(private val exec: ExecOperatio
             // the integer product, and variants for finding what a driver fails to compile
             "matmul_coop_q8" to listOf("matmul_coop_q8" to emptyList(), "matmul_coop_q8b" to listOf("-DBYTES"),
                     "matmul_coop_q8n" to listOf("-DNO_FLUSH"), "matmul_coop_q8bn" to listOf("-DBYTES", "-DNO_FLUSH")),
-            "matmul_packed" to listOf(1, 2, 4, 8).map { "matmul_packed$it" to listOf("-DROWS=$it") },
+            // 4i: four rows read interleaved (interleave_rows4.comp)
+            "matmul_packed" to listOf(1, 2, 4, 8).map { "matmul_packed$it" to listOf("-DROWS=$it") }
+                    + listOf("matmul_packed4i" to listOf("-DROWS=4", "-DINTERLEAVED")),
             "matmul_packed_wide" to listOf("matmul_packed_wide" to emptyList(),
-                    "matmul_packed_wide4" to listOf("-DROWS=4")),
+                    "matmul_packed_wide4" to listOf("-DROWS=4"), "matmul_packed_wide4i" to listOf("-DROWS=4", "-DINTERLEAVED")),
             "matmul_vec" to listOf(1, 2, 4, 8).map { "matmul_vec$it" to listOf("-DROWS=$it") },
             "matmul_vect" to listOf(1, 2, 4, 8).flatMap { listOf("matmul_vect$it" to listOf("-DROWS=$it"), "matmul_vect${it}n" to listOf("-DROWS=$it", "-DLANES=32")) },
             // register arrays sized for the head: 32 keeps more work groups resident
@@ -127,7 +129,7 @@ abstract class CompileShaders @Inject constructor(private val exec: ExecOperatio
             for ((name, defines) in variants[base] ?: listOf(base to emptyList())) {
                 // cooperative matrices: float16, and float32 rounded to it
                 for (type in if (base == "random") listOf("") else if (base == "matmul_coop") listOf("f16", "f32")
-                        else if (base == "matmul_coop_q8" || base == "quantize_act8") listOf("f32") else types) {
+                        else if (base == "matmul_coop_q8" || base == "quantize_act8" || base == "interleave_rows4") listOf("f32") else types) {
                     val file = if (type.isEmpty()) "$name.spv" else "${name}_$type.spv"
                     val typeDefine = if (type.isEmpty()) emptyList() else listOf("-DTYPE_" + type.uppercase())
                     exec.exec {

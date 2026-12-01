@@ -2068,6 +2068,13 @@ public final class VulkanBackend implements Backend {
 
     /** Rows up to which a product reads packed levels directly; more unpack first. */
     private static final int PACKED_ROWS = 8;
+
+    /**
+     * Whether products of three or four float32 rows with a packed matrix read the rows
+     * interleaved ({@code -Dbrainiac.vulkan.interleaveRows=false}: each row's values loaded on
+     * their own, four loads where one does).
+     */
+    private static final boolean INTERLEAVE_ROWS = !"false".equals(System.getProperty("brainiac.vulkan.interleaveRows"));
     /** Work groups a split attention aims for, and the fewest keys a piece takes. */
     private static final int ATTENTION_GROUPS = Integer.getInteger("brainiac.vulkan.attentionGroups", 256);
     private static final int ATTENTION_PIECE = Integer.getInteger("brainiac.vulkan.attentionPiece", 32);
@@ -2715,16 +2722,29 @@ public final class VulkanBackend implements Backend {
         int chunk = ceil(ceil(k, pieces), whole) * whole;
         pieces = ceil(k, chunk);
         int rows = m == 1 ? 1 : m == 2 ? 2 : m <= 4 ? 4 : 8;
+        // three or four float32 rows interleaved first, so that one load reads all four at a k
+        VkStorage rowsIn = x;
+        boolean interleave = rows == 4 && z.dtype == DType.FLOAT32 && INTERLEAVE_ROWS;
+        if (interleave) {
+            rowsIn = raw(4L * k, null);
+            vk.push().putLong(x.address()).putLong(rowsIn.address()).putInt(m).putInt(k);
+            vk.dispatch(shader("interleave_rows4", DType.FLOAT32), groups(k), new VkContext.Slot[] {rowsIn.slot()},
+                    x.slot());
+        }
         Pieces split = pieces(pieces, m, n, columnGroups, z.dtype);
-        java.nio.ByteBuffer push = vk.push().putLong(x.address());
+        java.nio.ByteBuffer push = vk.push().putLong(rowsIn.address());
         p.push(push);
         push.putLong(z.address()).putLong(split.partsAddress()).putLong(counters.address()).putInt(m).putInt(k)
                 .putInt(n).putInt(p.group()).putInt(p.layout()).putInt(chunk).putInt(pieces).putInt(split.counter())
                 .putInt(p.perSuper()).putFloat(p.shift());
-        String name = wide ? "matmul_packed_wide" + (rows == 1 ? "" : rows) : "matmul_packed" + rows;
+        String name = (wide ? "matmul_packed_wide" + (rows == 1 ? "" : rows) : "matmul_packed" + rows)
+                + (interleave ? "i" : "");
         vk.dispatch(shader(name, z.dtype), columnGroups, 1, pieces,
-                split.writes(z), p.reads(x));
+                split.writes(z), p.reads(rowsIn));
         split.release();
+        if (interleave) {
+            rowsIn.release();
+        }
         done(x, vs(a));
     }
 
