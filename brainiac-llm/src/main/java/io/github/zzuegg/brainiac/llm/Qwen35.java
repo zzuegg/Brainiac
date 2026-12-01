@@ -1827,6 +1827,9 @@ public final class Qwen35 implements LanguageModel, SelfDrafting, AutoCloseable 
      * is shortening {@code length}.
      */
     private static final class KvOnDevice {
+        /** From how many positions a cache grows by an eighth instead of doubling. */
+        static final int GENTLE_FROM = 16384;
+
         final KvSpec spec;
         Tensor keys;
         Tensor values;
@@ -1865,10 +1868,13 @@ public final class Qwen35 implements LanguageModel, SelfDrafting, AutoCloseable 
             if (need <= capacity) {
                 return;
             }
-            // doubling, but past a reservation (a text sized to fill the device) only an eighth
-            // more: twice 128K positions held old and new together and spilled 11 GB to the host
+            // doubling, but past a reservation (a text sized to fill the device) or GENTLE_FROM
+            // positions only an eighth more: twice 128K positions held old and new together and
+            // spilled 11 GB to the host; a 131072-token prompt without a reservation doubled at
+            // its first generated token and spilled 2.5 GB
             int step = capacity == 0 ? (spec.reserve() > 0 ? spec.reserve() : 256)
-                    : spec.reserve() > 0 && capacity >= spec.reserve() ? capacity + Math.max(1024, capacity / 8)
+                    : spec.reserve() > 0 && capacity >= spec.reserve() || capacity >= GENTLE_FROM
+                            ? capacity + Math.max(1024, capacity / 8)
                     : 2 * capacity;
             int grown = Math.max(need, step);
             Shape shape = Shape.of(1, like.shape().dim(1), grown, like.shape().dim(3));
