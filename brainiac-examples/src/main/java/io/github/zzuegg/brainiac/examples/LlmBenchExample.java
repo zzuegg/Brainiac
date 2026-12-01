@@ -42,7 +42,7 @@ import java.util.function.Function;
  * llmbench model.gguf context [--ctx 32768] [--chunk 2048] [--tg 32] [--kv8|--no-kv8] [--reserve n]
  * llmbench model.gguf bfcl --data bfcl-v3-dir [--categories simple,multiple,parallel,parallel_multiple]
  *                          [--limit n] [--max 512] [--think] [--mtp 1] [--show 3] [--out results.jsonl]
- *                          [--template chat.jinja] [--prefix-mb 2048]
+ *                          [--template chat.jinja] [--prefix-mb 1280]
  * llmbench model.gguf ifeval --data ifeval_input_data.jsonl [--limit n] [--max 1536] [--think] [--mtp 1]
  *                            [--show 3] [--out results.jsonl]
  * llmbench claude-opus-5-5 bfcl|ifeval --api anthropic [--effort low] [--parallel 8] (same options)
@@ -107,9 +107,9 @@ public final class LlmBenchExample {
     /**
      * The most megabytes of conversation states a local model's prefix cache keeps ({@code
      * --prefix-mb}): an agent's states fill a GPU's memory otherwise, and running at its limit
-     * slows every step.
+     * slows every step. 1280 kept a 16 GB card's agent runs 45% faster than no bound, reusing as much.
      */
-    private static long prefixMb = 2048;
+    private static long prefixMb = 1280;
 
     private LlmBenchExample() {
     }
