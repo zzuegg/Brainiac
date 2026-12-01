@@ -417,7 +417,10 @@ final class GgmlQuants {
     static int group(Gguf.Format format) {
         return switch (format) {
             case Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q4_K, Q5_K, IQ4_NL, IQ4_XS, MXFP4, IQ2_XXS, IQ3_XXS, IQ3_S, IQ1_S,
-                    TQ1_0, TQ2_0, Q1_0, Q2_0, PQ2_0, PTQ1_0 -> 32;
+                    TQ1_0, TQ2_0 -> 32;
+            // one scale for the whole block: kept per 32 values, each written four times over,
+            // the Bonsai models took 1.2 GB more on the device than one per block
+            case Q1_0, Q2_0, PQ2_0, PTQ1_0 -> format.block;
             case Q2_K, Q3_K, Q6_K, IQ2_XS, IQ2_S, IQ1_M -> 16;
             default -> 0;
         };
