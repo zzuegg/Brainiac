@@ -29,11 +29,12 @@ import java.util.regex.Pattern;
  * Scans the weight matrices of a GGUF model for computations that are redundant: work a matrix
  * product {@code y = W x} does more than once, or does for nothing, for every input {@code x}.
  *
- * <p>Self-contained (only {@code java.base}), so it runs straight from the source file next to
- * a model, without a build:
+ * <p>Self-contained (only {@code java.base}), so it runs straight from the source file without a
+ * build. Run it from the repository root: since JDK 22 the source launcher wants the file's path
+ * to end in its package directories.
  *
  * <pre>
- * java -Xmx12g WeightRedundancy.java model.gguf [--filter REGEX] [--max-tensors N]
+ * java -Xmx8g brainiac-experiments/src/main/java/io/github/zzuegg/brainiac/experiments/compression/WeightRedundancy.java model.gguf [--filter REGEX] [--max-tensors N]
  *      [--out report.md] [--csv tensors.csv] [--threads N] [--no-near]
  * </pre>
  *
