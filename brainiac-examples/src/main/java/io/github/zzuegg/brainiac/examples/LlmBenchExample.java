@@ -35,7 +35,7 @@ import java.util.function.Function;
  * llmbench model.gguf speed [--pp 512] [--tg 128] [--reps 3] [--threads N]
  * llmbench model.gguf knowledge [--mmlu mmlu.jsonl] [--arc arc.jsonl] [--hellaswag hs.jsonl]
  *                               [--limit 300] [--ppl wiki.test.raw] [--ctx 512] [--chunks 40]
- * llmbench model.gguf draft [--draft 3] [--tg 128] [--reps 3] [--prompt text.txt]
+ * llmbench model.gguf draft [--draft 3] [--tg 128] [--reps 3] [--prompt text.txt] [--raw]
  * llmbench model.gguf steps [--draft 4] [--tg 32] [--only n]
  * llmbench - matmuls [--tg 200]
  * llmbench model.gguf sweep [--widths 17408,5120] [--tg 32] [--reps 3]
@@ -110,6 +110,8 @@ public final class LlmBenchExample {
      * slows every step. 1280 kept a 16 GB card's agent runs 45% faster than no bound, reusing as much.
      */
     private static long prefixMb = 1280;
+    /** draft: the prompt as it is, not as a user's message in the chat template ({@code --raw}). */
+    private static boolean rawPrompt;
 
     private LlmBenchExample() {
     }
@@ -166,6 +168,7 @@ public final class LlmBenchExample {
                 case "--ctx" -> ctx = Integer.parseInt(args[++i]);
                 case "--chunks" -> chunks = Integer.parseInt(args[++i]);
                 case "--draft" -> draft = Integer.parseInt(args[++i]);
+                case "--raw" -> rawPrompt = true;
                 case "--prompt" -> promptFile = Path.of(args[++i]);
                 case "--only" -> only = Integer.parseInt(args[++i]);
                 case "--widths" -> widths = java.util.Arrays.stream(args[++i].split(",")).mapToInt(Integer::parseInt)
@@ -355,6 +358,12 @@ public final class LlmBenchExample {
             text = promptFile == null ? PROMPT : Files.readString(promptFile, StandardCharsets.UTF_8);
         } catch (IOException e) {
             throw new UncheckedIOException(e);
+        }
+        if (!rawPrompt) {
+            // as a user's message: a bare text can make the model end its turn at once and then
+            // repeat end-of-turn tokens, which the draft block guesses all but trivially
+            text = tok.applyChatTemplate(List.of(java.util.Map.of("role", "user", "content", text)), true,
+                    java.util.Map.of("enable_thinking", false));
         }
         int[] prompt = tok.encode(text, false);
         Generator generator = new Generator(model, tok);
