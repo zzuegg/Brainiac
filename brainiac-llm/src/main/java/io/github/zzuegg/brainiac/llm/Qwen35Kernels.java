@@ -519,6 +519,8 @@ final class Qwen35Kernels {
      * of 4 with {@code dk / 4} dividing the work group.
      */
     static final Kernel DELTA4 = Kernel.of("qwen35_delta4", 6, """
+            #extension GL_KHR_shader_subgroup_clustered : require
+            #define CLUSTERED true
             shared float part[2][5][GROUP];
             void main() {
                 uint g = gid();
@@ -547,6 +549,9 @@ final class Qwen35Kernels {
                 uint j = (s0 / dk) % dv;
                 uint i0 = s0 % dk;
                 uint base = l - l % lanes;
+                // rows of 32 (dk = 128) within subgroups of at least 32: their sums by subgroup
+                // operations (in DELTA4_SHARED: the sums through shared memory)
+                bool clustered = CLUSTERED && lanes == 32u && gl_SubgroupSize >= 32u;
                 uint kh = head % nk;   // llama.cpp's tiled order of the value heads
                 uint cd = 2u * nk * dk + nv * dv;
                 uint at = uint(p.floats[6]) + s0;
@@ -564,20 +569,31 @@ final class Qwen35Kernels {
                     float x = float(LOAD(p.x3, uint(t) * baStride + alphaAt + head)) + dtBias;
                     float decay = exp((x > 20.0 ? x : log(1.0 + exp(x))) * a);
                     st *= decay;
-                    uint b = uint(t) & 1u;
-                    part[b][0][l] = dot(k, k);
-                    part[b][1][l] = dot(q, q);
-                    part[b][2][l] = dot(k, q);
-                    part[b][3][l] = dot(st, k);
-                    part[b][4][l] = dot(st, q);
-                    barrier();
                     float kk = 0.0, qq = 0.0, kq = 0.0, sk = 0.0, sq = 0.0;
-                    for (uint e = base; e < base + lanes; e++) {
-                        kk += part[b][0][e];
-                        qq += part[b][1][e];
-                        kq += part[b][2][e];
-                        sk += part[b][3][e];
-                        sq += part[b][4][e];
+                    if (clustered) {
+                        // a row's 32 invocations in one subgroup: added up there, with no
+                        // barrier and no shared memory
+                        vec4 sums = subgroupClusteredAdd(vec4(dot(k, k), dot(q, q), dot(k, q), dot(st, k)), 32);
+                        kk = sums.x;
+                        qq = sums.y;
+                        kq = sums.z;
+                        sk = sums.w;
+                        sq = subgroupClusteredAdd(dot(st, q), 32);
+                    } else {
+                        uint b = uint(t) & 1u;
+                        part[b][0][l] = dot(k, k);
+                        part[b][1][l] = dot(q, q);
+                        part[b][2][l] = dot(k, q);
+                        part[b][3][l] = dot(st, k);
+                        part[b][4][l] = dot(st, q);
+                        barrier();
+                        for (uint e = base; e < base + lanes; e++) {
+                            kk += part[b][0][e];
+                            qq += part[b][1][e];
+                            kq += part[b][2][e];
+                            sk += part[b][3][e];
+                            sq += part[b][4][e];
+                        }
                     }
                     float rk = inversesqrt(kk + eps);
                     float rq = inversesqrt(qq + eps);
@@ -602,6 +618,14 @@ final class Qwen35Kernels {
                 }
             }""", DELTA.reference());
 
+    /** {@link #DELTA4} with its sums always through shared memory, as before subgroup operations. */
+    static final Kernel DELTA4_SHARED = Kernel.of("qwen35_delta4s", 6,
+            DELTA4.glsl().replace("#define CLUSTERED true", "#define CLUSTERED false"), DELTA.reference());
+
+    /** Whether {@link #DELTA4} adds up rows of 32 by subgroup operations ({@code -Dbrainiac.llm.deltaClustered=false}: not). */
+    private static final boolean DELTA_CLUSTERED =
+            !"false".equalsIgnoreCase(System.getProperty("brainiac.llm.deltaClustered"));
+
     /** Whether {@link #DELTA4} runs ({@code -Dbrainiac.llm.delta4=false}: the one-value kernel). */
     private static final boolean USE_DELTA4 = !"false".equalsIgnoreCase(System.getProperty("brainiac.llm.delta4"));
 
@@ -609,7 +633,7 @@ final class Qwen35Kernels {
             int baStride, int alphaAt, Tensor dtBias, Tensor a, int n, int nk, int nv, int dk, int dv, float eps) {
         int states = nv * dv * dk;
         boolean four = USE_DELTA4 && dk % 4 == 0 && 256 % (dk / 4) == 0;
-        return Tensor.custom(four ? DELTA4 : DELTA, Shape.of((each ? n : 1) * states + n * nv * dv), DType.FLOAT32,
+        return Tensor.custom(!four ? DELTA : DELTA_CLUSTERED ? DELTA4 : DELTA4_SHARED, Shape.of((each ? n : 1) * states + n * nv * dv), DType.FLOAT32,
                 new int[] {n, nk, nv, dk},
                 new float[] {eps, (float) (1 / Math.sqrt(dv)), dv, baStride, alphaAt, xsAt, stateAt, each ? 1 : 0},
                 xs, state, beta, alpha, dtBias, a);
