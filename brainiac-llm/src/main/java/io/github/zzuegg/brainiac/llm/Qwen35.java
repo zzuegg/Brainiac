@@ -119,6 +119,12 @@ public final class Qwen35 implements LanguageModel, SelfDrafting, AutoCloseable 
      * relative to the hidden state's ({@code -Dbrainiac.llm.mtpShift}, 0 or 1).
      */
     private static final int MTP_SHIFT = Integer.getInteger("brainiac.llm.mtpShift", 0);
+    /**
+     * Whether a draft step after the first starts from the draft block's output before its
+     * final norm instead of after it, {@code -Dbrainiac.llm.mtpChainRaw=true}: for measuring
+     * which one guesses the second token better.
+     */
+    private static final boolean MTP_CHAIN_RAW = Boolean.getBoolean("brainiac.llm.mtpChainRaw");
 
     /**
      * The longest pass after which the device path keeps what {@link State#truncate} needs to
@@ -621,8 +627,14 @@ public final class Qwen35 implements LanguageModel, SelfDrafting, AutoCloseable 
             if (row.mtpHidden != null) {
                 row.mtpHidden.release();
             }
-            row.mtpHidden = normed;
-            Tensor.release(dead, List.of(normed, h));
+            // the next draft step's state: the normalized output, or (for comparing) the output before the norm
+            Tensor next = MTP_CHAIN_RAW ? last.copy() : normed;
+            Tensor.evaluate(List.of(next));
+            row.mtpHidden = next;
+            if (MTP_CHAIN_RAW) {
+                dead.add(normed);
+            }
+            Tensor.release(dead, List.of(next, h));
             return logits;
         }
     }
