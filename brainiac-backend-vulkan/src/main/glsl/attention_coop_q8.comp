@@ -30,13 +30,13 @@ layout(push_constant) uniform P {
     uint groups;
 } p;
 
-// one buffer, used in turns: the queries as float16 (BR x D) at the start; then a block of
+// one buffer, used in turns: the queries as float16 (BR / 2 x D at a time) at the start; then a block of
 // keys or of values as float16 (BC x D), the scores as float32 (BR x BC) and the weights as
 // float16 (BR x BC); at the end each subgroup's 16 x 16 piece of output
 #define KV_AT 0                           // BC * D / 2 words
 #define S_AT (BC * D / 2)                 // BR * BC words
 #define P_AT (S_AT + BR * BC)             // BR * BC / 2 words
-#define WORDS (BR * D / 2)
+#define WORDS (P_AT + BR * BC / 2)   // 28 KB; the queries are staged in halves of 16 KB
 shared uint buf[WORDS];
 shared float mRow[BR];
 shared float lRow[BR];
@@ -83,21 +83,6 @@ void main() {
     uint f0 = tile * BR;
     uint base = bh * p.rowsPerHead;   // the key head's first row of keys and values
 
-    // the tile's queries, scaled, as float16; rows past the end 0, seeing no keys
-    for (uint e = tid; e < BR * D / 4; e += LOCAL) {
-        uint r = e / (D / 4);
-        uint d = (e % (D / 4)) * 4;
-        uint f = f0 + r;
-        vec4 x = vec4(0.0);
-        if (f < count) {
-            uint h = kvh * group + f % group;
-            uint at = ((b * p.heads + h) * p.tq + f / group) * D + d;
-            x = vec4(LOAD(p.q, at), LOAD(p.q, at + 1u), LOAD(p.q, at + 2u), LOAD(p.q, at + 3u)) * p.scale;
-        }
-        x = clamp(x, vec4(-65504.0), vec4(65504.0));
-        buf[r * (D / 2) + d / 2] = packHalf2x16(x.xy);
-        buf[r * (D / 2) + d / 2 + 1] = packHalf2x16(x.zw);
-    }
     if (tid < BR) {
         uint f = f0 + tid;
         int seen = 0;
@@ -109,12 +94,32 @@ void main() {
         mRow[tid] = uintBitsToFloat(0xff800000u);
         lRow[tid] = 0.0;
     }
-    barrier();
+    // the tile's queries, scaled, as float16, half of them at a time (all at once took more than
+    // 32 KB of shared memory); rows past the end 0, seeing no keys
     MA qa[DT];
-    for (uint t = 0; t < DT; t++) {
-        coopMatLoad(qa[t], buf, (sg * 16) * (D / 2) + t * 8, D / 2, gl_CooperativeMatrixLayoutRowMajor);
+    for (uint half_ = 0; half_ < 2; half_++) {
+        for (uint e = tid; e < (BR / 2) * D / 4; e += LOCAL) {
+            uint r = e / (D / 4);
+            uint d = (e % (D / 4)) * 4;
+            uint f = f0 + half_ * (BR / 2) + r;
+            vec4 x = vec4(0.0);
+            if (f < count) {
+                uint h = kvh * group + f % group;
+                uint at = ((b * p.heads + h) * p.tq + f / group) * D + d;
+                x = vec4(LOAD(p.q, at), LOAD(p.q, at + 1u), LOAD(p.q, at + 2u), LOAD(p.q, at + 3u)) * p.scale;
+            }
+            x = clamp(x, vec4(-65504.0), vec4(65504.0));
+            buf[r * (D / 2) + d / 2] = packHalf2x16(x.xy);
+            buf[r * (D / 2) + d / 2 + 1] = packHalf2x16(x.zw);
+        }
+        barrier();
+        if (sg / 2 == half_) {
+            for (uint t = 0; t < DT; t++) {
+                coopMatLoad(qa[t], buf, ((sg % 2) * 16) * (D / 2) + t * 8, D / 2, gl_CooperativeMatrixLayoutRowMajor);
+            }
+        }
+        barrier();   // every subgroup of this half has its queries: buf is reused
     }
-    barrier();   // every subgroup has its queries: buf is reused
     uint last = 0;
     for (uint r = 0; r < BR; r++) {
         last = max(last, uint(seenRow[r]));
