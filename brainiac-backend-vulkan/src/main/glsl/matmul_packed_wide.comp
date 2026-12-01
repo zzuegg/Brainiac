@@ -59,20 +59,10 @@ vec4 offsets4(uint g, uint c, vec4 s) {
 }
 
 // adds row r's levels l0 .. l3 of the sixteen columns, times each row of a, to part (and a to sum)
-#ifdef INTERLEAVED
-// (ROWS = 4) a interleaved beforehand (interleave_rows4.comp): the four rows' values at k = r as one vec4
-layout(buffer_reference, std430, buffer_reference_align = 16) restrict readonly buffer InRows4 { vec4 v[]; };
-#define ACCUMULATE(r, l0, l1, l2, l3) { ACC4 v0 = (l0); ACC4 v1 = (l1); ACC4 v2 = (l2); ACC4 v3 = (l3); \
-    vec4 x4 = InRows4(p.a).v[r]; \
-    for (uint i = 0; i < ROWS; i++) { ACC x = ACC(x4[i]); \
-        part[i][0] = fma(ACC4(x), v0, part[i][0]); part[i][1] = fma(ACC4(x), v1, part[i][1]); \
-        part[i][2] = fma(ACC4(x), v2, part[i][2]); part[i][3] = fma(ACC4(x), v3, part[i][3]); sum[i] += x; } }
-#else
 #define ACCUMULATE(r, l0, l1, l2, l3) { ACC4 v0 = (l0); ACC4 v1 = (l1); ACC4 v2 = (l2); ACC4 v3 = (l3); \
     for (uint i = 0; i < ROWS; i++) { ACC x = ACC(LOAD(p.a, rowOf[i] + (r))); \
         part[i][0] = fma(ACC4(x), v0, part[i][0]); part[i][1] = fma(ACC4(x), v1, part[i][1]); \
         part[i][2] = fma(ACC4(x), v2, part[i][2]); part[i][3] = fma(ACC4(x), v3, part[i][3]); sum[i] += x; } }
-#endif
 
 // the four signed bytes of a word
 ACC4 bytes4(uint w) {
