@@ -1090,6 +1090,9 @@ public final class Generator {
 
     // ---------------------------------------------------------------- speculative decoding
 
+    /** How many greedy self-drafting steps print their guesses and the model's best ({@code -Dbrainiac.llm.mtpTrace}). */
+    private static final int MTP_TRACE = Integer.getInteger("brainiac.llm.mtpTrace", 0);
+
     /**
      * Speculative decoding (Leviathan et al., 2023; Chen et al., 2023): a small draft model
      * guesses {@code lookahead} tokens one by one, then this generator's model checks them all
@@ -1280,6 +1283,12 @@ public final class Generator {
                 int keep = 0;
                 while (keep < lookahead && read[1 + keep] == (int) best[keep]) {
                     keep++;
+                }
+                if (MTP_TRACE > 0 && steps <= MTP_TRACE + 1) {
+                    // the guesses against the model's best, for finding why later guesses miss
+                    System.err.println("mtp step " + (steps - 1) + ": guessed " + Arrays.toString(
+                            Arrays.copyOfRange(read, 1, read.length)) + ", best " + Arrays.toString(best)
+                            + ", kept " + keep);
                 }
                 proposed += lookahead;
                 accepted += keep;

@@ -157,6 +157,21 @@ class Qwen35Test {
     @ValueSource(ints = {1, 3})
     void selfSpeculativeDecodingWritesWhatGreedyDecodingWrites(int lookahead, @org.junit.jupiter.api.io.TempDir
             java.nio.file.Path dir) throws IOException {
+        java.nio.file.Path file = mtpModel(dir);
+        try (Qwen35 model = full(Qwen35.load(file, DEVICE, true))) {
+            assertTrue(model.drafts());
+            assertEquals(4, model.config().layers());
+            Generator gen = new Generator(model, null);
+            Generator.Options o = Generator.Options.greedy(24).withStopTokens(java.util.Set.of());
+            int[] prompt = Arrays.copyOf(TOKENS, 6);
+            int[] expected = gen.generate(new int[][] {prompt}, o, null).getFirst().tokens();
+            Generator.Speculation s = gen.speculative(prompt, lookahead, o, null);
+            assertArrayEquals(expected, s.output().tokens(), s.toString());
+        }
+    }
+
+    /** The tiny model with a draft block made of its last block's weights and a random projection. */
+    private static java.nio.file.Path mtpModel(java.nio.file.Path dir) throws IOException {
         java.nio.file.Path file = dir.resolve("mtp.gguf");
         try (Gguf g = Gguf.open(resource("qwen35/model.gguf"), true)) {
             java.util.Map<String, Object> meta = new java.util.LinkedHashMap<>(g.metadata());
@@ -189,15 +204,44 @@ class Qwen35Test {
             tensors.put(mtp + "nextn.shared_head_norm.weight", tensors.get("output_norm.weight"));
             io.github.zzuegg.brainiac.io.GgufWriter.write(file, meta, tensors, false);
         }
-        try (Qwen35 model = full(Qwen35.load(file, DEVICE, true))) {
-            assertTrue(model.drafts());
-            assertEquals(4, model.config().layers());
-            Generator gen = new Generator(model, null);
-            Generator.Options o = Generator.Options.greedy(24).withStopTokens(java.util.Set.of());
+        return file;
+    }
+
+    /**
+     * Chained guesses: the draft block's guesses after its first, from its own last state, are
+     * the same on the device as on the CPU, and each step's differs from the step before.
+     */
+    @org.junit.jupiter.api.Test
+    void chainedDraftsMatchTheCpu(@org.junit.jupiter.api.io.TempDir java.nio.file.Path dir) throws IOException {
+        java.nio.file.Path file = mtpModel(dir);
+        float[][] cpu = drafts(file, Device.cpu());
+        float[][] device = drafts(file, DEVICE);
+        for (int i = 0; i < cpu.length; i++) {
+            assertArrayEquals(cpu[i], device[i], 2e-3f, "draft step " + i);
+            if (i > 0) {
+                assertTrue(!Arrays.equals(cpu[i], cpu[i - 1]), "draft step " + i + " repeats the step before");
+            }
+        }
+    }
+
+    /** The draft block's logits: after the prompt, three chained steps, then again after a verified step. */
+    private static float[][] drafts(java.nio.file.Path file, Device device) {
+        try (Qwen35 model = full(Qwen35.load(file, device, true))) {
+            LanguageModel.State state = model.draftingState();
             int[] prompt = Arrays.copyOf(TOKENS, 6);
-            int[] expected = gen.generate(new int[][] {prompt}, o, null).getFirst().tokens();
-            Generator.Speculation s = gen.speculative(prompt, lookahead, o, null);
-            assertArrayEquals(expected, s.output().tokens(), s.toString());
+            model.next(state, new int[][] {prompt}, null);
+            int[] pairs = Arrays.copyOfRange(TOKENS, 1, 7);
+            java.util.List<float[]> out = new java.util.ArrayList<>();
+            out.add(model.draftStart(state, pairs));
+            out.add(model.draftNext(state, TOKENS[7]));
+            out.add(model.draftNext(state, TOKENS[8]));
+            model.draftRewind(state);
+            int base = state.length();
+            model.nextAll(state, new int[][] {{TOKENS[6], TOKENS[7], TOKENS[8]}});
+            state = state.truncate(base + 2);
+            out.add(model.draftStart(state, new int[] {TOKENS[7], TOKENS[8]}));
+            out.add(model.draftNext(state, TOKENS[9]));
+            return out.toArray(float[][]::new);
         }
     }
 
