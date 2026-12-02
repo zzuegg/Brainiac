@@ -22,6 +22,26 @@ llama.cpp references use the same importance matrix (imatrix) and the same q8_0 
 
 Same quality for about 22 to 25% fewer bits than llama.cpp's best formats. At 2.5 bpw we get 15.8 where llama.cpp's curve sits near 30.
 
+## Qwen3-8B (official Q8_0 GGUF, 6.95 B inner weights)
+
+wiki.test, context 512, 80 chunks; llama.cpp quants with an imatrix from the same calibration text.
+Bits per weight count the inner `blk.*` matrices, scales included.
+
+| method | bpw | PPL |
+|---|---|---|
+| Q8_0 baseline | 8.5 | 10.22 ± 0.22 |
+| llama.cpp IQ2_XXS | 2.140 | 14.36 ± 0.30 |
+| **trellis2** | 2.102 | **13.27 ± 0.30** |
+| llama.cpp IQ2_S | 2.499 | 11.98 ± 0.25 |
+| **mix** (trellis3 on blk 0-2, 33-35 and every ffn_down) | 2.484 | **11.74 ± 0.25** |
+| llama.cpp IQ3_XXS | 3.080 | 10.65 ± 0.22 |
+| **trellis3** | 3.098 | 10.88 ± 0.24 |
+| llama.cpp Q3_K_M | 3.854 | 10.70 ± 0.23 |
+
+At about 2 bits the trellis clearly beats IQ2_XXS; at 2.5 bits it ties or slightly beats IQ2_S; at
+3 bits IQ3_XXS is as good or a little better. The lead is smaller than on the 2B. Encoding took
+about 2.4 h per code file on a 16-core Ryzen (Python, numba).
+
 ## The tricks, and what each is worth
 
 1. **Importance whitening** (new here): scale each input column by (mean x²)^(α/2), α = 0.5, from llama.cpp's imatrix, quantize, then divide back out. This turns the importance-weighted error into a plain one, so any quantizer becomes activation-aware. Output error -30 to -35% on real tensors. The inverse scale is one vector per matrix, applied to the input.
