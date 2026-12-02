@@ -728,6 +728,38 @@ class VulkanBackendTest {
         }
     }
 
+    /** Attention over the filled front of a longer cache, plain and 8-bit, as over that front alone. */
+    @ParameterizedTest
+    @org.junit.jupiter.params.provider.CsvSource({"24, 4, 1, 70, 256", "24, 4, 3, 300, 256", "4, 2, 2, 5, 16",
+        "2, 1, 1, 1000, 8", "24, 4, 1, 5000, 256", "12, 2, 45, 333, 100", "3, 3, 20, 20, 64", "24, 4, 16, 300, 256",
+        "24, 4, 45, 1000, 256", "24, 4, 70, 70, 256"})
+    void attentionReadsTheFrontOfACache(int h, int kvh, int tq, int keys, int d) {
+        int rows = keys + 37;
+        Tensor q = random(61, 1, h, tq, d);
+        Tensor k = random(62, 1, kvh, rows, d);
+        Tensor v = random(63, 1, kvh, rows, d);
+        float scale = 0.2f;
+        float[] expected = Tensor.attention(q, k.slice(2, 0, keys), v.slice(2, 0, keys), scale, true)[0].toArray();
+        Tensor qg = q.to(gpu);
+        Tensor kg = k.to(gpu);
+        Tensor vg = v.to(gpu);
+        assertArrayEquals(expected, Tensor.attention(qg, kg, vg, scale, true, keys)[0].toArray(), 1e-4f);
+        assertArrayEquals(expected, Tensor.attention(q, k, v, scale, true, keys)[0].toArray(), 1e-5f, "on the CPU");
+        Tensor kc = Tensor.quantizedRows(k.shape(), DType.FLOAT32, CPU);
+        Tensor vc = Tensor.quantizedRows(v.shape(), DType.FLOAT32, CPU);
+        kc.write(2, 0, k);
+        vc.write(2, 0, v);
+        float[] eight = Tensor.attention(q, kc.unpacked().slice(2, 0, keys), vc.unpacked().slice(2, 0, keys), scale,
+                true)[0].toArray();
+        Tensor kq = Tensor.quantizedRows(k.shape(), DType.FLOAT32, gpu);
+        Tensor vq = Tensor.quantizedRows(v.shape(), DType.FLOAT32, gpu);
+        kq.write(2, 0, kg);
+        vq.write(2, 0, vg);
+        // from 64 query rows of a key head with heads of 256, on float16 cooperative matrices where the device has them
+        float tolerance = d == 256 && h / kvh * tq >= 64 ? 4e-3f : 1e-3f;
+        assertArrayEquals(eight, Tensor.attention(qg, kq, vq, scale, true, keys)[0].toArray(), tolerance, "8-bit");
+    }
+
     /** One kernel for RMSNorm, against the operations Llama builds it from; the input a pending sum. */
     @ParameterizedTest
     @org.junit.jupiter.params.provider.CsvSource({"1, 576", "5, 2048", "3, 100", "2, 7"})
@@ -935,6 +967,62 @@ class VulkanBackendTest {
         packedMatches(6, 16, m, 208, 77, true, false);
     }
 
+    /**
+     * Asserts a product through packed weights: sums in another order err with the largest
+     * value, and on matrix cores (many rows, where the device has them) the values are
+     * rounded to float16 as well, up to 2^-11 of each |x w| in the sum.
+     */
+    private static void assertProduct(float[] expected, float[] actual, Tensor x, Tensor w, String what) {
+        assertProduct(expected, actual, x, w, 1e-3, what);
+    }
+
+    /** As above, within {@code relative} of the sum of the magnitudes of the terms. */
+    private static void assertProduct(float[] expected, float[] actual, Tensor x, Tensor w, double relative,
+            String what) {
+        double scale = 1;
+        for (float v : expected) {
+            scale = Math.max(scale, Math.abs(v));
+        }
+        float[] magnitude = x.to(CPU).abs().matmul(w.to(CPU).abs()).toArray();
+        assertEquals(expected.length, actual.length, what);
+        for (int i = 0; i < expected.length; i++) {
+            assertEquals(expected[i], actual[i], 5e-5 * scale + relative * magnitude[i], what + " at " + i);
+        }
+    }
+
+    /** Ternary levels (TQ1_0, PTQ1_0) in groups of 128, kept four to a byte on the device. */
+    @ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(ints = {1, 2, 3, 4, 8, 12, 70, 256})
+    void ternaryLevelsGoFourToAByte(int m) {
+        for (int[] dims : new int[][] {{256, 77}, {768, 256}, {256, 16384}}) {
+            int rows = dims[0];
+            int cols = dims[1];
+            SplittableRandom r = new SplittableRandom(m + rows);
+            byte[] levels = new byte[rows * cols];
+            for (int i = 0; i < levels.length; i++) {
+                levels[i] = (byte) r.nextInt(-1, 2);
+            }
+            float[] scales = new float[rows / 128 * cols];
+            for (int i = 0; i < scales.length; i++) {
+                scales[i] = (float) r.nextDouble(0.001, 0.05);
+            }
+            Tensor onCpu = Tensor.packed(PackedMatrix.of(levels, scales, rows, cols, 2, 128), CPU);
+            Tensor onGpu = onCpu.to(gpu);
+            Tensor x = random(5, m, rows);
+            float[] expected = x.matmul(onCpu).toArray();
+            double scale = 1;
+            for (float v : expected) {
+                scale = Math.max(scale, Math.abs(v));
+            }
+            String what = "ternary levels, " + m + " x " + rows + " x " + cols;
+            assertArrayEquals(onCpu.toArray(), onGpu.toArray(), 1e-6f, what);
+            // three to eight rows may be rounded to 8 bits per group for integer dot products
+            boolean dot = m >= 3 && m <= 8 && cols % 4 == 0;
+            assertProduct(expected, x.to(gpu).matmul(onGpu).toArray(), x, onCpu, dot ? 4e-3 : 1e-3, what);
+            assertTrue(onGpu.bytes() <= (long) rows * cols / 4 + 4L * scales.length, what + ": four levels a byte");
+        }
+    }
+
     /** 8-bit levels of at most 16 values (IQ4_NL's table), kept as 4-bit indices on the device. */
     @ParameterizedTest
     @org.junit.jupiter.params.provider.ValueSource(ints = {1, 3, 8, 12, 70})
@@ -962,8 +1050,7 @@ class VulkanBackendTest {
             }
             String what = "table levels, " + m + " x " + rows + " x " + cols;
             assertArrayEquals(onCpu.toArray(), onGpu.toArray(), 1e-6f, what);
-            assertArrayEquals(expected, x.to(gpu).matmul(onGpu).toArray(),
-                    (float) (5e-5 * scale), what);
+            assertProduct(expected, x.to(gpu).matmul(onGpu).toArray(), x, onCpu, what);
             assertTrue(onGpu.bytes()
                     < (long) rows * cols * 3 / 4, what + ": 4-bit indices and float16 scales");
         }
@@ -1037,19 +1124,16 @@ class VulkanBackendTest {
         for (float v : expected) {
             scale = Math.max(scale, Math.abs(v));
         }
-        // sums in another order: errors grow with the largest value
-        float close = (float) (5e-5 * scale);
-        assertArrayEquals(expected, x.to(gpu).matmul(onGpu).toArray(), close, what);
-        assertArrayEquals(expected, x.to(gpu).matmul(onGpu.to(CPU).to(gpu)).toArray(),
-                close, what);
+        assertProduct(expected, x.to(gpu).matmul(onGpu).toArray(), x, onCpu, what);
+        assertProduct(expected, x.to(gpu).matmul(onGpu.to(CPU).to(gpu)).toArray(), x, onCpu, what);
         // uploaded in the background, staged and copied without the backend's lock
         Tensor later = Tensor.packed(w, gpu, true);
         Tensor.evaluate(List.of(later));
-        assertArrayEquals(expected, x.to(gpu).matmul(later).toArray(), close, what + ", uploaded in the background");
+        assertProduct(expected, x.to(gpu).matmul(later).toArray(), x, onCpu, what + ", uploaded in the background");
         // uploaded on this thread, with no copy kept in host memory
         Tensor now = Tensor.packed(w, gpu, true);
         Tensor.prefetchNow(List.of(now));
-        assertArrayEquals(expected, x.to(gpu).matmul(now).toArray(), close, what + ", uploaded at once");
+        assertProduct(expected, x.to(gpu).matmul(now).toArray(), x, onCpu, what + ", uploaded at once");
         now.release();   // freed at once, with no host copy to use again
         assertThrows(IllegalStateException.class, () -> x.to(gpu).matmul(now).toArray());
         for (DType type : List.of(DType.FLOAT64, DType.FLOAT16, DType.BFLOAT16)) {

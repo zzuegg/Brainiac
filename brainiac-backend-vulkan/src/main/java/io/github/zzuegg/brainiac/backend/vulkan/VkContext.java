@@ -5,6 +5,9 @@ import static org.lwjgl.vulkan.VK12.*;
 
 import org.lwjgl.vulkan.EXTSubgroupSizeControl;
 import org.lwjgl.vulkan.KHRCooperativeMatrix;
+import org.lwjgl.vulkan.KHRShaderIntegerDotProduct;
+import org.lwjgl.vulkan.VkPhysicalDeviceShaderIntegerDotProductFeaturesKHR;
+import org.lwjgl.vulkan.VkPhysicalDeviceShaderIntegerDotProductPropertiesKHR;
 import org.lwjgl.vulkan.VkPhysicalDeviceProperties2;
 import org.lwjgl.vulkan.VkQueryPoolCreateInfo;
 import org.lwjgl.vulkan.VkPhysicalDeviceSubgroupSizeControlFeaturesEXT;
@@ -155,6 +158,20 @@ final class VkContext {
      * x 16 float16 with float32 sums); {@code -Dbrainiac.vulkan.coopmat=false} turns their use off.
      */
     final boolean coopMatrix;
+    /**
+     * Whether 16 x 16 x 16 8-bit integer cooperative matrices with 32-bit sums run too (with
+     * shaderInt8), for packed products over many rows; only with {@code -Dbrainiac.vulkan.coopInt8=true}:
+     * on a 9070 XT their per-group scaling made prompts 39% slower than float16 matrices.
+     */
+    final boolean coopInt8;
+    /**
+     * Whether packed 8-bit integer dot products run (VK_KHR_shader_integer_dot_product), where
+     * the device says they are accelerated, for products of a few rows with 2-bit levels; only
+     * with {@code -Dbrainiac.vulkan.integerDot=true} ({@code =force}: where they are only
+     * supported): on a 9070 XT the products were 5-13% faster, but quantizing the rows for each
+     * product took more than that.
+     */
+    final boolean integerDot;
     private final int family;
     private final long commandPool;
     private final long pipelineLayout;
@@ -193,7 +210,7 @@ final class VkContext {
     long simulatedLimit;
 
     private final Map<String, Long> pipelines = new HashMap<>();
-    private final Map<Long, ArrayDeque<Slot>> free = new HashMap<>();
+    private final java.util.TreeMap<Long, ArrayDeque<Slot>> free = new java.util.TreeMap<>();
     private final ConcurrentLinkedQueue<Slot> released = new ConcurrentLinkedQueue<>();
     private final List<Block> dedicated = new ArrayList<>();
     /** Every block allocated and not yet destroyed, for {@link #shutdown}. */
@@ -248,6 +265,8 @@ final class VkContext {
     /** Bytes uploaded from the host. */
     long uploaded;
     long reclaims;
+    /** Pooled blocks given back without collecting garbage, once the device was full. */
+    long fullReclaims;
     long collections;
     private long createdSinceCollect;
 
@@ -275,6 +294,17 @@ final class VkContext {
     private float timestampPeriod = 1;
     /** Device nanoseconds per shader, with {@link #PROFILE}. */
     final Map<String, Long> shaderNanos = new HashMap<>();
+    /** With {@link #PROFILE}: device nanoseconds from each batch's start to its end, summed. */
+    long batchNanos;
+    /** With {@link #PROFILE}: the device's first batch start and last batch end, in ticks. */
+    long firstTick = -1;
+    long lastTick;
+
+    /** Device nanoseconds from the first batch's start to the last one's end, with {@link #PROFILE}. */
+    long spanNanos() {
+        return firstTick < 0 ? 0 : (long) ((lastTick - firstTick) * (double) timestampPeriod);
+    }
+
     /** Timed dispatches per key of {@link #shaderNanos}. */
     final Map<String, Long> shaderCalls = new HashMap<>();
 
@@ -375,6 +405,11 @@ final class VkContext {
             storage16 = chosen.storage16;
             int16 = chosen.int16;
             coopMatrix = chosen.coopMatrix;
+            coopInt8 = coopMatrix && coopMatrixInt8(physical)
+                    && Boolean.getBoolean("brainiac.vulkan.coopInt8");
+            String dotSwitch = System.getProperty("brainiac.vulkan.integerDot", "");
+            integerDot = ("true".equals(dotSwitch) || "force".equals(dotSwitch))
+                    && integerDot(physical, "force".equals(dotSwitch));
             try (MemoryStack st = stackPush()) {
                 // chained by address: LWJGL's typed pNext setters insert a struct in front of
                 // the existing chain and would drop the links made before
@@ -382,9 +417,11 @@ final class VkContext {
                         .calloc(st).sType$Default().subgroupSizeControl(true).computeFullSubgroups(true);
                 VkPhysicalDeviceCooperativeMatrixFeaturesKHR coop = VkPhysicalDeviceCooperativeMatrixFeaturesKHR
                         .calloc(st).sType$Default().cooperativeMatrix(true).pNext(sizes.address());
+                VkPhysicalDeviceShaderIntegerDotProductFeaturesKHR dot = VkPhysicalDeviceShaderIntegerDotProductFeaturesKHR
+                        .calloc(st).sType$Default().shaderIntegerDotProduct(true).pNext(coopMatrix ? coop.address() : 0);
                 VkPhysicalDeviceVulkan12Features f12 = VkPhysicalDeviceVulkan12Features.calloc(st).sType$Default()
-                        .bufferDeviceAddress(true).vulkanMemoryModel(coopMatrix).shaderFloat16(coopMatrix)
-                        .pNext(coopMatrix ? coop.address() : 0);
+                        .bufferDeviceAddress(true).vulkanMemoryModel(coopMatrix).shaderFloat16(coopMatrix).shaderInt8(coopInt8)
+                        .pNext(integerDot ? dot.address() : coopMatrix ? coop.address() : 0);
                 VkPhysicalDeviceVulkan11Features f11 = VkPhysicalDeviceVulkan11Features.calloc(st).sType$Default()
                         .pNext(f12.address()).storageBuffer16BitAccess(storage16);
                 VkPhysicalDeviceFeatures2 f2 = VkPhysicalDeviceFeatures2.calloc(st).sType$Default()
@@ -396,10 +433,20 @@ final class VkContext {
                 // existing chain, which would drop f2's link to f12
                 VkDeviceCreateInfo dci = VkDeviceCreateInfo.calloc(st).sType$Default().pNext(f2.address())
                         .pQueueCreateInfos(q);
+                List<java.nio.ByteBuffer> extensions = new ArrayList<>();
                 if (coopMatrix) {
-                    dci.ppEnabledExtensionNames(st.pointers(
-                            st.UTF8(KHRCooperativeMatrix.VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME),
-                            st.UTF8(EXTSubgroupSizeControl.VK_EXT_SUBGROUP_SIZE_CONTROL_EXTENSION_NAME)));
+                    extensions.add(st.UTF8(KHRCooperativeMatrix.VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME));
+                    extensions.add(st.UTF8(EXTSubgroupSizeControl.VK_EXT_SUBGROUP_SIZE_CONTROL_EXTENSION_NAME));
+                }
+                if (integerDot) {
+                    extensions.add(st.UTF8(KHRShaderIntegerDotProduct.VK_KHR_SHADER_INTEGER_DOT_PRODUCT_EXTENSION_NAME));
+                }
+                if (!extensions.isEmpty()) {
+                    PointerBuffer names = st.mallocPointer(extensions.size());
+                    for (java.nio.ByteBuffer e : extensions) {
+                        names.put(e);
+                    }
+                    dci.ppEnabledExtensionNames(names.flip());
                 }
                 PointerBuffer pp = st.mallocPointer(1);
                 check(vkCreateDevice(physical, dci, null, pp), "vkCreateDevice");
@@ -687,6 +734,52 @@ final class VkContext {
         }
     }
 
+    /** Whether a device has packed 4 x 8-bit signed integer dot products, accelerated unless {@code supported} suffices. */
+    private static boolean integerDot(VkPhysicalDevice pd, boolean supported) {
+        if (!hasExtension(pd, KHRShaderIntegerDotProduct.VK_KHR_SHADER_INTEGER_DOT_PRODUCT_EXTENSION_NAME)) {
+            return false;
+        }
+        try (MemoryStack st = stackPush()) {
+            VkPhysicalDeviceShaderIntegerDotProductFeaturesKHR f = VkPhysicalDeviceShaderIntegerDotProductFeaturesKHR
+                    .calloc(st).sType$Default();
+            vkGetPhysicalDeviceFeatures2(pd, VkPhysicalDeviceFeatures2.calloc(st).sType$Default().pNext(f.address()));
+            VkPhysicalDeviceShaderIntegerDotProductPropertiesKHR props = VkPhysicalDeviceShaderIntegerDotProductPropertiesKHR
+                    .calloc(st).sType$Default();
+            vkGetPhysicalDeviceProperties2(pd, VkPhysicalDeviceProperties2.calloc(st).sType$Default()
+                    .pNext(props.address()));
+            return f.shaderIntegerDotProduct() && (supported || props.integerDotProduct4x8BitPackedSignedAccelerated());
+        }
+    }
+
+    /** Whether a device has 16 x 16 x 16 signed 8-bit cooperative matrices with 32-bit sums in subgroups, and shaderInt8. */
+    private static boolean coopMatrixInt8(VkPhysicalDevice pd) {
+        try (MemoryStack st = stackPush()) {
+            VkPhysicalDeviceVulkan12Features f12 = VkPhysicalDeviceVulkan12Features.calloc(st).sType$Default();
+            vkGetPhysicalDeviceFeatures2(pd, VkPhysicalDeviceFeatures2.calloc(st).sType$Default().pNext(f12.address()));
+            if (!f12.shaderInt8()) {
+                return false;
+            }
+            IntBuffer ip = st.mallocInt(1);
+            KHRCooperativeMatrix.vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR(pd, ip, null);
+            VkCooperativeMatrixPropertiesKHR.Buffer props = VkCooperativeMatrixPropertiesKHR.calloc(ip.get(0), st);
+            for (int i = 0; i < props.capacity(); i++) {
+                props.get(i).sType$Default();
+            }
+            KHRCooperativeMatrix.vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR(pd, ip, props);
+            for (VkCooperativeMatrixPropertiesKHR c : props) {
+                if (c.MSize() == 16 && c.NSize() == 16 && c.KSize() == 16
+                        && c.AType() == KHRCooperativeMatrix.VK_COMPONENT_TYPE_SINT8_KHR
+                        && c.BType() == KHRCooperativeMatrix.VK_COMPONENT_TYPE_SINT8_KHR
+                        && c.CType() == KHRCooperativeMatrix.VK_COMPONENT_TYPE_SINT32_KHR
+                        && c.ResultType() == KHRCooperativeMatrix.VK_COMPONENT_TYPE_SINT32_KHR
+                        && !c.saturatingAccumulation() && c.scope() == KHRCooperativeMatrix.VK_SCOPE_SUBGROUP_KHR) {
+                    return true;
+                }
+            }
+            return false;
+        }
+    }
+
     /** A host-visible, coherent memory type that is not device-local, on the largest heap; or -1. */
     private static int bulkType(VkPhysicalDeviceMemoryProperties mp) {
         int best = -1;
@@ -760,9 +853,28 @@ final class VkContext {
         drainReleased();
         ArrayDeque<Slot> list = free.get(size);
         Slot s = list == null ? null : list.poll();
+        if (s == null && size > SMALL_SLOT && POOL_LARGER) {
+            // a pooled slot a little larger: buffers sized by the tokens of a step (or a cache's
+            // contents) come in many sizes, and each new one otherwise took new device memory
+            // while freed ones of other sizes sat in the pool, until it spilled
+            s = larger(size, size + size / 4);
+        }
         if (s == null) {
-            if (allocated + (size > SMALL_SLOT ? size : CHUNK) > budget && allocated > 0 && !deviceFull()) {
+            boolean over = allocated + (size > SMALL_SLOT ? size : CHUNK) > budget && allocated > 0;
+            if (over && size > SMALL_SLOT && POOL_LARGER) {
+                s = larger(size, 2 * size);
+            }
+            if (s == null && over && !deviceFull() && collectDue()) {
                 reclaim();
+                list = free.get(size);
+                s = list == null ? null : list.poll();
+            } else if (s == null && over && RECLAIM_WHEN_FULL && pooledDedicated() >= size) {
+                // give back the pooled blocks a new one would go past the budget or spill past.
+                // Without collecting garbage, as reclaim does: at the limit this runs for many
+                // allocations, and collecting each time made reading a conversation many times slower
+                finish();
+                fullReclaims++;
+                destroyPooled();
                 list = free.get(size);
                 s = list == null ? null : list.poll();
             }
@@ -775,14 +887,56 @@ final class VkContext {
         return s;
     }
 
+    /** Whether a slot a little larger than asked may come from the pool, {@code -Dbrainiac.vulkan.poolLarger}. */
+    private static final boolean POOL_LARGER = !"false".equals(System.getProperty("brainiac.vulkan.poolLarger"));
+    /**
+     * Whether pooled blocks are given back once the device filled up, before new ones spill,
+     * {@code -Dbrainiac.vulkan.reclaimWhenFull}.
+     */
+    private static final boolean RECLAIM_WHEN_FULL =
+            !"false".equals(System.getProperty("brainiac.vulkan.reclaimWhenFull"));
+
+    /**
+     * The least time between garbage collections the pool asks for, {@code
+     * -Dbrainiac.vulkan.collectEvery} in milliseconds: at the device's limit nearly every
+     * allocation would otherwise collect, and models that release their tensors gain little.
+     */
+    private static final long COLLECT_EVERY = Long.getLong("brainiac.vulkan.collectEvery", 1000) * 1_000_000L;
+    private long lastCollect = System.nanoTime() - COLLECT_EVERY;
+
+    private boolean collectDue() {
+        return System.nanoTime() - lastCollect >= COLLECT_EVERY;
+    }
+
+    /** A pooled dedicated slot of {@code size} to {@code most} bytes, or null. */
+    private Slot larger(long size, long most) {
+        for (ArrayDeque<Slot> l : free.subMap(size, false, most, true).values()) {
+            Slot s = l.poll();
+            if (s != null) {
+                return s;
+            }
+        }
+        return null;
+    }
+
+    /** Bytes of unused dedicated blocks in the pool: what {@link #reclaim} can give back. */
+    private long pooledDedicated() {
+        long bytes = 0;
+        for (Map.Entry<Long, ArrayDeque<Slot>> e : free.tailMap(SMALL_SLOT, false).entrySet()) {
+            bytes += e.getKey() * e.getValue().size();
+        }
+        return bytes;
+    }
+
     private Slot create(long size) {
         createdSinceCollect += size;
-        if (createdSinceCollect > Math.min(128L << 20, budget / 16)) {
+        if (createdSinceCollect > Math.min(128L << 20, budget / 16) && collectDue()) {
             // Slots return to the pool only once the JVM collects their tensors, which can
             // take long when little Java memory is allocated (inference queues many batches
             // and releases nothing). Ask for it rather than filling the device with new blocks.
             createdSinceCollect = 0;
             collections++;
+            lastCollect = System.nanoTime();
             System.gc();
             drainReleased();
             ArrayDeque<Slot> list = free.get(size);
@@ -814,8 +968,24 @@ final class VkContext {
         Slot s;
         while ((s = released.poll()) != null) {
             inUse -= s.bytes;
+            fresh.add(s);
+        }
+    }
+
+    /**
+     * Slots released since the last command was recorded, kept out of the pool until the next one
+     * is: the operation being recorded may already hold one, taken from a tensor the garbage
+     * collector freed after its slot or address was read (Java ends a local's life at its last
+     * use). Handed out again, it would alias that operation's inputs; given back to the device by
+     * {@link #reclaim}, the command would use a destroyed buffer and the device would be lost.
+     */
+    private final List<Slot> fresh = new ArrayList<>();
+
+    private void pool() {
+        for (Slot s : fresh) {
             free.computeIfAbsent(s.bytes, k -> new ArrayDeque<>()).add(s);
         }
+        fresh.clear();
     }
 
     /**
@@ -825,8 +995,14 @@ final class VkContext {
      * ask for again.
      */
     void reclaim() {
+        reclaim(false);
+    }
+
+    /** @param between whether no operation is being recorded, so slots just released may go too */
+    void reclaim(boolean between) {
         reclaims++;
         finish();
+        lastCollect = System.nanoTime();
         System.gc();
         try {
             Thread.sleep(20);
@@ -834,6 +1010,15 @@ final class VkContext {
             Thread.currentThread().interrupt();
         }
         drainReleased();
+        if (between) {
+            pool();
+        }
+        destroyPooled();
+        reclaimChunks();
+    }
+
+    /** Destroys the dedicated blocks whose slots are pooled; the device must have finished. */
+    private void destroyPooled() {
         for (var it = dedicated.iterator(); it.hasNext(); ) {
             Block b = it.next();
             ArrayDeque<Slot> list = free.get(b.size);
@@ -842,7 +1027,6 @@ final class VkContext {
                 it.remove();
             }
         }
-        reclaimChunks();
     }
 
     private void reclaimChunks() {
@@ -942,7 +1126,7 @@ final class VkContext {
      * even if the device filled up before: for after much memory was released.
      */
     void trim() {
-        reclaim();
+        reclaim(true);
         fullAt = -1;
     }
 
@@ -1089,7 +1273,7 @@ final class VkContext {
         } catch (IOException e) {
             throw new UncheckedIOException(e);
         }
-        long p2 = createPipeline(code, name.startsWith("matmul_coop"));
+        long p2 = createPipeline(code, name.startsWith("matmul_coop") || name.startsWith("attention_coop"));
         pipelines.put(name, p2);
         return p2;
     }
@@ -1167,7 +1351,7 @@ final class VkContext {
                     b.fence = lp.get(0);
                     if (PROFILE) {
                         check(vkCreateQueryPool(device, VkQueryPoolCreateInfo.calloc(st).sType$Default()
-                                .queryType(VK_QUERY_TYPE_TIMESTAMP).queryCount(2 * SUBMIT_EVERY), null, lp),
+                                .queryType(VK_QUERY_TYPE_TIMESTAMP).queryCount(2 * SUBMIT_EVERY + 2), null, lp),
                                 "vkCreateQueryPool");
                         b.queries = lp.get(0);
                     }
@@ -1175,7 +1359,9 @@ final class VkContext {
                 check(vkBeginCommandBuffer(b.commands, VkCommandBufferBeginInfo.calloc(st).sType$Default()
                         .flags(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT)), "vkBeginCommandBuffer");
                 if (PROFILE) {
-                    vkCmdResetQueryPool(b.commands, b.queries, 0, 2 * SUBMIT_EVERY);
+                    vkCmdResetQueryPool(b.commands, b.queries, 0, 2 * SUBMIT_EVERY + 2);
+                    // the batch's own start and end, for the time the device spent on batches at all
+                    vkCmdWriteTimestamp(b.commands, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, b.queries, 2 * SUBMIT_EVERY);
                 }
             }
             current = b;
@@ -1549,6 +1735,9 @@ final class VkContext {
 
     private void recorded(Batch b) {
         b.count++;
+        if (!fresh.isEmpty()) {
+            pool();
+        }
         if (b.count >= SUBMIT_EVERY) {
             submit();
         } else if (b.count >= SUBMIT_IDLE) {
@@ -1572,6 +1761,9 @@ final class VkContext {
             complete(inFlight.poll());
         }
         try (MemoryStack st = stackPush()) {
+            if (PROFILE) {
+                vkCmdWriteTimestamp(b.commands, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, b.queries, 2 * SUBMIT_EVERY + 1);
+            }
             check(vkEndCommandBuffer(b.commands), "vkEndCommandBuffer");
             VkSubmitInfo si = VkSubmitInfo.calloc(st).sType$Default().pCommandBuffers(st.pointers(b.commands));
             check(vkQueueSubmit(queue, si, b.fence), "vkQueueSubmit");
@@ -1597,6 +1789,16 @@ final class VkContext {
                 waitNanos += System.nanoTime() - t;
             }
             check(vkResetFences(device, fence), "vkResetFences");
+        }
+        if (PROFILE) {
+            try (MemoryStack st = stackPush()) {
+                LongBuffer ticks = st.mallocLong(2);
+                check(vkGetQueryPoolResults(device, b.queries, 2 * SUBMIT_EVERY, 2, ticks, 8,
+                        VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT), "vkGetQueryPoolResults");
+                batchNanos += (long) ((ticks.get(1) - ticks.get(0)) * (double) timestampPeriod);
+                firstTick = firstTick < 0 ? ticks.get(0) : Math.min(firstTick, ticks.get(0));
+                lastTick = Math.max(lastTick, ticks.get(1));
+            }
         }
         if (!b.timed.isEmpty()) {
             try (MemoryStack st = stackPush()) {

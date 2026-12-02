@@ -1,0 +1,243 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#include "common.glsl"
+// attention_tile.comp's attention with 8-bit keys and values (Backend.attentionQuantized), on
+// float16 cooperative matrices (16 x 16 x 16, float32 sums), for prompts: flash attention.
+// A work group of 4 subgroups of 32 takes 64 query rows of a key head (its grouped heads'
+// rows, position by position), each subgroup 16 of them, held as matrices in registers. It
+// walks the keys 32 at a time: the block's keys go to shared memory as float16 (level times
+// the row's scale), each subgroup computes its 16 x 32 scores, then per row the new maximum,
+// the weights (as float16) and their sum; the outputs, 16 x D per subgroup in float32 sums,
+// shrink by the change of the maximum, and the block's values (again staged as float16) add
+// the weighted values. Heads of D = 256 components (keys and values). Scores and sums in
+// float32; queries, weights, keys and values rounded to float16.
+#define D 256
+#define BR 64          // query rows per work group
+#define BC 32          // keys per block
+#define SG 4           // subgroups
+#define LOCAL (32 * SG)
+#define DT (D / 16)    // 16-wide pieces of a head
+layout(local_size_x = LOCAL) in;
+layout(buffer_reference, std430, buffer_reference_align = 4) restrict readonly buffer InWords { uint v[]; };
+layout(push_constant) uniform P {
+    In q; InWords k; InFloats ks; InWords v; InFloats vs; Buf z; Buf lse;
+    uint heads; uint kvHeads; uint tq; uint tk; uint rowsPerHead; float scale; uint causal; uint tiles;
+    uint groups;
+} p;
+
+// one buffer, used in turns: the queries as float16 (BR / 2 x D at a time) at the start; then a block of
+// keys or of values as float16 (BC x D), the scores as float32 (BR x BC) and the weights as
+// float16 (BR x BC); at the end each subgroup's 16 x 16 piece of output
+#define KV_AT 0                           // BC * D / 2 words
+#define S_AT (BC * D / 2)                 // BR * BC words
+#define P_AT (S_AT + BR * BC)             // BR * BC / 2 words
+#define WORDS (P_AT + BR * BC / 2)   // 28 KB; the queries are staged in halves of 16 KB
+shared uint buf[WORDS];
+shared float mRow[BR];
+shared float lRow[BR];
+shared float aRow[BR];
+shared int seenRow[BR];
+
+#define ACCM coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+#define MA coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
+#define MB coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
+
+// stages BC rows of 8-bit levels (keys or values) from row c on as float16, rows past last 0
+void stage(InWords levels, InFloats scales, uint base, uint c, uint last) {
+    uint tid = gl_LocalInvocationID.x;
+    for (uint e = tid; e < BC * D / 4; e += LOCAL) {
+        uint r = e / (D / 4);
+        uint w4 = e % (D / 4);
+        uint j = c + r;
+        uint word = 0u;
+        float sc = 0.0;
+        if (j < last) {
+            word = levels.v[(base + j) * (D / 4) + w4];
+            sc = scales.v[base + j];
+        }
+        int w = int(word);
+        vec4 x = vec4(bitfieldExtract(w, 0, 8), bitfieldExtract(w, 8, 8), bitfieldExtract(w, 16, 8),
+                bitfieldExtract(w, 24, 8)) * sc;
+        buf[KV_AT + r * (D / 2) + w4 * 2] = packHalf2x16(x.xy);
+        buf[KV_AT + r * (D / 2) + w4 * 2 + 1] = packHalf2x16(x.zw);
+    }
+}
+
+void main() {
+    uint id = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+    if (id >= p.groups) return;   // whole work groups: barriers stay uniform
+    uint tile = id % p.tiles;
+    uint bh = id / p.tiles;   // batch * kvHeads + key head
+    uint tid = gl_LocalInvocationID.x;
+    uint sg = gl_SubgroupID;
+    uint lane = gl_SubgroupInvocationID;
+    uint group = p.heads / p.kvHeads;
+    uint b = bh / p.kvHeads;
+    uint kvh = bh % p.kvHeads;
+    uint count = group * p.tq;   // the key head's query rows, position by position
+    uint f0 = tile * BR;
+    uint base = bh * p.rowsPerHead;   // the key head's first row of keys and values
+
+    if (tid < BR) {
+        uint f = f0 + tid;
+        int seen = 0;
+        if (f < count) {
+            uint i = f / group;
+            seen = p.causal != 0 ? clamp(int(i + p.tk) - int(p.tq) + 1, 0, int(p.tk)) : int(p.tk);
+        }
+        seenRow[tid] = seen;
+        mRow[tid] = uintBitsToFloat(0xff800000u);
+        lRow[tid] = 0.0;
+    }
+    // the tile's queries, scaled, as float16, half of them at a time (all at once took more than
+    // 32 KB of shared memory); rows past the end 0, seeing no keys
+    MA qa[DT];
+    for (uint half_ = 0; half_ < 2; half_++) {
+        for (uint e = tid; e < (BR / 2) * D / 4; e += LOCAL) {
+            uint r = e / (D / 4);
+            uint d = (e % (D / 4)) * 4;
+            uint f = f0 + half_ * (BR / 2) + r;
+            vec4 x = vec4(0.0);
+            if (f < count) {
+                uint h = kvh * group + f % group;
+                uint at = ((b * p.heads + h) * p.tq + f / group) * D + d;
+                x = vec4(LOAD(p.q, at), LOAD(p.q, at + 1u), LOAD(p.q, at + 2u), LOAD(p.q, at + 3u)) * p.scale;
+            }
+            x = clamp(x, vec4(-65504.0), vec4(65504.0));
+            buf[r * (D / 2) + d / 2] = packHalf2x16(x.xy);
+            buf[r * (D / 2) + d / 2 + 1] = packHalf2x16(x.zw);
+        }
+        barrier();
+        if (sg / 2 == half_) {
+            for (uint t = 0; t < DT; t++) {
+                coopMatLoad(qa[t], buf, ((sg % 2) * 16) * (D / 2) + t * 8, D / 2, gl_CooperativeMatrixLayoutRowMajor);
+            }
+        }
+        barrier();   // every subgroup of this half has its queries: buf is reused
+    }
+    uint last = 0;
+    for (uint r = 0; r < BR; r++) {
+        last = max(last, uint(seenRow[r]));
+    }
+    // which row of its piece each of this invocation's output elements is in: a matrix of row
+    // numbers, loaded as the outputs are laid out
+    for (uint e = lane; e < 256; e += 32) {
+        buf[S_AT + sg * 256 + e] = floatBitsToUint(float(e / 16));
+    }
+    subgroupMemoryBarrierShared();
+    subgroupBarrier();
+    ACCM rows;
+    coopMatLoad(rows, buf, S_AT + sg * 256, 16, gl_CooperativeMatrixLayoutRowMajor);
+    ACCM o[DT];
+    for (uint t = 0; t < DT; t++) {
+        o[t] = ACCM(0.0);
+    }
+    barrier();
+    float ninf = uintBitsToFloat(0xff800000u);
+    ACCM zero = ACCM(0.0);
+    for (uint c = 0; c < last; c += BC) {
+        stage(p.k, p.ks, base, c, last);
+        barrier();
+        // this subgroup's 16 x BC scores: queries times the keys, read as columns
+        // (started from zero by the first product, not set to zero in the loop: AMD's compiler
+        // crashes on accumulators set inside a loop)
+        ACCM s[BC / 16];
+        for (uint t = 0; t < DT; t++) {
+            for (uint j = 0; j < BC / 16; j++) {
+                MB kb;
+                coopMatLoad(kb, buf, KV_AT + (j * 16) * (D / 2) + t * 8, D / 2, gl_CooperativeMatrixLayoutColumnMajor);
+                s[j] = coopMatMulAdd(qa[t], kb, t == 0 ? zero : s[j]);
+            }
+        }
+        for (uint j = 0; j < BC / 16; j++) {
+            coopMatStore(s[j], buf, S_AT + (sg * 16) * BC + j * 16, BC, gl_CooperativeMatrixLayoutRowMajor);
+        }
+        subgroupMemoryBarrierShared();
+        subgroupBarrier();
+        // per row of this subgroup: the new maximum, the weights and their sum (two invocations a row)
+        {
+            uint r = sg * 16 + lane / 2;
+            uint half_ = lane % 2;
+            int seen = seenRow[r];
+            float mx = ninf;
+            for (uint jj = half_ * (BC / 2); jj < (half_ + 1) * (BC / 2); jj++) {
+                float x = uintBitsToFloat(buf[S_AT + r * BC + jj]);
+                mx = c + jj < uint(seen) ? max(mx, x) : mx;
+            }
+            mx = max(mx, subgroupShuffleXor(mx, 1u));
+            float m = mRow[r];
+            float mNew = max(m, mx);
+            float sum = 0.0;
+            for (uint jj = half_ * (BC / 2); jj < (half_ + 1) * (BC / 2); jj += 2) {
+                float x0 = uintBitsToFloat(buf[S_AT + r * BC + jj]);
+                float x1 = uintBitsToFloat(buf[S_AT + r * BC + jj + 1]);
+                float w0 = c + jj < uint(seen) ? exp(x0 - mNew) : 0.0;
+                float w1 = c + jj + 1 < uint(seen) ? exp(x1 - mNew) : 0.0;
+                sum += w0 + w1;
+                buf[P_AT + (r * BC + jj) / 2] = packHalf2x16(vec2(w0, w1));
+            }
+            sum += subgroupShuffleXor(sum, 1u);
+            if (half_ == 0u) {
+                float a = isinf(mNew) ? 1.0 : exp(m - mNew);   // exp(-inf) = 0 when the row had nothing yet
+                aRow[r] = a;
+                mRow[r] = mNew;
+                lRow[r] = lRow[r] * a + sum;
+            }
+        }
+        barrier();   // every subgroup is done with the keys
+        stage(p.v, p.vs, base, c, last);
+        // the outputs shrink by the change of each row's maximum
+        float a[16];
+        for (uint i = 0; i < rows.length(); i++) {
+            a[i] = aRow[sg * 16 + uint(rows[i])];
+        }
+        for (uint t = 0; t < DT; t++) {
+            for (uint i = 0; i < o[t].length(); i++) {
+                o[t][i] *= a[i];
+            }
+        }
+        barrier();
+        // plus the weights times the block's values
+        for (uint j = 0; j < BC / 16; j++) {
+            MA pa;
+            coopMatLoad(pa, buf, P_AT + ((sg * 16) * BC + j * 16) / 2, BC / 2, gl_CooperativeMatrixLayoutRowMajor);
+            for (uint t = 0; t < DT; t++) {
+                MB vb;
+                coopMatLoad(vb, buf, KV_AT + (j * 16) * (D / 2) + t * 8, D / 2, gl_CooperativeMatrixLayoutRowMajor);
+                o[t] = coopMatMulAdd(pa, vb, o[t]);
+            }
+        }
+        barrier();   // the values and weights are rewritten next
+    }
+
+    // each piece of output through shared memory, divided by its row's sum
+    for (uint t = 0; t < DT; t++) {
+        coopMatStore(o[t], buf, sg * 256, 16, gl_CooperativeMatrixLayoutRowMajor);
+        subgroupMemoryBarrierShared();
+        subgroupBarrier();
+        for (uint e = lane; e < 256; e += 32) {
+            uint r = sg * 16 + e / 16;
+            uint f = f0 + r;
+            if (f < count) {
+                uint row = (b * p.heads + kvh * group + f % group) * p.tq + f / group;
+                float l = lRow[r];
+                float x = uintBitsToFloat(buf[sg * 256 + e]);
+                STORE(p.z, row * D + t * 16 + e % 16, ACC(l > 0.0 ? x / l : 0.0));
+            }
+        }
+        subgroupBarrier();
+    }
+    if (tid < BR) {
+        uint f = f0 + tid;
+        if (f < count) {
+            uint row = (b * p.heads + kvh * group + f % group) * p.tq + f / group;
+            float l = lRow[tid];
+            STORE(p.lse, row, ACC(l > 0.0 ? mRow[tid] + log(l) : uintBitsToFloat(0xff800000u)));
+        }
+    }
+}

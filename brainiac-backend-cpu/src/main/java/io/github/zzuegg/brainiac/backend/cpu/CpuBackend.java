@@ -349,12 +349,12 @@ public final class CpuBackend implements Backend {
     }
 
     /** Rows up to which a product with GGUF blocks decodes them row by row; above, it unpacks first. */
-    private static final int BLOCK_ROWS = Integer.getInteger("brainiac.cpu.blockRows", 64);
+    private static final int BLOCK_ROWS = Integer.getInteger("brainiac.cpu.blockRows", 512);
 
     @Override
     public void matmulPacked(Storage a, PackedStorage b, int m, int k, int n, Storage out) {
         if (b instanceof GgmlBlocks blocks && m <= BLOCK_ROWS && !wide(a, out)) {
-            float[] x = data(a);
+            float[] x = BlockKernels.inputs(data(a), blocks, m, SIMD);
             float[] z = data(out);
             int chunks = Math.ceilDiv(n, BlockKernels.CHUNK);
             // decoding a weight costs about as much as 16 multiply-adds: a single row's product

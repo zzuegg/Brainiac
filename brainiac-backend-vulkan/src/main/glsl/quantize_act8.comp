@@ -1,0 +1,34 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+// Quantizes float32 rows [m, k] to 8-bit levels for matmul_coop_q8: one invocation per row
+// and group of `group` values along k, writing the group's levels (four to a word, the
+// lowest byte first) and its scale, max |x| / 127, with the sum of its levels.
+layout(local_size_x = GROUP) in;
+layout(buffer_reference, std430, buffer_reference_align = 4) restrict writeonly buffer OutWords { uint v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8) restrict writeonly buffer OutVec2 { vec2 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) restrict readonly buffer InVec4 { vec4 v[]; };
+layout(push_constant) uniform P { InVec4 x; OutWords q; OutVec2 factors; uint k; uint group; uint work; } p;
+void main() {
+    uint i = gid();
+    if (i >= p.work) return;
+    uint groups = p.k / p.group;
+    uint row = i / groups;
+    uint g = i % groups;
+    uint first = (row * p.k + g * p.group) >> 2;
+    uint words = p.group >> 2;
+    float m = 0.0;
+    for (uint w = 0; w < words; w++) {
+        vec4 v = abs(p.x.v[first + w]);
+        m = max(m, max(max(v.x, v.y), max(v.z, v.w)));
+    }
+    float s = max(m, uintBitsToFloat(0x00800000u)) / 127.0;
+    int sum = 0;
+    for (uint w = 0; w < words; w++) {
+        ivec4 q = clamp(ivec4(roundEven(p.x.v[first + w] / s)), ivec4(-127), ivec4(127));
+        sum += q.x + q.y + q.z + q.w;
+        p.q.v[first + w] = uint(q.x & 0xFF) | (uint(q.y & 0xFF) << 8) | (uint(q.z & 0xFF) << 16)
+                | (uint(q.w & 0xFF) << 24);
+    }
+    p.factors.v[i] = vec2(s, float(sum));
+}

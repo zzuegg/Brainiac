@@ -246,7 +246,7 @@ public final class VulkanBackend implements Backend {
                 + vk.pipelineNanos / 1_000_000 + " ms, waiting " + vk.waitNanos / 1_000_000 + " ms; "
                 + vk.dispatches + " dispatches (" + fusedDispatches + " fused, " + fusedShaders.size()
                 + " shaders generated in " + compileNanos / 1_000_000 + " ms), " + vk.barriers + " barriers, " + vk.submits + " submits, " + vk.waits
-                + " waits, " + vk.finishes + " full waits, " + vk.reclaims + " reclaims, " + vk.collections + " collections, " + (vk.allocated() >> 20) + " MB allocated, " + (vk.spilled() >> 20) + " MB spilled, " + (vk.peakInUse() >> 20) + " MB peak in use; most dispatched: "
+                + " waits, " + vk.finishes + " full waits, " + vk.reclaims + " reclaims, " + vk.fullReclaims + " when full, " + vk.collections + " collections, " + (vk.allocated() >> 20) + " MB allocated, " + (vk.spilled() >> 20) + " MB spilled, " + (vk.peakInUse() >> 20) + " MB peak in use; most dispatched: "
                 + vk.perShader.entrySet().stream().sorted(java.util.Map.Entry.<String, Long>comparingByValue().reversed())
                         .limit(12).map(e -> e.getKey() + " " + e.getValue()).collect(java.util.stream.Collectors.joining(", "))
                 + (VkContext.PROFILE ? profile() : "")
@@ -258,7 +258,11 @@ public final class VulkanBackend implements Backend {
     /** Device time per shader ({@code -Dbrainiac.vulkan.profile=true}): total, then the largest. */
     private String profile() {
         long total = vk.shaderNanos.values().stream().mapToLong(Long::longValue).sum();
-        return String.format(java.util.Locale.ROOT, "; device time %.1f ms: ", total / 1e6)
+        // the dispatches' own time; the batches' time from start to end (with the barriers and
+        // what is not a dispatch); the time from the first batch's start to the last one's end
+        // (with the device idle between batches, waiting for the host)
+        return String.format(java.util.Locale.ROOT, "; device time %.1f ms in dispatches, %.1f ms in batches, %.1f ms"
+                + " from first to last: ", total / 1e6, vk.batchNanos / 1e6, vk.spanNanos() / 1e6)
                 + vk.shaderNanos.entrySet().stream()
                         .sorted(java.util.Map.Entry.<String, Long>comparingByValue().reversed()).limit(16)
                         .map(e -> {
@@ -278,7 +282,7 @@ public final class VulkanBackend implements Backend {
     /** Tests: new device-local blocks fail from now on, so memory spills; false lifts that. */
     synchronized void simulateFullDevice(boolean full) {
         if (full) {
-            vk.reclaim();   // pooled blocks freed, so new tensors need new blocks
+            vk.reclaim(true);   // pooled blocks freed, so new tensors need new blocks
         }
         vk.simulatedLimit = full ? Math.max(1, vk.allocated()) : 0;
     }
@@ -1639,6 +1643,27 @@ public final class VulkanBackend implements Backend {
     }
 
     @Override
+    public boolean hasAttentionPrefix(int[] shape, DType type, boolean quantized) {
+        return quantized ? hasQuantizedAttention(shape, type) : hasAttention(shape, type, false);
+    }
+
+    /**
+     * The rows each head's keys take when the attention reads only the first {@code shape[4]}
+     * of them ({@code shape[7]}, see {@link #hasAttentionPrefix}), or 0 when it reads them all;
+     * the shaders take it in place of the bias's first stride.
+     */
+    private static int prefixMode(int[] shape, Storage bias) {
+        if (shape.length < 8 || shape[7] == shape[4]) {
+            return 0;
+        }
+        if (bias != null || shape[7] < shape[4]) {
+            throw new IllegalArgumentException("the first " + shape[4] + " of " + shape[7] + " keys"
+                    + (bias != null ? " with a bias" : ""));
+        }
+        return shape[7];
+    }
+
+    @Override
     public boolean hasAttentionWithBias(int[] shape, DType type) {
         return hasAttention(shape, type, false);
     }
@@ -1670,6 +1695,15 @@ public final class VulkanBackend implements Backend {
         if (bias != null) {
             eager(vs(bias));
         }
+        if (bias == null && TILED_ATTENTION) {
+            int prefix = prefixMode(shape, null);
+            var push = vk.push().putLong(xq.address()).putLong(xk.address()).putLong(xv.address());
+            tiledAttention(push, "attention_tile", shape, prefix, scale, causal, z, xl, xq.slot(), xk.slot(), xv.slot());
+            done(xq, vs(q));
+            done(xk, vs(k));
+            done(xv, vs(v));
+            return;
+        }
         long rows = (long) shape[0] * shape[1] * shape[3];
         // flash decoding: few rows (one query per head while generating) and many keys share
         // each row's keys out among work groups, enough to fill the device
@@ -1682,9 +1716,11 @@ public final class VulkanBackend implements Backend {
         if (pieces != null) {
             push.putLong(pieces.address());
         }
+        int prefix = prefixMode(shape, bias);
         push.putInt(shape[1]).putInt(shape[2]).putInt(shape[3])
                 .putInt(shape[4]).putInt(shape[5]).putInt(shape[6]).putFloat(scale).putInt(causal ? 1 : 0)
-                .putInt((int) rows).putInt(bias != null ? 1 : 0).putInt(Math.toIntExact(strides[0]))
+                .putInt((int) rows).putInt(prefix > 0 ? 2 : bias != null ? 1 : 0)
+                .putInt(prefix > 0 ? prefix : Math.toIntExact(strides[0]))
                 .putInt(Math.toIntExact(strides[1])).putInt(Math.toIntExact(strides[2]))
                 .putInt(Math.toIntExact(strides[3]));
         if (pieces == null) {
@@ -1790,6 +1826,24 @@ public final class VulkanBackend implements Backend {
                 t.scales().slot()}, x.slot());
     }
 
+    @Override
+    public synchronized boolean copyQuantizedRows(RowQuantizedStorage from, int fromBlock, RowQuantizedStorage to,
+            int toBlock, long outer, int rows) {
+        if (!(from instanceof QRows f && to instanceof QRows t) || f.cols() != t.cols()) {
+            return false;
+        }
+        if (rows == 0 || outer == 0) {
+            return true;
+        }
+        long rowBytes = f.levels().bytes() / ((long) f.rows());   // a byte a value, four to a word
+        for (long o = 0; o < outer; o++) {
+            vk.copy(f.levels().slot(), o * fromBlock * rowBytes, t.levels().slot(), o * toBlock * rowBytes,
+                    rows * rowBytes);
+            vk.copy(f.scales().slot(), o * fromBlock * 4L, t.scales().slot(), o * toBlock * 4L, rows * 4L);
+        }
+        return true;
+    }
+
     private void unpackRows(QRows r, VkStorage z) {
         eager(z);
         vk.push().putLong(r.levels().address()).putLong(r.scales().address()).putLong(z.address()).putInt(r.cols())
@@ -1817,12 +1871,39 @@ public final class VulkanBackend implements Backend {
         if (bias != null) {
             eager(vs(bias));
         }
+        int group = shape[1] / shape[2];
+        if (bias == null && COOP_ATTENTION && vk.coopMatrix && z.dtype == DType.FLOAT32 && shape[5] == 256
+                && shape[6] == 256 && (long) group * shape[3] >= COOP_ATTENTION_ROWS) {
+            // prompts: flash attention on float16 cooperative matrices
+            int tiles = ceil((long) group * shape[3], 64);
+            long groups = (long) shape[0] * shape[2] * tiles;
+            int prefix = prefixMode(shape, null);
+            vk.push().putLong(xq.address()).putLong(qk.levels().address()).putLong(qk.scales().address())
+                    .putLong(qv.levels().address()).putLong(qv.scales().address()).putLong(z.address())
+                    .putLong(l.address()).putInt(shape[1]).putInt(shape[2]).putInt(shape[3]).putInt(shape[4])
+                    .putInt(prefix > 0 ? prefix : shape[4]).putFloat(scale).putInt(causal ? 1 : 0).putInt(tiles)
+                    .putInt(Math.toIntExact(groups));
+            vk.dispatch(shader("attention_coop_q8", DType.FLOAT32), groups, new VkContext.Slot[] {z.slot(), l.slot()},
+                    xq.slot(), qk.levels().slot(), qk.scales().slot(), qv.levels().slot(), qv.scales().slot());
+            done(xq, vs(q));
+            return;
+        }
+        if (bias == null && TILED_ATTENTION) {
+            var push = vk.push().putLong(xq.address()).putLong(qk.levels().address()).putLong(qk.scales().address())
+                    .putLong(qv.levels().address()).putLong(qv.scales().address());
+            tiledAttention(push, "attention_tile_q8", shape, prefixMode(shape, null), scale, causal, z, l, xq.slot(),
+                    qk.levels().slot(), qk.scales().slot(), qv.levels().slot(), qv.scales().slot());
+            done(xq, vs(q));
+            return;
+        }
         long rows = (long) shape[0] * shape[1] * shape[3];
+        int prefix = prefixMode(shape, bias);
         vk.push().putLong(xq.address()).putLong(qk.levels().address()).putLong(qk.scales().address())
                 .putLong(qv.levels().address()).putLong(qv.scales().address()).putLong(z.address())
                 .putLong(l.address()).putLong(xb.address()).putInt(shape[1]).putInt(shape[2]).putInt(shape[3])
                 .putInt(shape[4]).putInt(shape[5]).putInt(shape[6]).putFloat(scale).putInt(causal ? 1 : 0)
-                .putInt((int) rows).putInt(bias != null ? 1 : 0).putInt(Math.toIntExact(strides[0]))
+                .putInt((int) rows).putInt(prefix > 0 ? 2 : bias != null ? 1 : 0)
+                .putInt(prefix > 0 ? prefix : Math.toIntExact(strides[0]))
                 .putInt(Math.toIntExact(strides[1])).putInt(Math.toIntExact(strides[2]))
                 .putInt(Math.toIntExact(strides[3]));
         vk.dispatch(shader("attention_q8", z.dtype), rows, new VkContext.Slot[] {z.slot(), l.slot()}, xq.slot(),
@@ -1831,6 +1912,52 @@ public final class VulkanBackend implements Backend {
             done(xb, vs(bias));
         }
         done(xq, vs(q));
+    }
+
+    /**
+     * Whether attention with 8-bit keys and values runs on cooperative matrices from {@code
+     * -Dbrainiac.vulkan.coopAttentionRows} query rows of a key head on (attention_coop_q8.comp:
+     * flash attention for prompts; {@code -Dbrainiac.vulkan.coopAttention=false}: never). The
+     * scalar tiles read a 27B model's prompt at 67 tokens a second at 128K positions.
+     */
+    private static final boolean COOP_ATTENTION = !"false".equals(System.getProperty("brainiac.vulkan.coopAttention"));
+    private static final int COOP_ATTENTION_ROWS = Integer.getInteger("brainiac.vulkan.coopAttentionRows", 64);
+
+    /**
+     * Whether attention without a bias runs tiled (attention_tile.comp: each block of keys and
+     * values staged once for 16 query rows of a key head, the queries of grouped heads together),
+     * {@code -Dbrainiac.vulkan.tiledAttention=false}: one work group per query row.
+     */
+    private static final boolean TILED_ATTENTION = !"false".equals(System.getProperty("brainiac.vulkan.tiledAttention"));
+    /** Query rows and keys per tile of attention_tile.comp (its ROWS and KEYS). */
+    private static final int TILE_ROWS = 16;
+    private static final int TILE_KEYS = 64;
+
+    /**
+     * Finishes the push constants of attention_tile.comp after its inputs' addresses and
+     * dispatches it: work groups of 16 query rows of a key head, the keys of each shared out
+     * among several (flash decoding) while there are too few to fill the device.
+     */
+    private void tiledAttention(ByteBuffer push, String name, int[] shape, int prefix, float scale, boolean causal,
+            VkStorage z, VkStorage l, VkContext.Slot... reads) {
+        int group = shape[1] / shape[2];
+        int tiles = ceil((long) group * shape[3], TILE_ROWS);
+        long groups = (long) shape[0] * shape[2] * tiles;
+        int parts = (int) Math.max(1, Math.min(ceil(shape[4], TILE_KEYS), ATTENTION_GROUPS / groups));
+        int chunk = ceil(ceil(shape[4], parts), TILE_KEYS) * TILE_KEYS;
+        parts = Math.max(1, ceil(shape[4], chunk));
+        VkStorage pieces = parts > 1 ? raw(groups * parts * TILE_ROWS * (shape[6] + 2), null) : null;
+        push.putLong(z.address()).putLong(l.address()).putLong(pieces == null ? 0 : pieces.address())
+                .putLong(parts > 1 ? counters(groups) : 0).putInt(shape[1]).putInt(shape[2]).putInt(shape[3])
+                .putInt(shape[4]).putInt(shape[5]).putInt(shape[6]).putFloat(scale).putInt(causal ? 1 : 0)
+                .putInt(prefix > 0 ? prefix : shape[4]).putInt(tiles).putInt(parts).putInt(chunk)
+                .putInt(Math.toIntExact(groups * parts));
+        VkContext.Slot[] writes = pieces == null ? new VkContext.Slot[] {z.slot(), l.slot()}
+                : new VkContext.Slot[] {z.slot(), l.slot(), pieces.slot()};
+        vk.dispatch(shader(name, z.dtype), groups * parts, writes, reads);
+        if (pieces != null) {
+            pieces.release();
+        }
     }
 
     /** The longest power-of-two transform one work group computes in shared memory (fft.comp). */
@@ -1923,6 +2050,7 @@ public final class VulkanBackend implements Backend {
         static final int OFFSET_CODES = 8;
         static final int HALF = 16;
         static final int CODEBOOK = 32;
+        static final int CRUMBS = 64;
 
         @Override
         public long size() {
@@ -1970,6 +2098,42 @@ public final class VulkanBackend implements Backend {
 
     /** Rows up to which a product reads packed levels directly; more unpack first. */
     private static final int PACKED_ROWS = 8;
+
+    /**
+     * From how many float32 rows products with 2-bit levels run on integer dot products
+     * (matmul_crumbs_dot.comp), where the device has them: {@code -Dbrainiac.vulkan.dotRows}.
+     * With four rows the float math of matmul_packed.comp was the limit, not the matrix's bytes.
+     */
+    private static final int DOT_ROWS = Integer.getInteger("brainiac.vulkan.dotRows", 3);
+
+    /** Up to eight rows times a packed matrix of 2-bit levels, the rows quantized to 8 bits per group first. */
+    private void matmulCrumbsDot(VkStorage x, Packed p, int m, int k, int n, VkStorage z) {
+        int group = p.group();
+        long work = (long) m * (k / group);
+        VkStorage levels = raw((long) m * k / 4, null);   // four 8-bit levels a word
+        VkStorage factors = raw(2 * work, null);           // scale and sum of levels per row and group
+        vk.push().putLong(x.address()).putLong(levels.address()).putLong(factors.address()).putInt(k).putInt(group)
+                .putInt(Math.toIntExact(work));
+        vk.dispatch(shader("quantize_act8", DType.FLOAT32), groups(work), new VkContext.Slot[] {levels.slot(),
+                factors.slot()}, x.slot());
+        int columnGroups = ceil(n, 128);
+        int pieces = Math.max(1, Math.min(ceil(k, (int) tuning.get("packedPiece")),
+                (int) tuning.get("packedGroups") / columnGroups));
+        int chunk = ceil(ceil(k, pieces), 4) * 4;   // runs of whole words of levels
+        pieces = ceil(k, chunk);
+        int rows = m <= 2 ? 2 : m <= 4 ? 4 : 8;
+        Pieces split = pieces(pieces, m, n, columnGroups, z.dtype);
+        java.nio.ByteBuffer push = vk.push().putLong(levels.address()).putLong(factors.address());
+        p.push(push);
+        push.putLong(z.address()).putLong(split.partsAddress()).putLong(counters.address()).putInt(m).putInt(k)
+                .putInt(n).putInt(group).putInt(p.layout()).putInt(chunk).putInt(pieces).putInt(split.counter())
+                .putInt(p.perSuper()).putFloat(p.shift());
+        vk.dispatch(shader("matmul_crumbs_dot" + rows, DType.FLOAT32), columnGroups, 1, pieces, split.writes(z),
+                p.reads(levels, factors));
+        split.release();
+        levels.release();
+        factors.release();
+    }
     /** Work groups a split attention aims for, and the fewest keys a piece takes. */
     private static final int ATTENTION_GROUPS = Integer.getInteger("brainiac.vulkan.attentionGroups", 256);
     private static final int ATTENTION_PIECE = Integer.getInteger("brainiac.vulkan.attentionPiece", 32);
@@ -1980,6 +2144,40 @@ public final class VulkanBackend implements Backend {
     private static final boolean PACKED_PLANES = !"false".equals(System.getProperty("brainiac.vulkan.packedPlanes"));
     /** Whether levels of at most 16 distinct values go as 4-bit indices into a table ({@code -Dbrainiac.vulkan.packedCodebook=false}: never). */
     private static final boolean PACKED_CODEBOOK = !"false".equals(System.getProperty("brainiac.vulkan.packedCodebook"));
+    /**
+     * Whether 2-bit levels (Q2_K, and the ternary TQ1_0 and PTQ1_0) go four to a byte
+     * ({@code -Dbrainiac.vulkan.packedCrumbs=false}: two, as nibbles): half the memory, so
+     * that a 27B ternary model fits a 16 GB card.
+     */
+    private static final boolean PACKED_CRUMBS = !"false".equals(System.getProperty("brainiac.vulkan.packedCrumbs"));
+
+    /** The most pieces of a one-row wide product of 2-bit levels ({@code -Dbrainiac.vulkan.packedCrumbsWidePieces}). */
+    private static final int PACKED_CRUMBS_WIDE_PIECES = Integer.getInteger("brainiac.vulkan.packedCrumbsWidePieces", 2);
+
+    /** Whether per-width settings of packed products are read ({@code -Dbrainiac.vulkan.packedPerWidth=true}). */
+    private static boolean perWidth() {
+        return Boolean.getBoolean("brainiac.vulkan.packedPerWidth");
+    }
+
+    /**
+     * The fewest columns for which one-row products by 2-bit levels read sixteen columns of four
+     * rows per 16-byte load rather than four columns per word ({@code
+     * -Dbrainiac.vulkan.packedCrumbsWide}): on an RX 9070 XT only the widest of a 27B model's
+     * products (17408 columns) gained, by a tenth, and the narrower ones lost.
+     */
+    private static int packedCrumbsWide() {   // read each time, so that a benchmark can compare
+        return Integer.getInteger("brainiac.vulkan.packedCrumbsWide", 16384);
+    }
+
+    /**
+     * As {@link #packedCrumbsWide} for products of 3 or 4 rows, as speculative decoding checks
+     * guesses with ({@code -Dbrainiac.vulkan.packedCrumbsWideRows}). In a 27B model on an RX 9070
+     * XT the 17408 columns gained by a third, the narrower products lost (1024 columns by half),
+     * and 2 rows were faster four columns per invocation.
+     */
+    private static int packedCrumbsWideRows() {
+        return Integer.getInteger("brainiac.vulkan.packedCrumbsWideRows", 16384);
+    }
     /** Whether factored scales stay factored on the device ({@code -Dbrainiac.vulkan.packedFactors=false}: float32 per group). */
     private static final boolean PACKED_FACTORS = !"false".equals(System.getProperty("brainiac.vulkan.packedFactors"));
 
@@ -2121,6 +2319,36 @@ public final class VulkanBackend implements Backend {
             float[] offsets) {
     }
 
+    /**
+     * 2-bit levels from nibbles ({@code (r / 2) * cols + c}, row r in bits {@code 4 (r % 2)}):
+     * {@code level + 2} at bits {@code 2 (r % 4)} of byte {@code (r / 4) * cols + c}; null if a
+     * level is outside -2 to 1.
+     */
+    private static byte[] crumbs(byte[] nibbles, int rows, int cols) {
+        byte[] out = new byte[rows / 4 * cols];
+        boolean[] bad = new boolean[1];
+        // in parallel over runs of 4 rows, each filling its own bytes
+        java.util.stream.IntStream.range(0, rows / 4).parallel().forEach(run -> {
+            int lo = 2 * run * cols;
+            int hi = lo + cols;
+            int at = run * cols;
+            for (int c = 0; c < cols; c++) {
+                int a = nibbles[lo + c];
+                int b = nibbles[hi + c];
+                int l0 = (a << 28) >> 28;
+                int l1 = (a << 24) >> 28;
+                int l2 = (b << 28) >> 28;
+                int l3 = (b << 24) >> 28;
+                if (l0 < -2 || l0 > 1 || l1 < -2 || l1 > 1 || l2 < -2 || l2 > 1 || l3 < -2 || l3 > 1) {
+                    bad[0] = true;
+                    return;
+                }
+                out[at + c] = (byte) ((l0 + 2) | (l1 + 2) << 2 | (l2 + 2) << 4 | (l3 + 2) << 6);
+            }
+        });
+        return bad[0] ? null : out;
+    }
+
     /** Uploads a packed matrix. */
     private Packed uploadPacked(PackedMatrix matrix) {
         return upload(stage(matrix));
@@ -2158,6 +2386,9 @@ public final class VulkanBackend implements Backend {
             });
             levels = low;
             hi = high;
+        } else if (PACKED_CRUMBS && matrix.nibbles() && bits == 2 && rows % 4 == 0
+                && (levels = crumbs(matrix.data(), rows, cols)) != null) {
+            flags = Packed.CRUMBS;
         } else if (PACKED_CODEBOOK && !matrix.nibbles() && rows % 2 == 0
                 && (table = codebook(matrix.data())) != null) {
             // at most 16 distinct levels (IQ4_NL, IQ4_XS, MXFP4): a 4-bit index each into a table
@@ -2521,13 +2752,39 @@ public final class VulkanBackend implements Backend {
         eager(vs(a), z);
         VkStorage x = as(vs(a), z.dtype);
         // one row, sixteen columns per invocation from 16-byte loads, where the tuning chose it
-        boolean wide = m == 1 && n % 16 == 0 && ((p.layout() >> 8) & 15) == 0 && tuning.get("packedWide") != 0;
+        boolean crumbs = (p.flags() & Packed.CRUMBS) != 0;
+        if (crumbs && vk.integerDot && z.dtype == DType.FLOAT32 && m >= DOT_ROWS && n % 4 == 0 && k % 4 == 0
+                && p.group() % 4 == 0 && k % p.group() == 0 && ((p.layout() >> 8) & 15) == 0) {
+            matmulCrumbsDot(x, p, m, k, n, z);
+            done(x, vs(a));
+            return;
+        }
+        boolean wide = n % 16 == 0 && ((p.layout() >> 8) & 15) == 0 && (crumbs
+                ? n >= (m == 1 ? packedCrumbsWide() : packedCrumbsWideRows()) && m != 2 && m <= 4 && k % 4 == 0
+                        && p.group() % 4 == 0
+                : m == 1 && tuning.get("packedWide") != 0);
+        // per product width, for measuring: -Dbrainiac.vulkan.packedWide.<n>=0|1 and packedPieces.<n>
+        Integer forcedWide = perWidth() ? Integer.getInteger("brainiac.vulkan.packedWide." + n) : null;
+        if (forcedWide != null && m == 1 && n % 16 == 0 && ((p.layout() >> 8) & 15) == 0
+                && (!crumbs || k % 4 == 0 && p.group() % 4 == 0)) {
+            wide = forcedWide != 0;
+        }
         int columnGroups = ceil(n, wide ? 512 : 128);
         // enough pieces to fill the device, of at least PACKED_PIECE rows each, as matvec does:
         // with 256 a 896-wide model ran only 28 work groups and decoded at half f16's speed
         int pieces = Math.max(1, Math.min(ceil(k, (int) tuning.get("packedPiece")),
                 (int) tuning.get("packedGroups") / columnGroups));
-        int chunk = ceil(ceil(k, pieces), 2) * 2;
+        if (wide && crumbs && m == 1) {
+            // in a 27B ternary model on an RX 9070 XT, 2 pieces of the 17408-wide products
+            // decoded 6% faster than the 7 the tuning's work-group count gives
+            pieces = Math.min(pieces, PACKED_CRUMBS_WIDE_PIECES);
+        }
+        Integer forcedPieces = perWidth() ? Integer.getInteger("brainiac.vulkan.packedPieces." + n) : null;
+        if (forcedPieces != null && m == 1) {
+            pieces = Math.max(1, Math.min(forcedPieces, ceil(k, 64)));
+        }
+        int whole = wide && crumbs ? 4 : 2;   // pieces of whole pairs (quads) of rows
+        int chunk = ceil(ceil(k, pieces), whole) * whole;
         pieces = ceil(k, chunk);
         int rows = m == 1 ? 1 : m == 2 ? 2 : m <= 4 ? 4 : 8;
         Pieces split = pieces(pieces, m, n, columnGroups, z.dtype);
@@ -2536,7 +2793,8 @@ public final class VulkanBackend implements Backend {
         push.putLong(z.address()).putLong(split.partsAddress()).putLong(counters.address()).putInt(m).putInt(k)
                 .putInt(n).putInt(p.group()).putInt(p.layout()).putInt(chunk).putInt(pieces).putInt(split.counter())
                 .putInt(p.perSuper()).putFloat(p.shift());
-        vk.dispatch(shader(wide ? "matmul_packed_wide" : "matmul_packed" + rows, z.dtype), columnGroups, 1, pieces,
+        String name = wide ? "matmul_packed_wide" + (rows == 1 ? "" : rows) : "matmul_packed" + rows;
+        vk.dispatch(shader(name, z.dtype), columnGroups, 1, pieces,
                 split.writes(z), p.reads(x));
         split.release();
         done(x, vs(a));
@@ -2552,10 +2810,52 @@ public final class VulkanBackend implements Backend {
     private static final int PACKED_TILE_ROWS =
             PACKED_TILES ? Integer.getInteger("brainiac.vulkan.packedTileRows", Integer.MAX_VALUE) : 0;
 
+    /**
+     * Whether float32 products with a packed matrix (a prompt read through quantized weights)
+     * run on the matrix cores too, their values rounded to float16 as they are staged ({@code
+     * -Dbrainiac.vulkan.coopFloat32=false}: in float32 on the shader cores). On an RX 9070 XT
+     * the shader cores reached about 13.5 TFLOPS on a 27B ternary model's prompt.
+     */
+    private static final boolean COOP_FLOAT32 =
+            !"false".equalsIgnoreCase(System.getProperty("brainiac.vulkan.coopFloat32"));
+    /**
+     * Whether such products round the rows to float16 once, before the product, instead of in
+     * every tile ({@code -Dbrainiac.vulkan.coopHalfRows=false}: in every tile; values past
+     * float16's range become infinite instead of its largest value). 1-3% faster prompts on an
+     * RX 9070 XT, the same perplexity.
+     */
+    private static final boolean COOP_HALF_ROWS = !"false".equals(System.getProperty("brainiac.vulkan.coopHalfRows"));
+    /** Whether float16 rows of whole tiles are read by the cooperative loads straight from memory
+     * instead of staged in shared memory ({@code -Dbrainiac.vulkan.coopDirectA=false}: staged). On
+     * an RX 9070 XT the halved shared memory makes prompts' products 1.43 times as fast. */
+    private static final boolean COOP_DIRECT_A = !"false".equals(System.getProperty("brainiac.vulkan.coopDirectA"));
+    /** From how many rows products with rows read straight from memory take tiles of 256 rows
+     * ({@code -Dbrainiac.vulkan.coopTallFrom}). */
+    private static final int COOP_TALL_FROM = Integer.getInteger("brainiac.vulkan.coopTallFrom", 2048);
+    /** The tile shape of products with packed matrices on matrix cores, an index into the compiled ones
+     * ({@code -Dbrainiac.vulkan.coopPackedShape}, see {@link Tuning#COOP_SHAPES}); by default the tuned one. */
+    private static final Integer COOP_PACKED_SHAPE = Integer.getInteger("brainiac.vulkan.coopPackedShape");
+
     /** matmul's tiles over a packed matrix: no unpacked copy of it, read as levels. */
     private void matmulPackedTiled(VkStorage x, Packed p, int m, int k, int n, VkStorage z) {
-        boolean coop = coop(z.dtype, m);
-        Tuning.CoopShape shape = coop ? coopShape() : null;
+        if (z.dtype == DType.FLOAT32 && x.dtype == DType.FLOAT32 && vk.coopInt8 && coop(DType.FLOAT16, m)
+                && p.group() % 32 == 0 && k % p.group() == 0 && n % 4 == 0) {
+            matmulPackedInt8(x, p, m, k, n, z);
+            return;
+        }
+        boolean single = z.dtype == DType.FLOAT32 && !coop(z.dtype, m);
+        boolean coop = coop(z.dtype, m) || COOP_FLOAT32 && coop(DType.FLOAT16, m) && single;
+        Tuning.CoopShape shape = !coop ? null
+                : COOP_PACKED_SHAPE != null ? Tuning.COOP_SHAPES.get(COOP_PACKED_SHAPE) : coopShape();
+        // the rows rounded to float16 once instead of in every tile that reads them
+        boolean halfRows = coop && single && COOP_HALF_ROWS;
+        // many rows read straight from memory: tiles of 256 rows (on an RX 9070 XT 1.12 times as
+        // fast at 2048 rows; at 1024, 0.9 times: too few work groups)
+        if (halfRows && COOP_DIRECT_A && COOP_PACKED_SHAPE == null && m >= COOP_TALL_FROM && m % 256 == 0
+                && k % 64 == 0 && (shape.suffix().isEmpty() || shape.suffix().equals("t44"))) {
+            shape = Tuning.COOP_SHAPES.get(4);   // m256
+        }
+        VkStorage rows = halfRows ? as(x, DType.FLOAT16) : x;
         int tileM = coop ? shape.rows() : (long) ceil(m, 64) * ceil(n, 64) >= bigTiles() ? 64 : 32;
         int tileN = coop ? shape.cols() : tileM;
         long tiles = (long) ceil(m, tileM) * ceil(n, tileN);
@@ -2569,12 +2869,63 @@ public final class VulkanBackend implements Backend {
         }
         long mn = (long) m * n;
         VkStorage target = splits == 1 ? z : raw(splits * mn, z.dtype, null);
-        java.nio.ByteBuffer push = vk.push().putLong(x.address());
+        java.nio.ByteBuffer push = vk.push().putLong(rows.address());
         p.push(push);
         push.putLong(target.address()).putInt(m).putInt(k).putInt(n).putInt((int) mn).putInt(splits).putInt(chunk)
                 .putInt(p.group()).putInt(p.layout()).putInt(p.perSuper()).putFloat(p.shift());
-        String name = coop ? "matmul_coop_packed" + shape.suffix() : tileM == 64 ? "matmul64p" : "matmul32p";
-        vk.dispatch(shader(name, z.dtype), ceil(n, tileN), ceil(m, tileM), splits, target.slot(), p.reads(x));
+        // whole tiles of rows: read by the cooperative loads straight from memory
+        boolean direct = halfRows && COOP_DIRECT_A && splits == 1 && m % tileM == 0 && k % 64 == 0;
+        String name = coop ? "matmul_coop_packed" + (halfRows ? direct ? "hd" : "h" : "") + shape.suffix()
+                : tileM == 64 ? "matmul64p" : "matmul32p";
+        vk.dispatch(shader(name, z.dtype), ceil(n, tileN), ceil(m, tileM), splits, target.slot(), p.reads(rows));
+        done(rows, x);
+        if (splits > 1) {
+            reduce(ReduceOp.SUM.ordinal(), target, z, mn, splits, mn);
+            target.release();
+        }
+    }
+
+    // A float32 product with a packed matrix on 8-bit integer cooperative matrices
+    // (matmul_coop_q8.comp): the rows quantized to 8 bits per group of the matrix's scales
+    // first (quantize_act8.comp), as llama.cpp reads prompts. Twice the float16 matrices' rate.
+
+    /**
+     * Which build of matmul_coop_q8.comp runs, {@code -Dbrainiac.vulkan.q8Variant}: "" (words
+     * of levels in shared memory), "b" (bytes), and with "n" the integer sums unscaled (wrong
+     * results; for finding what a driver fails to compile).
+     */
+    private static final String Q8_VARIANT = System.getProperty("brainiac.vulkan.q8Variant", "");
+
+    private void matmulPackedInt8(VkStorage x, Packed p, int m, int k, int n, VkStorage z) {
+        int group = p.group();
+        long work = (long) m * (k / group);
+        VkStorage levels = raw((long) m * k / 4, null);           // four 8-bit levels a word
+        VkStorage factors = raw(2 * work, null);                    // scale and sum of levels per row and group
+        eager(x);
+        vk.push().putLong(x.address()).putLong(levels.address()).putLong(factors.address()).putInt(k).putInt(group)
+                .putInt(Math.toIntExact(work));
+        vk.dispatch(shader("quantize_act8", DType.FLOAT32), groups(work), new VkContext.Slot[] {levels.slot(),
+                factors.slot()}, x.slot());
+        int tile = 128;
+        long tiles = (long) ceil(m, tile) * ceil(n, tile);
+        int splits = 1;
+        int chunk = k;
+        if (tiles < splitBelow() && k >= 1024) {
+            splits = (int) Math.min(ceil(k, group), Math.max(2, 2 * splitBelow() / tiles));
+            chunk = ceil(ceil(k, splits), group) * group;   // pieces start at group boundaries
+            splits = ceil(k, chunk);
+        }
+        long mn = (long) m * n;
+        VkStorage target = splits == 1 ? z : raw(splits * mn, z.dtype, null);
+        java.nio.ByteBuffer push = vk.push().putLong(levels.address()).putLong(factors.address());
+        p.push(push);
+        push.putLong(target.address()).putInt(m).putInt(k).putInt(n).putInt((int) mn).putInt(splits).putInt(chunk)
+                .putInt(group).putInt(p.layout()).putInt(p.perSuper()).putFloat(p.shift());
+        VkContext.Slot[] reads = p.reads(levels, factors);
+        vk.dispatch(shader("matmul_coop_q8" + Q8_VARIANT, DType.FLOAT32), ceil(n, tile), ceil(m, tile), splits,
+                target.slot(), reads);
+        levels.release();
+        factors.release();
         if (splits > 1) {
             reduce(ReduceOp.SUM.ordinal(), target, z, mn, splits, mn);
             target.release();
@@ -2771,6 +3122,9 @@ public final class VulkanBackend implements Backend {
 
     /** Pipelines of user kernels, by kernel, number format and source. */
     private final Map<String, String> customShaders = new HashMap<>();
+    /** The same by kernel object (kept while the kernel is), for the calls after the first. */
+    private final Map<io.github.zzuegg.brainiac.tensor.Kernel, Map<DType, String>> customByKernel =
+            new java.util.WeakHashMap<>();
 
     /**
      * Runs a user kernel's shader, compiled on first use for the output's format; kernels
@@ -2791,14 +3145,21 @@ public final class VulkanBackend implements Backend {
         VkStorage[] all = java.util.Arrays.copyOf(originals, inputs.length + 1);
         all[inputs.length] = y;
         eager(all);
-        String key = kernel.name() + "\n" + y.dtype + "\n" + kernel.inputs() + "\n" + kernel.glsl();
-        String name = customShaders.get(key);
+        // by the kernel object first: building the key copies the whole shader text
+        Map<DType, String> known = customByKernel.computeIfAbsent(kernel, k -> new java.util.EnumMap<>(DType.class));
+        String name = known.get(y.dtype);
+        String key = name != null ? null
+                : kernel.name() + "\n" + y.dtype + "\n" + kernel.inputs() + "\n" + kernel.glsl();
+        if (name == null) {
+            name = customShaders.get(key);
+        }
         if (name == null) {
             byte[] code = compiler.compile(compiler.source(kernel.header() + kernel.glsl(), y.dtype));
             name = "custom#" + kernel.name() + "#" + customShaders.size();
             vk.register(name, code);
             customShaders.put(key, name);
         }
+        known.put(y.dtype, name);
         VkStorage[] xs = new VkStorage[inputs.length];
         VkContext.Slot[] reads = new VkContext.Slot[inputs.length];
         for (int i = 0; i < inputs.length; i++) {

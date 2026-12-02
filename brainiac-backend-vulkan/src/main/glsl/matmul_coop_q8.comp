@@ -1,0 +1,196 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#include "common.glsl"
+// matmul_coop.comp's packed product on 8-bit integer cooperative matrices (16 x 16 x 16,
+// int8 with int32 sums), float32 only: rows quantized beforehand by quantize_act8.comp to
+// 8-bit levels with a scale (and the sum of the levels) per group of `group` values of k,
+// times the packed matrix's levels, which are small integers. Each group's integer sums are
+// scaled into float32 sums once the group is done: by the row's scale and the column's scale,
+// plus the column's offset times the sum of the row's levels. Groups are a multiple of BK
+// rows, and the pieces of k start at group boundaries. The float sums are kept in each lane's
+// registers, not in float cooperative matrices, and the integer sums are never reset: each
+// group adds the difference since the last (AMD's compiler crashes on either). The integer sums
+// cannot overflow: |levels| <= 127 * 2 over k <= 17408 stays near 4.4 million.
+#ifndef BM
+#define BM 128
+#endif
+#ifndef BN
+#define BN 128
+#endif
+#ifndef BK
+#define BK 32   // 64 took 37 KB of shared memory, more than the 32 KB devices must allow
+#endif
+#ifndef SGR
+#define SGR 2
+#endif
+#ifndef SGC
+#define SGC 4
+#endif
+#define TM (BM / SGR / 16)
+#define TN (BN / SGC / 16)
+#define LOCAL (32 * SGR * SGC)
+#define SAW (BK / 4 + 4)   // shared row strides in words (four levels each), padded against bank conflicts
+#define SBW (BN / 4 + 4)
+layout(local_size_x = LOCAL) in;
+#include "packed.glsl"
+layout(buffer_reference, std430, buffer_reference_align = 8) restrict readonly buffer InVec2 { vec2 v[]; };
+layout(push_constant) uniform P {
+    InWords a; InVec2 af; InWords q; InWords hi; InWords scaleCodes; InWords offsetCodes; InWords scales;
+    InWords offsets; Buf z;
+    uint m; uint k; uint n; uint strideZ; uint splits; uint chunk; uint group; uint flags; uint perSuper; float shift;
+} p;
+#include "packed_layout.glsl"
+#ifdef BYTES
+// (variant) the levels staged as bytes, loaded into the matrices without reinterpreting words
+shared int8_t tileA[BM * SAW * 4];
+shared int8_t tileB[BK * SBW * 4];
+#define W 1
+#else
+shared uint tileA[BM * SAW];
+shared uint tileB[BK * SBW];
+#define W 4
+#endif
+shared vec2 rowF[BM];      // the row's scale and sum of levels in the current group
+shared vec2 colF[BN];      // the column's scale and offset in the current group
+shared int sums[SGR * SGC * 256];     // one 16 x 16 piece per subgroup
+#define PER (256 / 32)   // a lane's share of a 16 x 16 piece, for subgroups of at least 32
+
+#define ACCI coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+
+uint pack4(ivec4 l) {
+    return uint(l.x & 0xFF) | (uint(l.y & 0xFF) << 8) | (uint(l.z & 0xFF) << 16) | (uint(l.w & 0xFF) << 24);
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint colBase = gl_WorkGroupID.x * BN;
+    uint rowBase = gl_WorkGroupID.y * BM;
+    uint piece = gl_WorkGroupID.z;
+    uint from = (piece % p.splits) * p.chunk;
+    uint to = min(p.k, from + p.chunk);
+    uint groups = p.k / p.group;
+    bool offsets = (p.flags & 2u) != 0;
+    uint sg = gl_SubgroupID;
+    uint lane = gl_SubgroupInvocationID;
+    uint sr = sg / SGC;   // rows sr * TM * 16 .. + TM * 16
+    uint sc = sg % SGC;   // columns sc * TN * 16 .. + TN * 16
+    ACCI acc[TM][TN];
+    float sum[TM][TN][PER];
+    int prev[TM][TN][PER];   // the integer sums at the last group's end
+    for (int i = 0; i < TM; i++) {
+        for (int j = 0; j < TN; j++) {
+            acc[i][j] = ACCI(0);
+            for (int e = 0; e < PER; e++) {
+                sum[i][j][e] = 0.0;
+                prev[i][j][e] = 0;
+            }
+        }
+    }
+    for (uint t = from; t < to; t += BK) {
+        if (t % p.group == 0) {
+            uint g = t / p.group;
+            for (uint r = tid; r < BM; r += LOCAL) {
+                uint gr = rowBase + r;
+                rowF[r] = gr < p.m ? p.af.v[gr * groups + g] : vec2(0);
+            }
+            for (uint c = tid; c < BN; c += LOCAL) {
+                uint gc = colBase + c;
+                float s = gc < p.n ? scaleAt(g, gc) : 0.0;
+                colF[c] = vec2(s, offsets && gc < p.n ? offsetAt(g, gc, s) : 0.0);
+            }
+        }
+        // a: BM x BK levels as words along k; b: BK x BN levels as words along n
+        for (uint w = tid; w < BM * (BK / 4); w += LOCAL) {
+            uint row = w / (BK / 4);
+            uint c = w % (BK / 4);
+            uint gr = rowBase + row;
+            uint word = gr < p.m ? p.a.v[(gr * p.k + t) / 4 + c] : 0u;
+#ifdef BYTES
+            for (uint e = 0; e < 4; e++) {
+                tileA[(row * SAW + c) * 4 + e] = int8_t(bitfieldExtract(int(word), int(8 * e), 8));
+            }
+#else
+            tileA[row * SAW + c] = word;
+#endif
+        }
+        for (uint w = tid; w < BK * (BN / 4); w += LOCAL) {
+            uint br = w / (BN / 4);
+            uint bc = (w % (BN / 4)) * 4;
+            uint gbc = colBase + bc;
+#ifdef BYTES
+            ivec4 l = gbc < p.n ? levels4At(t + br, gbc) : ivec4(0);
+            for (uint e = 0; e < 4; e++) {
+                tileB[br * SBW * 4 + bc + e] = int8_t(l[e]);
+            }
+#else
+            tileB[br * SBW + bc / 4] = gbc < p.n ? pack4(levels4At(t + br, gbc)) : 0u;
+#endif
+        }
+        barrier();
+        for (uint q = 0; q < BK; q += 16) {
+            coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> ma[TM];
+            for (uint i = 0; i < TM; i++) {
+                coopMatLoad(ma[i], tileA, ((sr * TM * 16 + i * 16) * SAW * 4 + q) / W, SAW * 4 / W,
+                        gl_CooperativeMatrixLayoutRowMajor);
+            }
+            for (uint j = 0; j < TN; j++) {
+                coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> mb;
+                coopMatLoad(mb, tileB, (q * SBW * 4 + sc * TN * 16 + j * 16) / W, SBW * 4 / W,
+                        gl_CooperativeMatrixLayoutRowMajor);
+                for (uint i = 0; i < TM; i++) {
+                    acc[i][j] = coopMatMulAdd(ma[i], mb, acc[i][j]);
+                }
+            }
+        }
+#ifndef NO_FLUSH
+        if ((t + BK) % p.group == 0 || t + BK >= to) {
+            // the group is done: its integer sums scaled into the float sums
+            for (uint i = 0; i < TM; i++) {
+                for (uint j = 0; j < TN; j++) {
+                    coopMatStore(acc[i][j], sums, sg * 256, 16, gl_CooperativeMatrixLayoutRowMajor);
+                    subgroupMemoryBarrierShared();
+                    subgroupBarrier();
+                    for (uint e = lane, x = 0; e < 256; e += gl_SubgroupSize, x++) {
+                        vec2 rf = rowF[sr * TM * 16 + i * 16 + e / 16];
+                        vec2 cf = colF[sc * TN * 16 + j * 16 + e % 16];
+                        int now = sums[sg * 256 + e];
+                        sum[i][j][x] += rf.x * (cf.x * float(now - prev[i][j][x]) + cf.y * rf.y);
+                        prev[i][j][x] = now;
+                    }
+                    subgroupBarrier();
+                }
+            }
+        }
+#endif
+        barrier();
+    }
+    uint zBase = piece * p.strideZ;
+    for (uint i = 0; i < TM; i++) {
+        for (uint j = 0; j < TN; j++) {
+            uint row0 = rowBase + sr * TM * 16 + i * 16;
+            uint col0 = colBase + sc * TN * 16 + j * 16;
+#ifdef NO_FLUSH
+            // (variant, for finding what a driver fails to compile: wrong sums) the integer sums as they are
+            coopMatStore(acc[i][j], sums, sg * 256, 16, gl_CooperativeMatrixLayoutRowMajor);
+            subgroupMemoryBarrierShared();
+            subgroupBarrier();
+            for (uint e = lane, x = 0; e < 256; e += gl_SubgroupSize, x++) {
+                sum[i][j][x] = float(sums[sg * 256 + e]);
+            }
+            subgroupBarrier();
+#endif
+            for (uint e = lane, x = 0; e < 256; e += gl_SubgroupSize, x++) {
+                uint row = row0 + e / 16;
+                uint col = col0 + e % 16;
+                if (row < p.m && col < p.n) {
+                    STORE(p.z, zBase + row * p.n + col, sum[i][j][x]);
+                }
+            }
+        }
+    }
+}
