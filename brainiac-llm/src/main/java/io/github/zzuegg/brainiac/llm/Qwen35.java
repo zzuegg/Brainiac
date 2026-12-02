@@ -829,12 +829,40 @@ public final class Qwen35 implements LanguageModel, SelfDrafting, AutoCloseable 
      * {@code H (D x)}; a folded embedding table's rows come back as {@code D (H z)}.
      */
     private record Rotations(int block, Map<Integer, float[]> signs, Set<String> weights, Set<String> inverses,
-            boolean grouped, Config config, Memo memo) {
+            boolean grouped, Config config, Memo memo, int trellisBlock, Map<String, float[]> trellisIn) {
 
         static Rotations of(Gguf g, Config c) {
+            Rotations r = prism(g, c);
+            // Brainiac's trellis-coded matrices (io.Trellis): each has its own input transform,
+            // H (t x), t from its "<name>.trellis_in" vector
+            // equal vectors become one array, so the projections of one input (query, key, value)
+            // share one rotation of it
+            Map<String, float[]> trellisIn = new HashMap<>();
+            List<float[]> distinct = new ArrayList<>();
+            for (String name : g.names()) {
+                if (name.endsWith(".trellis_in")) {
+                    float[] t = floats(g, name);
+                    float[] same = distinct.stream().filter(d -> Arrays.equals(d, t)).findFirst().orElse(null);
+                    if (same == null) {
+                        distinct.add(t);
+                    }
+                    trellisIn.put(name.substring(0, name.length() - ".trellis_in".length()), same == null ? t : same);
+                }
+            }
+            if (trellisIn.isEmpty()) {
+                return r;
+            }
+            if (!r.weights().isEmpty()) {
+                throw new IllegalArgumentException("a file with both prism.hadamard and trellis matrices is not supported");
+            }
+            int tb = ((Number) g.metadata().get("trellis.hadamard_block")).intValue();
+            return new Rotations(r.block(), r.signs(), r.weights(), r.inverses(), r.grouped(), c, r.memo(), tb, trellisIn);
+        }
+
+        private static Rotations prism(Gguf g, Config c) {
             Map<String, Object> m = g.metadata();
             if (!m.containsKey("prism.hadamard.version")) {
-                return new Rotations(0, Map.of(), Set.of(), Set.of(), false, c, new Memo());
+                return new Rotations(0, Map.of(), Set.of(), Set.of(), false, c, new Memo(), 0, Map.of());
             }
             int version = ((Number) m.get("prism.hadamard.version")).intValue();
             if (version != 1 && version != 2) {
@@ -878,12 +906,16 @@ public final class Qwen35 implements LanguageModel, SelfDrafting, AutoCloseable 
                 weights.add("token_embd.weight");   // the tied output reads the latent embedding
             }
             boolean grouped = Boolean.TRUE.equals(m.get("prism.hadamard.gdn_v_grouped"));
-            return new Rotations(block, signs, weights, inverses, grouped, c, new Memo());
+            return new Rotations(block, signs, weights, inverses, grouped, c, new Memo(), 0, Map.of());
         }
 
         /** The transform of a weight's input, or null if it has none. */
         Hadamard forward(String name) {
             int slice = name.indexOf('[');   // one expert of a stack is rotated as its stack is
+            float[] t = trellisIn.get(slice < 0 ? name : name.substring(0, slice));
+            if (t != null) {
+                return new Hadamard(trellisBlock, t, Map.of(), false, config, memo);
+            }
             if (!weights.contains(slice < 0 ? name : name.substring(0, slice))) {
                 return null;
             }
