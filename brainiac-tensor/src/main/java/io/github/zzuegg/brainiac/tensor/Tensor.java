@@ -1187,6 +1187,38 @@ public final class Tensor {
      * @param values the new values: this tensor's shape except along {@code axis}; converted to its type
      */
     public void write(int axis, int start, Tensor values) {
+        writeChecked(axis, start, values);
+    }
+
+    /**
+     * Copies the first {@code rows} rows (along axis -2) of a {@linkplain #quantizedRows
+     * quantized-rows} tensor into the start of this one, which differs from it at most along
+     * that axis: as {@code write(-2, 0, source.slice(-2, 0, rows))}, but on backends that can,
+     * the quantized rows are copied as they are, without their values unpacked in between.
+     *
+     * @param source the rows' tensor
+     * @param rows the rows copied from the start of each block
+     */
+    public void copyRows(Tensor source, int rows) {
+        sameDevice(source);
+        int a = shape.rank() - 2;
+        if (storage instanceof RowQuantizedStorage to && source.storage instanceof RowQuantizedStorage from
+                && dtype() == source.dtype() && a >= 0 && rows <= source.shape.dim(a) && rows <= shape.dim(a)) {
+            int[] dims = shape.toArray();
+            int[] s = source.shape.toArray();
+            boolean same = dims.length == s.length;
+            for (int i = 0; same && i < dims.length; i++) {
+                same = i == a || dims[i] == s[i];
+            }
+            long outer = size() / ((long) dims[a] * dims[a + 1]);
+            if (same && backend().copyQuantizedRows(from, s[a], to, dims[a], outer, rows)) {
+                return;
+            }
+        }
+        write(-2, 0, source.slice(-2, 0, rows));
+    }
+
+    private void writeChecked(int axis, int start, Tensor values) {
         sameDevice(values);
         int a = axis(axis);
         if (isPacked() && !(storage instanceof RowQuantizedStorage && a == shape.rank() - 2)) {
@@ -1768,6 +1800,52 @@ public final class Tensor {
         Storage out = backend.allocateUninitialized((long) d[0] * d[1] * d[3] * d[6], q.dtype());
         Storage lse = backend.allocateUninitialized((long) d[0] * d[1] * d[3], q.dtype());
         backend.attention(q.storage(), k.storage(), v.storage(), d, scale, causal, out, lse);
+        return new Tensor[] {new Tensor(Shape.of(d[0], d[1], d[3], d[6]), q.device, out),
+                new Tensor(Shape.of(d[0], d[1], d[3]), q.device, lse)};
+    }
+
+    /**
+     * {@link #attention(Tensor, Tensor, Tensor, float, boolean)} over the first {@code keys}
+     * positions of {@code k} and {@code v} only, as a key/value cache written step by step
+     * ({@link #write}) into buffers longer than what it holds: the rest is not read. Keys and
+     * values kept as {@linkplain #quantizedRows quantized rows} are read as such where the
+     * backend has a kernel for it.
+     *
+     * @param q queries {@code [batch, heads, tq, dk]}
+     * @param k keys {@code [batch, kvHeads, rows, dk]}
+     * @param v values {@code [batch, kvHeads, rows, dv]}
+     * @param scale the score scale
+     * @param causal whether query {@code i} sees keys only up to {@code i + keys - tq}
+     * @param keys how many positions to read, at most {@code rows}
+     * @return the output {@code [batch, heads, tq, dv]} and each row's log-sum-exp
+     */
+    public static Tensor[] attention(Tensor q, Tensor k, Tensor v, float scale, boolean causal, int keys) {
+        int[] d = attentionShape(q, k, v);
+        if (keys < 1 || keys > d[4]) {
+            throw new IllegalArgumentException("cannot read " + keys + " of " + d[4] + " keys");
+        }
+        boolean quantized = k.storage instanceof RowQuantizedStorage && v.storage instanceof RowQuantizedStorage;
+        int[] e = java.util.Arrays.copyOf(d, 8);
+        e[4] = keys;
+        e[7] = d[4];
+        Backend backend = q.backend();
+        if (!backend.hasAttentionPrefix(e, q.dtype(), quantized)) {
+            Tensor ks = k.slice(2, 0, keys);
+            Tensor vs = v.slice(2, 0, keys);
+            Tensor[] out = attention(q, ks, vs, scale, causal);
+            Tensor.evaluate(java.util.List.of(out));
+            ks.release();
+            vs.release();
+            return out;
+        }
+        Storage out = backend.allocateUninitialized((long) d[0] * d[1] * d[3] * d[6], q.dtype());
+        Storage lse = backend.allocateUninitialized((long) d[0] * d[1] * d[3], q.dtype());
+        if (quantized) {
+            backend.attentionQuantized(q.storage(), (RowQuantizedStorage) k.storage, (RowQuantizedStorage) v.storage,
+                    e, scale, causal, null, new long[4], out, lse);
+        } else {
+            backend.attention(q.storage(), k.storage(), v.storage(), e, scale, causal, out, lse);
+        }
         return new Tensor[] {new Tensor(Shape.of(d[0], d[1], d[3], d[6]), q.device, out),
                 new Tensor(Shape.of(d[0], d[1], d[3]), q.device, lse)};
     }

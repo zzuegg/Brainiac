@@ -74,8 +74,19 @@ public final class Generator {
      * @return this generator
      */
     public Generator cachePrefixes(int capacity) {
+        return cachePrefixes(capacity, Long.MAX_VALUE);
+    }
+
+    /**
+     * Like {@link #cachePrefixes(int)}, the states kept also bounded by their bytes.
+     *
+     * @param capacity the most prompt states kept; 0 turns the cache off and frees it
+     * @param maxBytes the most bytes of states kept
+     * @return this generator
+     */
+    public Generator cachePrefixes(int capacity, long maxBytes) {
         PrefixCache old = prefixes;
-        prefixes = capacity > 0 ? new PrefixCache(model, capacity) : null;
+        prefixes = capacity > 0 ? new PrefixCache(model, capacity, maxBytes) : null;
         if (old != null) {
             old.clear();
         }
@@ -1079,6 +1090,9 @@ public final class Generator {
 
     // ---------------------------------------------------------------- speculative decoding
 
+    /** How many greedy self-drafting steps print their guesses and the model's best ({@code -Dbrainiac.llm.mtpTrace}). */
+    private static final int MTP_TRACE = Integer.getInteger("brainiac.llm.mtpTrace", 0);
+
     /**
      * Speculative decoding (Leviathan et al., 2023; Chen et al., 2023): a small draft model
      * guesses {@code lookahead} tokens one by one, then this generator's model checks them all
@@ -1204,6 +1218,178 @@ public final class Generator {
         target.close();
         small.close();
         return new Speculation(row.finish(), proposed, accepted, targetSteps);
+    }
+
+    /**
+     * Speculative decoding with the model's own draft block ({@link SelfDrafting}, as
+     * multi-token prediction): from the model's last state and chosen token the block guesses
+     * up to {@code lookahead} tokens, the model checks them all in one step and keeps the
+     * longest run it agrees with plus one token of its own, as {@link #speculative(int[],
+     * LanguageModel, int, Options, Listener)} does with a separate draft model. The text
+     * follows the model's distribution exactly; greedy decoding gives the same tokens as
+     * {@link #generate}.
+     *
+     * @param prompt the token ids to continue, one sequence
+     * @param lookahead the most tokens guessed per step
+     * @param options as for {@link #generate}; penalties and a logit bias are not supported
+     * @param listener receives the text as it is written, or {@code null}
+     * @return the result, with the number of tokens guessed and accepted
+     * @throws UnsupportedOperationException if the model has no draft block
+     */
+    public Speculation speculative(int[] prompt, int lookahead, Options options, Listener listener) {
+        if (!(model instanceof SelfDrafting self) || !self.drafts()) {
+            throw new UnsupportedOperationException("the model has no draft block");
+        }
+        if (lookahead < 1) {
+            throw new IllegalArgumentException("lookahead must be at least 1, got " + lookahead);
+        }
+        if (prompt.length == 0) {
+            throw new IllegalArgumentException("empty prompt");
+        }
+        Sampling sampling = options.sampling();
+        if (!sampling.plain()) {
+            throw new IllegalArgumentException("speculative decoding does not support penalties or a logit bias");
+        }
+        Set<Integer> stops = stopTokens(options);
+        Row row = new Row(0, prompt, options, listener);
+        SplittableRandom random = new SplittableRandom(options.seed());
+        LanguageModel.State state = self.draftingState();
+        int proposed = 0;
+        int accepted = 0;
+        int steps = 0;
+        if (options.maxNewTokens() > 0 && sampling.temperature() == 0) {
+            // greedy: only the best tokens come back from the device, and a guess is kept
+            // while it is the model's best
+            int token = (int) model.next(state, new int[][] {prompt}, null).argmax(-1).toArray()[0];
+            steps++;
+            boolean done = row.add(token, stops);
+            int[] pairs = new int[prompt.length];
+            System.arraycopy(prompt, 1, pairs, 0, prompt.length - 1);
+            pairs[prompt.length - 1] = token;
+            int guess = done ? -1 : self.draftStartBest(state, pairs);
+            while (!done) {
+                int[] read = new int[1 + lookahead];
+                read[0] = token;
+                for (int i = 0; i < lookahead; i++) {
+                    read[1 + i] = guess;
+                    if (i + 1 < lookahead) {
+                        guess = self.draftNextBest(state, read[1 + i]);
+                    }
+                }
+                self.draftRewind(state);
+                int base = state.length();
+                float[] best = model.nextAll(state, new int[][] {read}).argmax(-1).toArray();
+                steps++;
+                int keep = 0;
+                while (keep < lookahead && read[1 + keep] == (int) best[keep]) {
+                    keep++;
+                }
+                if (MTP_TRACE > 0 && steps <= MTP_TRACE + 1) {
+                    // the guesses against the model's best, for finding why later guesses miss
+                    System.err.println("mtp step " + (steps - 1) + ": guessed " + Arrays.toString(
+                            Arrays.copyOfRange(read, 1, read.length)) + ", best " + Arrays.toString(best)
+                            + ", kept " + keep);
+                }
+                proposed += lookahead;
+                accepted += keep;
+                int extra = (int) best[keep];
+                for (int i = 0; i < keep && !done; i++) {
+                    done = row.add(read[1 + i], stops);
+                }
+                if (!done) {
+                    done = row.add(extra, stops);
+                }
+                if (done) {
+                    break;
+                }
+                state = state.truncate(base + 1 + keep);
+                int[] next = Arrays.copyOfRange(read, 1, 2 + keep);
+                next[keep] = extra;
+                guess = self.draftStartBest(state, next);
+                token = extra;
+            }
+        } else if (options.maxNewTokens() > 0) {
+            int vocab = model.vocabSize();
+            float[] p = model.next(state, new int[][] {prompt}, null).toArray();
+            steps++;
+            int token = draw(sampling.probabilities(p), random);
+            boolean done = row.add(token, stops);
+            // the draft pairs each prompt state with the token after it
+            int[] pairs = new int[prompt.length];
+            System.arraycopy(prompt, 1, pairs, 0, prompt.length - 1);
+            pairs[prompt.length - 1] = token;
+            float[] q = done ? null : self.draftStart(state, pairs);
+            while (!done) {
+                int[] guess = new int[lookahead];
+                double[][] qs = new double[lookahead][];
+                for (int i = 0; i < lookahead; i++) {
+                    qs[i] = sampling.probabilities(q);
+                    guess[i] = draw(qs[i], random);
+                    if (i + 1 < lookahead) {
+                        q = self.draftNext(state, guess[i]);
+                    }
+                }
+                self.draftRewind(state);
+                // the model reads its own token and every guess in one step
+                int[] read = new int[1 + lookahead];
+                read[0] = token;
+                System.arraycopy(guess, 0, read, 1, lookahead);
+                int base = state.length();
+                float[] all = model.nextAll(state, new int[][] {read}).toArray();
+                steps++;
+                int keep = 0;
+                int extra = -1;
+                for (int i = 0; i < lookahead; i++) {
+                    double[] ps = sampling.probabilities(Arrays.copyOfRange(all, i * vocab, (i + 1) * vocab));
+                    int x = guess[i];
+                    if (random.nextDouble() * qs[i][x] < ps[x]) {
+                        keep++;
+                        continue;
+                    }
+                    double[] rest = new double[vocab];
+                    for (int t = 0; t < vocab; t++) {
+                        rest[t] = Math.max(0, ps[t] - qs[i][t]);
+                    }
+                    extra = draw(rest, random);
+                    break;
+                }
+                proposed += lookahead;
+                accepted += keep;
+                if (extra < 0) {
+                    extra = draw(sampling.probabilities(Arrays.copyOfRange(all, lookahead * vocab,
+                            (lookahead + 1) * vocab)), random);
+                }
+                for (int i = 0; i < keep && !done; i++) {
+                    done = row.add(guess[i], stops);
+                }
+                if (!done) {
+                    done = row.add(extra, stops);
+                }
+                if (done) {
+                    break;
+                }
+                // the model keeps its token and the accepted guesses; the new token waits
+                state = state.truncate(base + 1 + keep);
+                int[] next = new int[keep + 1];
+                System.arraycopy(guess, 0, next, 0, keep);
+                next[keep] = extra;
+                q = self.draftStart(state, next);
+                token = extra;
+            }
+        }
+        state.close();
+        return new Speculation(row.finish(), proposed, accepted, steps);
+    }
+
+    /** The index of the largest value, the first of equal ones. */
+    private static int argmax(float[] x) {
+        int best = 0;
+        for (int i = 1; i < x.length; i++) {
+            if (x[i] > x[best]) {
+                best = i;
+            }
+        }
+        return best;
     }
 
     /**

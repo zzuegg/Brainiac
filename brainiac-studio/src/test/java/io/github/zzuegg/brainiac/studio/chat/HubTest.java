@@ -78,7 +78,7 @@ class HubTest {
         cdn.start();
         files.put("Qwen/Qwen2.5-0.5B-Instruct-GGUF/qwen2.5-0.5b-instruct-q8_0.gguf", gguf("qwen2", 300_000));
         files.put("Qwen/Qwen2.5-0.5B-Instruct-GGUF/qwen2.5-0.5b-instruct-iq4_xs.gguf", gguf("qwen2", 10));
-        files.put("Qwen/Qwen2.5-0.5B-Instruct-GGUF/qwen2.5-0.5b-instruct-tq1_0.gguf", gguf("qwen2", 10));
+        files.put("Qwen/Qwen2.5-0.5B-Instruct-GGUF/qwen2.5-0.5b-instruct-q4_0_4_4.gguf", gguf("qwen2", 10));
         files.put("Qwen/Qwen2.5-0.5B-Instruct-GGUF/qwen2.5-0.5b-instruct-q4_k_m-00001-of-00002.gguf", gguf("qwen2", 10));
         files.put("google/gemma-3-1b-it-GGUF/gemma-3-1b-it-Q4_K_M.gguf", gguf("gemma3", 10));
         files.put("ggml-org/gemma-3-4b-it-GGUF/gemma-3-4b-it-Q4_K_M.gguf", gguf("gemma3", 4000));
@@ -306,9 +306,9 @@ class HubTest {
         // whether a quantization runs is the core's answer: IQ4_XS runs once Gguf reads it
         Map<String, Object> iq = option(l, "qwen2.5-0.5b-instruct-iq4_xs.gguf");
         assertEquals(io.github.zzuegg.brainiac.io.Gguf.formats().contains("IQ4_XS"), iq.get("supported"), iq.toString());
-        Map<String, Object> tq = option(l, "qwen2.5-0.5b-instruct-tq1_0.gguf");
+        Map<String, Object> tq = option(l, "qwen2.5-0.5b-instruct-q4_0_4_4.gguf");
         assertEquals(false, tq.get("supported"));
-        assertTrue(((String) tq.get("reason")).contains("TQ1_0"), tq.toString());
+        assertTrue(((String) tq.get("reason")).contains("Q4_0_4_4"), tq.toString());
         Map<String, Object> split = option(l, "qwen2.5-0.5b-instruct-q4_k_m-00001-of-00002.gguf");
         assertTrue(((String) split.get("reason")).contains("split into 2 parts"), split.toString());
 
@@ -469,7 +469,7 @@ class HubTest {
     @Test
     void unsupportedAndGatedModelsAreRefusedWithAReason() throws Exception {
         IOException iq = assertThrows(IOException.class,
-                () -> hub().download("Qwen/Qwen2.5-0.5B-Instruct-GGUF", "qwen2.5-0.5b-instruct-tq1_0.gguf"));
+                () -> hub().download("Qwen/Qwen2.5-0.5B-Instruct-GGUF", "qwen2.5-0.5b-instruct-q4_0_4_4.gguf"));
         assertTrue(iq.getMessage().contains("cannot run"), iq.getMessage());
         IOException gated = assertThrows(IOException.class, () -> hub().files("meta-llama/Llama-3.2-1B"));
         assertTrue(gated.getMessage().contains("gated"), gated.getMessage());

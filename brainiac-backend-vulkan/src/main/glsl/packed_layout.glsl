@@ -1,7 +1,8 @@
 // Reading a packed matrix (see VulkanBackend.Packed), included after a push constant block p
 // with: InWords q, hi, scaleCodes, offsetCodes, scales, offsets; uint n, group, flags,
 // perSuper; float shift. flags: 1 nibbles, 2 offsets, 4 scale codes, 8 offset codes,
-// 16 float16 scales and offsets, 32 4-bit indices (as nibbles) into a table of 16 signed bytes in hi; bits 8-11 the high bits per level kept in the hi plane,
+// 16 float16 scales and offsets, 32 4-bit indices (as nibbles) into a table of 16 signed bytes in hi,
+// 64 2-bit levels plus 2, four rows per byte (row r at (r / 4) * n + c, bits 2 (r % 4)); bits 8-11 the high bits per level kept in the hi plane,
 // bits 12-15 the bits per level.
 
 uint ubyteAt(InWords w, uint b) {
@@ -14,6 +15,10 @@ int tableAt(uint i) {
 
 // the level at row r, column c
 int levelAt(uint r, uint c) {
+    if ((p.flags & 64u) != 0) {
+        uint b = (r >> 2) * p.n + c;
+        return int(bitfieldExtract(p.q.v[b >> 2], int((b & 3u) * 8u + (r & 3u) * 2u), 2)) - 2;
+    }
     if ((p.flags & 32u) != 0) {
         uint b = (r >> 1) * p.n + c;
         return tableAt(bitfieldExtract(p.q.v[b >> 2], int((b & 3u) * 8u + (r & 1u) * 4u), 4));
@@ -37,6 +42,12 @@ int levelAt(uint r, uint c) {
 
 // the levels of columns c .. c + 3 at row r, c a multiple of 4 and n of 4 (one word each)
 ivec4 levels4At(uint r, uint c) {
+    if ((p.flags & 64u) != 0) {
+        uint w = p.q.v[((r >> 2) * p.n + c) >> 2];
+        int s = int((r & 3u) * 2u);
+        return ivec4(bitfieldExtract(w, s, 2), bitfieldExtract(w, 8 + s, 2), bitfieldExtract(w, 16 + s, 2),
+                     bitfieldExtract(w, 24 + s, 2)) - 2;
+    }
     if ((p.flags & 32u) != 0) {
         uint w = p.q.v[((r >> 1) * p.n + c) >> 2];
         int s = int((r & 1u) * 4u);

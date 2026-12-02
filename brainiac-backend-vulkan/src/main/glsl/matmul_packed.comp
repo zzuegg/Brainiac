@@ -98,6 +98,18 @@ ivec4 planeLevels(uint lw, int ls, uint hw, int hs, int pb) {
                  bitfieldExtract(lw, 24 + ls, 4) | (bitfieldExtract(hw, 24 + hs, pb) << 4));
 }
 
+// the four columns' 2-bit levels of one row, at bit s of each byte of w, as stored (0 to 3;
+// the levels are 2 less, taken off once per group from the sum of a): a shift, a mask and a
+// byte-to-float conversion per column
+ACC4 crumbs4(uint w, int s) {
+    uint b = (w >> s) & 0x03030303u;
+    return ACC4(b & 0xFFu, (b >> 8) & 0xFFu, (b >> 16) & 0xFFu, b >> 24);
+}
+
+// as ACCUMULATE for rows r .. r + 3 (reading a's four values at once was slower on an RX 9070 XT)
+#define ACCUMULATE4(r, l0, l1, l2, l3) { ACCUMULATE(r, l0); ACCUMULATE((r) + 1, l1); ACCUMULATE((r) + 2, l2); \
+    ACCUMULATE((r) + 3, l3); }
+
 void main() {
     uint quad = gl_LocalInvocationID.x;
     uint slice = gl_LocalInvocationID.y;
@@ -119,7 +131,8 @@ void main() {
         total[i] = ACC4(0.0);
     }
     uint planeBits = (p.flags >> 8) & 15u;
-    uint mode = (p.flags & 32u) != 0 ? 3u : planeBits != 0 ? 2u : (p.flags & 1u) != 0 ? 1u : 0u;
+    uint mode = (p.flags & 32u) != 0 ? 3u : (p.flags & 64u) != 0 ? 4u : planeBits != 0 ? 2u
+            : (p.flags & 1u) != 0 ? 1u : 0u;
     int bias = 1 << (int((p.flags >> 12) & 15u) - 1);
     if (mode == 3u && quad < 16 && slice == 0) {
         table[quad] = tableAt(quad);
@@ -138,7 +151,7 @@ void main() {
             }
             // a loop per layout, each reading a word of levels once for the rows it holds
             // (r and stop are even: groups and runs have an even number of rows)
-            uint stride = p.n >> 2;   // words per row (per two rows with 4-bit levels)
+            uint stride = p.n >> 2;   // words per row (per two rows with 4-bit levels, four with 2-bit)
             if (words && mode == 1u) {
                 // two words of levels read before either is used, so more loads are in flight
                 for (; r + 4 <= stop; r += 4) {
@@ -191,6 +204,33 @@ void main() {
                     ACCUMULATE(r, ACC4(planeLevels(lw, 0, hw, hs, pb) - bias));
                     ACCUMULATE(r + 1, ACC4(planeLevels(lw, 4, hw, hs + pb, pb) - bias));
                 }
+            } else if (words && mode == 4u) {
+                // 2-bit levels: a word holds four rows of the four columns; to a multiple of
+                // four rows, then eight at a time from two words, then the rest
+                for (; r < stop && (r & 3u) != 0u; r++) {
+                    ACCUMULATE(r, crumbs4(p.q.v[((r >> 2) * p.n + c) >> 2], int((r & 3u) * 2u)));
+                }
+                // sixteen rows from four words read before any is used, so more loads are in
+                // flight: a word holds only sixteen levels, and a token's product has few
+                // invocations per column
+                for (; r + 16 <= stop; r += 16) {
+                    uint at = ((r >> 2) * p.n + c) >> 2;
+                    uint w0 = p.q.v[at];
+                    uint w1 = p.q.v[at + stride];
+                    uint w2 = p.q.v[at + 2 * stride];
+                    uint w3 = p.q.v[at + 3 * stride];
+                    ACCUMULATE4(r, crumbs4(w0, 0), crumbs4(w0, 2), crumbs4(w0, 4), crumbs4(w0, 6));
+                    ACCUMULATE4(r + 4, crumbs4(w1, 0), crumbs4(w1, 2), crumbs4(w1, 4), crumbs4(w1, 6));
+                    ACCUMULATE4(r + 8, crumbs4(w2, 0), crumbs4(w2, 2), crumbs4(w2, 4), crumbs4(w2, 6));
+                    ACCUMULATE4(r + 12, crumbs4(w3, 0), crumbs4(w3, 2), crumbs4(w3, 4), crumbs4(w3, 6));
+                }
+                for (; r + 4 <= stop; r += 4) {
+                    uint w = p.q.v[((r >> 2) * p.n + c) >> 2];
+                    ACCUMULATE4(r, crumbs4(w, 0), crumbs4(w, 2), crumbs4(w, 4), crumbs4(w, 6));
+                }
+                for (; r < stop; r++) {
+                    ACCUMULATE(r, crumbs4(p.q.v[((r >> 2) * p.n + c) >> 2], int((r & 3u) * 2u)));
+                }
             } else if (words && mode == 3u) {
                 for (; r < stop; r += 2) {
                     uint w = p.q.v[((r >> 1) * p.n + c) >> 2];
@@ -224,6 +264,11 @@ void main() {
             } else {
                 for (; r < stop; r++) {
                     ACCUMULATE(r, levels(r, c, false));
+                }
+            }
+            if (words && mode == 4u) {
+                for (uint i = 0; i < ROWS; i++) {
+                    part[i] -= ACC4(2.0 * sum[i]);   // the levels as stored are 2 more
                 }
             }
             vec4 sf = scales4(g, c, words);

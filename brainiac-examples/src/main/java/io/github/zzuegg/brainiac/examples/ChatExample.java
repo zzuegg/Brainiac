@@ -3,7 +3,9 @@ package io.github.zzuegg.brainiac.examples;
 import io.github.zzuegg.brainiac.io.ChatTemplate;
 import io.github.zzuegg.brainiac.io.PretrainedTokenizer;
 import io.github.zzuegg.brainiac.llm.Generator;
+import io.github.zzuegg.brainiac.llm.LanguageModel;
 import io.github.zzuegg.brainiac.llm.Llama;
+import io.github.zzuegg.brainiac.llm.Qwen35;
 import io.github.zzuegg.brainiac.llm.Sampling;
 import io.github.zzuegg.brainiac.tensor.DType;
 import io.github.zzuegg.brainiac.tensor.Device;
@@ -101,8 +103,11 @@ public final class ChatExample {
             dtype = defaultType(path, device);
         }
         long start = System.nanoTime();
-        Llama model;
-        if (cpuExperts) {
+        LanguageModel language = null;
+        Llama model = null;
+        if (Qwen35.reads(path)) {
+            language = Qwen35.load(path, device);   // Qwen3.5 and PrismML's Bonsai: delta net layers
+        } else if (cpuExperts) {
             model = Llama.loadExpertsOnCpu(path, device, dtype, gpuExpertLayers);
             if (expertCacheGb > 0) {
                 model.cacheExperts(device, (long) (expertCacheGb * 1e9));
@@ -113,15 +118,18 @@ public final class ChatExample {
         } else {
             model = Llama.load(path, device, dtype);
         }
-        model.quantizeCache(kv8);
-        if (fuse) {
-            model.fuseProjections();
+        if (model != null) {
+            model.quantizeCache(kv8);
+            if (fuse) {
+                model.fuseProjections();
+            }
+            language = model;
         }
         PretrainedTokenizer tok = PretrainedTokenizer.load(path);
-        System.out.printf("%s on %s as %s, loaded in %.1f s%n", model, device, dtype, (System.nanoTime() - start) / 1e9);
+        System.out.printf("%s on %s as %s, loaded in %.1f s%n", language, device, dtype, (System.nanoTime() - start) / 1e9);
         Set<Integer> stops = Generator.stopTokens(path, tok);
         Sampling sampling = temperature == 0 ? Sampling.GREEDY : Sampling.temperature(temperature).withTopP(topP);
-        Generator gen = new Generator(model, tok);
+        Generator gen = new Generator(language, tok);
         List<Map<String, Object>> history = new ArrayList<>();
         BufferedReader in = new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8));
         long seed = 1;
@@ -153,10 +161,10 @@ public final class ChatExample {
             int tokens = tok.encode(answer, false).length;
             System.out.printf(Locale.ROOT, "%n[%d prompt tokens, %d new tokens in %.1f s: %.1f tokens/s]%n",
                     promptTokens, tokens, seconds, tokens / seconds);
-            if (expertCacheGb > 0) {
+            if (model != null && expertCacheGb > 0) {
                 System.out.println("[" + model.expertCacheStats() + "]");
             }
-            if (cpuExperts) {
+            if (model != null && cpuExperts) {
                 System.out.println("[" + model.readAheadStats() + "]");
             }
             history.add(ChatTemplate.message("assistant", answer));

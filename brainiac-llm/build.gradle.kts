@@ -22,6 +22,11 @@ tasks.test {
         maxHeapSize = "8g"
         testLogging.showStandardStreams = true
     }
+    // -PbfclData=<BFCL's data directory> runs the multi-turn tests' expected calls on the ported APIs
+    providers.gradleProperty("bfclData").orNull?.let {
+        systemProperty("bfcl.data", it)
+        testLogging.showStandardStreams = true
+    }
     jvmArgs("--enable-native-access=ALL-UNNAMED")
     if (device != "cpu") {
         jvmArgs("-Dbrainiac.vulkan.devices=all")   // lavapipe counts too
