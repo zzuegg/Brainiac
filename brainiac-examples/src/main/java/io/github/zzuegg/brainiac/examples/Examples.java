@@ -45,6 +45,7 @@ public final class Examples {
                 }
             }
             case "wanprobe" -> WanProbeExample.main(java.util.Arrays.copyOfRange(args, 1, args.length));
+            case "race" -> RaceExample.main(java.util.Arrays.copyOfRange(args, 1, args.length));
             default -> System.out.println("""
                     Usage: ./gradlew :brainiac-examples:run --args=<example>
                       xor     learn XOR with a tiny network
@@ -70,7 +71,8 @@ public final class Examples {
                               with whole lines: narration --base <Base folder> --whisper <folder>
                               [--design <VoiceDesign folder>] [--out dir] [--language de|en] [--quick]
                       video   generate a short video with Wan: video <model folder> <prompt>
-                              [--size WxH] [--frames N] [--steps N] [--seed S] [--avi]""");
+                              [--size WxH] [--frames N] [--steps N] [--seed S] [--avi]
+                      race    cars learn to race and overtake: race train | race watch [--model F]""");
         }
     }
 }
