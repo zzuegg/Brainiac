@@ -9,8 +9,8 @@ public final class Tracker {
     final RlResult result = new RlResult();
     private final RlListener listener;
     private long steps;
-    private int episodeSteps;
-    private double episodeReward;
+    private int[] episodeSteps = new int[1];
+    private double[] episodeReward = new double[1];
 
     /**
      * Creates a tracker.
@@ -28,15 +28,31 @@ public final class Tracker {
      * @return whether the episode ended
      */
     public boolean step(Environment.Step s) {
+        return step(0, s);
+    }
+
+    /**
+     * Records a step of one of several environments run side by side; each keeps its own
+     * episode length and return.
+     *
+     * @param env the environment's index
+     * @param s the step
+     * @return whether that environment's episode ended
+     */
+    public boolean step(int env, Environment.Step s) {
+        if (env >= episodeSteps.length) {
+            episodeSteps = java.util.Arrays.copyOf(episodeSteps, env + 1);
+            episodeReward = java.util.Arrays.copyOf(episodeReward, env + 1);
+        }
         steps++;
-        episodeSteps++;
-        episodeReward += s.reward();
+        episodeSteps[env]++;
+        episodeReward[env] += s.reward();
         result.steps(steps);
         if (s.done()) {
-            Episode e = new Episode(result.episodes().size() + 1, episodeSteps, episodeReward, steps);
+            Episode e = new Episode(result.episodes().size() + 1, episodeSteps[env], episodeReward[env], steps);
             result.add(e);
-            episodeSteps = 0;
-            episodeReward = 0;
+            episodeSteps[env] = 0;
+            episodeReward[env] = 0;
             listener.onEpisode(e, result);
             return true;
         }

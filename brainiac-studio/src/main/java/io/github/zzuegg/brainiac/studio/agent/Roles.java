@@ -180,7 +180,8 @@ public final class Roles {
         List<Role> chain = new ArrayList<>();
         for (String at = want; at != null; ) {
             String here = at;
-            Role r = get(here).orElseThrow(() -> new IllegalArgumentException("there is no role " + here));
+            Role r = get(here).orElseThrow(() -> new IllegalArgumentException("there is no role " + here + "; the roles are "
+                    + String.join(", ", list().stream().map(Role::id).toList())));
             if (chain.stream().anyMatch(c -> c.id().equals(r.id()))) {
                 throw new IllegalArgumentException("the role " + want + " extends itself through " + r.id());
             }
@@ -207,15 +208,15 @@ public final class Roles {
                 instructions.append(r.instructions());
             }
             if (r.tools() != null) {
-                tools = new LinkedHashSet<>(r.tools());
+                tools = new LinkedHashSet<>(r.tools().stream().map(ToolNames::current).toList());
             }
             if (!r.addTools().isEmpty()) {
                 if (tools != null) {
-                    tools.addAll(r.addTools());
+                    tools.addAll(r.addTools().stream().map(ToolNames::current).toList());
                 }
             }
             if (tools != null) {
-                tools.removeAll(r.removeTools());
+                tools.removeAll(r.removeTools().stream().map(ToolNames::current).toList());
             }
             if (r.model() != null) {
                 model = r.model();

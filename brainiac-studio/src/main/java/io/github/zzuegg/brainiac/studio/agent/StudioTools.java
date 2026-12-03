@@ -32,6 +32,7 @@ import java.util.Optional;
  * <p>Tools marked {@link Acts} change something, spend money or use the GPU; an agent running in
  * {@code ask} mode waits for the user's approval before calling them.
  */
+@ToolGroup(id = "models", summary = "chat models, Hugging Face, training runs, images and speech")
 public final class StudioTools implements RiskRefiner {
 
     /** Marks a tool that changes something, spends money or keeps the machine busy. */
@@ -196,10 +197,7 @@ public final class StudioTools implements RiskRefiner {
 
     @Override
     public List<Reach.Access> reach(String tool, Map<String, Object> arguments) {
-        return switch (tool) {
-            case "read_project_file", "list_project_files" -> Reach.of(arguments, false, "path");
-            default -> List.of();
-        };
+        return List.of();
     }
 
     // ---------------------------------------------------------------- models
@@ -295,14 +293,19 @@ public final class StudioTools implements RiskRefiner {
     @Tools.Tool(name = "draw_image", value = "Draws pictures and saves them. 'auto' uses the project's image route: "
             + "its model and runner, on this PC or a remote machine.")
     @Tier(value = Risk.COMPUTE, what = "draws pictures, which uses the GPU or a paid provider", medium = "image", media = true)
-    @Returns("{model, files: [path]}")
+    @Returns("{model, files: [path], seeds?: [number]}")
     public Map<String, Object> drawImage(@Tools.Param("what the picture shows") String prompt,
             @Tools.Param("a model key, or 'auto' for the project's route") Optional<String> model,
             @Tools.Param("1:1, 4:3, 3:4, 16:9 or 9:16") Optional<String> aspect,
             @Tools.Param("how many, 1 to 4") Optional<Integer> count) {
         try {
-            return made(chat.images(model.orElse(ChatService.AUTO), prompt, aspect.orElse("1:1"),
-                    Math.clamp(count.orElse(1), 1, 4), null));
+            ChatService.Drawn d = chat.pictures(model.orElse(ChatService.AUTO), prompt, aspect.orElse("1:1"),
+                    Math.clamp(count.orElse(1), 1, 4), null);
+            Map<String, Object> out = made(d.generated());
+            if (!d.seeds().isEmpty()) {
+                out.put("seeds", d.seeds());
+            }
+            return out;
         } catch (IOException e) {
             throw new UncheckedIOException(e.getMessage(), e);
         } catch (InterruptedException e) {
@@ -318,15 +321,29 @@ public final class StudioTools implements RiskRefiner {
      * @param voice the voice
      * @return the model used and where the audio was saved
      */
-    @Tools.Tool(name = "make_speech", value = "Speaks text and saves the audio. 'auto' uses the project's speech route: "
-            + "its model and runner, on this PC or a remote machine.")
+    @Tools.Tool(name = "list_voices", value = "Lists the voices a speech model has, by their exact names, so make_speech "
+            + "can use one. 'auto' is the model make_speech uses without one.")
+    @Returns("{model, voices: [name], names?: {name: description}, mix?, clones?}")
+    public Map<String, Object> listVoices(@Tools.Param("a speech model key, or 'auto'") Optional<String> model) {
+        try {
+            return chat.voices(model.orElse(ChatService.AUTO));
+        } catch (IOException e) {
+            throw new UncheckedIOException(e.getMessage(), e);
+        }
+    }
+
+        @Tools.Tool(name = "make_speech", value = "Speaks text and saves the audio. 'auto' uses the project's speech route: "
+            + "its model and runner, on this PC or a remote machine. "
+            + "Voices are model-specific: get their exact names with list_voices; a wrong one is an error.")
     @Tier(value = Risk.COMPUTE, what = "makes audio, which uses the GPU or a paid provider", medium = "speech", media = true)
     @Returns("{model, files: [path]}")
     public Map<String, Object> makeSpeech(@Tools.Param("the words to say") String text,
             @Tools.Param("a model key, or 'auto' for the project's route") Optional<String> model,
-            @Tools.Param("the voice's name, if the model has voices") Optional<String> voice) {
+            @Tools.Param("the voice's exact name from list_voices; left out, the model's own voice") Optional<String> voice) {
         try {
-            return made(chat.speech(model.orElse(ChatService.AUTO), text, voice.orElse(""), 1, "", "wav", null));
+            Map<String, Object> m = made(chat.speech(model.orElse(ChatService.AUTO), text, voice.orElse(""), 1, "", "wav", null));
+            m.put("voice", voice.filter(v -> !v.isBlank()).orElse("the model's own"));
+            return m;
         } catch (IOException e) {
             throw new UncheckedIOException(e.getMessage(), e);
         } catch (InterruptedException e) {
@@ -342,81 +359,6 @@ public final class StudioTools implements RiskRefiner {
         return m;
     }
 
-    // ---------------------------------------------------------------- the project's files
-
-    /**
-     * Lists files in the project's folder.
-     *
-     * @param path a folder inside it
-     * @return the entries
-     */
-    @Tools.Tool(name = "list_project_files", value = "Lists the files and folders in the project's folder, or in a "
-            + "folder inside it, or a folder elsewhere, which the user's rules may make ask first.")
-    @Returns("{folder, entries: [{name, folder, bytes}]}")
-    public Map<String, Object> listProjectFiles(@Tools.Param("a folder relative to the project's folder, or a full path elsewhere; empty for the top")
-            Optional<String> path) {
-        Path dir = Reach.file(path.orElse(""));
-        if (!Files.isDirectory(dir)) {
-            throw new IllegalArgumentException(path.orElse("") + " is not a folder");
-        }
-        List<Map<String, Object>> out = new ArrayList<>();
-        try (java.util.stream.Stream<Path> s = Files.list(dir)) {
-            for (Path p : s.sorted().limit(500).toList()) {
-                Map<String, Object> e = new LinkedHashMap<>();
-                e.put("name", p.getFileName().toString());
-                e.put("folder", Files.isDirectory(p));
-                if (Files.isRegularFile(p)) {
-                    e.put("bytes", Files.size(p));
-                }
-                out.add(e);
-            }
-        } catch (IOException e) {
-            throw new UncheckedIOException(e.getMessage(), e);
-        }
-        return Map.of("folder", dir.toString(), "entries", out);
-    }
-
-    /**
-     * Reads a text file in the project's folder.
-     *
-     * @param path the file inside it
-     * @param offset the first character
-     * @param limit how many characters
-     * @return the part, with where it is in the file
-     */
-    @Tools.Tool(name = "read_project_file", value = "Reads a text file in the project's folder, a part at a time: "
-            + "up to 'limit' characters (12000 if left out) from character 'offset'. The answer says how long the file "
-            + "is, so you can read on.")
-    @Tier(value = Risk.READ, resultChars = 16_000)
-    @Returns("text: the file's text, perhaps a part of it with a note on where the rest is")
-    public String readProjectFile(@Tools.Param("the file, relative to the project's folder, or a full path elsewhere") String path,
-            @Tools.Param("the character to start at, 0 if left out") Optional<Integer> offset,
-            @Tools.Param("how many characters, 12000 if left out, at most 15000") Optional<Integer> limit) {
-        Path f = Reach.file(path);
-        if (!Files.isRegularFile(f)) {
-            throw new IllegalArgumentException("there is no file " + path);
-        }
-        String text;
-        try {
-            if (Files.size(f) > READ_BYTES) {
-                throw new IllegalArgumentException(path + " is over 32 MB; search it with search_files instead");
-            }
-            text = Files.readString(f, java.nio.charset.StandardCharsets.UTF_8);
-        } catch (java.nio.charset.MalformedInputException e) {
-            throw new IllegalArgumentException(path + " is not a text file");
-        } catch (IOException e) {
-            throw new UncheckedIOException(e.getMessage(), e);
-        }
-        int from = Math.clamp(offset.orElse(0), 0, text.length());
-        int to = Math.min(text.length(), from + Math.clamp(limit.orElse(12_000), 1, 15_000));
-        if (from == 0 && to == text.length()) {
-            return text;
-        }
-        return "[characters " + from + " to " + to + " of " + text.length() + (to < text.length()
-                ? "; read on with offset " + to : "") + "]\n" + text.substring(from, to);
-    }
-
-    private static final long READ_BYTES = 32L << 20;
 
     // the project the call belongs to
     private static Project project() {

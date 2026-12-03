@@ -66,6 +66,13 @@ public interface ChatProvider {
         if (medium.equals("text")) {
             return preferred(models);
         }
+        if (medium.equals("vision")) {
+            // the provider's usual chat model when it sees, not whichever seeing model is listed first
+            ModelInfo usual = preferred(models);
+            if (usual != null && usual.media().contains("vision")) {
+                return usual;
+            }
+        }
         return models.stream().filter(m -> m.media().contains(medium)).findFirst().orElse(null);
     }
 
@@ -182,6 +189,25 @@ public interface ChatProvider {
     default Media speak(String model, String text, String voice, double speed, java.util.function.BooleanSupplier stop)
             throws IOException, InterruptedException {
         throw new IOException(name() + " does not speak");
+    }
+
+    /**
+     * Speaks a text with one of this provider's speech models, as described in words where the
+     * model follows instructions (by default the words are dropped).
+     *
+     * @param model the model's id
+     * @param text what to say
+     * @param voice the voice, or an empty string for the model's own
+     * @param speed 1 for the usual speed
+     * @param instructions how to say it, or an empty string
+     * @param stop asked now and then whether to give up
+     * @return the audio, a WAV
+     * @throws IOException if it has no such model or the speaking fails
+     * @throws InterruptedException if interrupted while waiting
+     */
+    default Media speak(String model, String text, String voice, double speed, String instructions,
+            java.util.function.BooleanSupplier stop) throws IOException, InterruptedException {
+        return speak(model, text, voice, speed, stop);
     }
 
     /**

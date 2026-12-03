@@ -1825,6 +1825,23 @@ public final class Llama implements LanguageModel {
         return new Tensor[] {logits, hidden[0]};
     }
 
+    /**
+     * As {@link #nextWithHidden(State, int[][], boolean[][])}, with outside embeddings in
+     * place of a placeholder token (see {@link #forward(int[][], int, Tensor)}). A model
+     * that reads only embeddings, such as a speech model whose every input is a sum of
+     * codec and text embeddings, passes the placeholder at every step.
+     *
+     * @param state the state; updated
+     * @param tokens the new tokens per sequence
+     * @param placeholder the token the embeddings replace
+     * @param embeddings {@code [occurrences, hidden]}, in order
+     * @return the next-token logits {@code [batch, vocab]} and the hidden states
+     *     {@code [batch, steps, hidden]}, both float32
+     */
+    public Tensor[] nextWithHidden(State state, int[][] tokens, int placeholder, Tensor embeddings) {
+        return inserting(placeholder, embeddings, false, () -> nextWithHidden(state, tokens, null));
+    }
+
     /** How {@link #embed} turns a sequence's hidden states into one vector. */
     public enum Pooling {
         /** The last token's hidden state, as Qwen3-Embedding and other decoder embedders do. */
@@ -1995,14 +2012,14 @@ public final class Llama implements LanguageModel {
         multiPositions = multi;
         Var logits;
         try {
-            logits = run(tokens, positions, cache, masks, hidden);
+            logits = run(tokens, positions, cache, masks, hidden, !everyStep);
         } finally {
             multiPositions = null;
         }
         cache.padding = keysPad;
         cache.length += steps;
         Tensor out = everyStep ? logits.value().to(DType.FLOAT32)
-                : logits.value().slice(1, steps - 1, steps).reshape(batch, config.vocabSize()).to(DType.FLOAT32);
+                : logits.value().reshape(batch, config.vocabSize()).to(DType.FLOAT32);   // the last step's only
         // computed before the next step writes into the cache it read
         if (hiddenOut != null) {
             hiddenOut[0] = hidden[0].value().to(DType.FLOAT32);
@@ -2037,13 +2054,23 @@ public final class Llama implements LanguageModel {
     }
 
     private Var run(int[][] tokens, int[][] positions, Cache cache, Tensor[] masks) {
-        return run(tokens, positions, cache, masks, null);
+        return run(tokens, positions, cache, masks, null, false);
     }
 
-    private Var run(int[][] tokens, int[][] positions, Cache cache, Tensor[] masks, Var[] hiddenOut) {
+    /**
+     * The logits of {@code tokens}; with {@code lastOnly} of their last step only, which is all
+     * a prompt's reading needs: the output layer then multiplies one row, not every step's (a
+     * 7B model's 928-token prompt otherwise unpacked its 1 GB output layer for the product).
+     */
+    private Var run(int[][] tokens, int[][] positions, Cache cache, Tensor[] masks, Var[] hiddenOut,
+            boolean lastOnly) {
         Var x = hidden(tokens, positions, cache, masks);
         if (hiddenOut != null) {
             hiddenOut[0] = x;
+        }
+        int steps = tokens[0].length;
+        if (lastOnly && steps > 1) {
+            x = x.slice(1, steps - 1, steps);
         }
         return softcap(head(x, cache != null));
     }
@@ -2061,8 +2088,8 @@ public final class Llama implements LanguageModel {
         // tied: while decoding, a transposed copy of the embeddings made once; while
         // training, through the embeddings so they get the gradient
         // decoding keeps a transposed copy of the embeddings, except on a device that reads
-        // the transpose in place (Vulkan), saving the copy's memory (272 MB for Qwen2.5-0.5B);
-        // elsewhere (CPU, HIP, CUDA) each token would otherwise copy the whole matrix
+        // the transpose in place (Vulkan, HIP), saving the copy's memory (272 MB for Qwen2.5-0.5B);
+        // elsewhere (CPU, CUDA) each token would otherwise copy the whole matrix
         if (tiedOnHead != null) {
             return x.matmul(tiedOnHead.transpose());
         }
