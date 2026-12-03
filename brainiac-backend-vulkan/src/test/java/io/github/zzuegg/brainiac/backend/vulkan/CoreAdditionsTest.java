@@ -259,4 +259,90 @@ class CoreAdditionsTest {
                 random(d, 203, 1, 1, tk, 288), random(d, 204, 1, 1, tk, 64),
                 Tensor.zeros(Shape.of(1, 1, 1, tk), DType.FLOAT32, d), scale), 1e-3f);
     }
+
+    @Test
+    void q4AttentionBlockPruningAndMagicPackedMatmul() {
+        // 1. 4-bit quantized rows (quantize_rows_q4, unpack_rows_q4, attention_tile_q4)
+        for (int heads : new int[] {4, 12}) {
+            float scale = 1f / (float) Math.sqrt(64);
+            Tensor qCpu = random(CPU, 210 + heads, 1, heads, 1, 64);
+            Tensor kCpu = random(CPU, 220 + heads, 1, 1, 192, 64);
+            Tensor vCpu = random(CPU, 230 + heads, 1, 1, 192, 64);
+            Tensor kqGpu = Tensor.quantizedRows(Shape.of(1, 1, 256, 64), DType.FLOAT32, gpu, 4);
+            Tensor vqGpu = Tensor.quantizedRows(Shape.of(1, 1, 256, 64), DType.FLOAT32, gpu, 4);
+            kqGpu.write(2, 0, kCpu.to(gpu));
+            vqGpu.write(2, 0, vCpu.to(gpu));
+            // Verify Q4 unpack on GPU matches CPU QuantizedRows(bits=4)
+            Tensor kqCpu = Tensor.quantizedRows(Shape.of(1, 1, 256, 64), DType.FLOAT32, CPU, 4);
+            kqCpu.write(2, 0, kCpu);
+            assertArrayEquals(kqCpu.slice(2, 0, 192).toArray(), kqGpu.slice(2, 0, 192).to(CPU).toArray(), 1e-4f);
+            // Verify attention_tile_q4 matches dequantized reference exactly
+            Tensor vqCpu = Tensor.quantizedRows(Shape.of(1, 1, 256, 64), DType.FLOAT32, CPU, 4);
+            vqCpu.write(2, 0, vCpu);
+            Tensor kRef = Tensor.of(Shape.of(1, 1, 192, 64), kqCpu.slice(2, 0, 192).toArray());
+            Tensor vRef = Tensor.of(Shape.of(1, 1, 192, 64), vqCpu.slice(2, 0, 192).toArray());
+            Tensor want = Tensor.attention(qCpu, kRef, vRef, scale, true)[0];
+            Tensor got = Tensor.attention(qCpu.to(gpu), kqGpu, vqGpu, scale, true, 192)[0];
+            assertArrayEquals(want.toArray(), got.to(CPU).toArray(), 1e-3f, "q4 attention heads=" + heads);
+            kqGpu.release();
+            vqGpu.release();
+        }
+
+        // 2. Exact upper-bound block pruning (tk = 640 >= PRUNE_MIN_KEYS = 512) with peaked keys & incremental append
+        int tk = 640;
+        int cap = 704;
+        int dk = 64;
+        float scale = 1f / (float) Math.sqrt(dk);
+        float[] qArr = new float[4 * dk];
+        float[] kArr = new float[tk * dk];
+        float[] vArr = new float[tk * dk];
+        java.util.Random rng = new java.util.Random(303);
+        for (int i = 0; i < qArr.length; i++) {
+            qArr[i] = 2.0f;
+        }
+        // Block 0 (keys 0..63): strongly aligned with q -> huge positive dot product (~+256 * scale = +32)
+        // Blocks 1..9 (keys 64..639): opposite sign -> huge negative upper bound -> pruned!
+        for (int j = 0; j < tk; j++) {
+            float sign = j < 64 ? 2.0f : -1.5f;
+            for (int d = 0; d < dk; d++) {
+                kArr[j * dk + d] = sign + (float) (rng.nextGaussian() * 0.1);
+                vArr[j * dk + d] = (float) rng.nextGaussian();
+            }
+        }
+        Tensor qT = Tensor.of(Shape.of(1, 4, 1, dk), qArr);
+        Tensor kT = Tensor.of(Shape.of(1, 1, tk, dk), kArr);
+        Tensor vT = Tensor.of(Shape.of(1, 1, tk, dk), vArr);
+        for (int bits : new int[] {8, 4}) {
+            Tensor kGpu = Tensor.quantizedRows(Shape.of(1, 1, cap, dk), DType.FLOAT32, gpu, bits);
+            Tensor vGpu = Tensor.quantizedRows(Shape.of(1, 1, cap, dk), DType.FLOAT32, gpu, bits);
+            // Write first 576 keys, run attention (builds bounds for blocks 0..8), then append last 64 (dirty block 9)
+            kGpu.write(2, 0, kT.slice(2, 0, 576).to(gpu));
+            vGpu.write(2, 0, vT.slice(2, 0, 576).to(gpu));
+            Tensor.attention(qT.to(gpu), kGpu, vGpu, scale, true, 576)[0].to(CPU);
+            kGpu.write(2, 576, kT.slice(2, 576, tk).to(gpu));
+            vGpu.write(2, 576, vT.slice(2, 576, tk).to(gpu));
+            Tensor got = Tensor.attention(qT.to(gpu), kGpu, vGpu, scale, true, tk)[0];
+
+            Tensor kCpu = Tensor.quantizedRows(Shape.of(1, 1, tk, dk), DType.FLOAT32, CPU, bits);
+            Tensor vCpu = Tensor.quantizedRows(Shape.of(1, 1, tk, dk), DType.FLOAT32, CPU, bits);
+            kCpu.write(2, 0, kT);
+            vCpu.write(2, 0, vT);
+            Tensor want = Tensor.attention(qT, Tensor.of(Shape.of(1, 1, tk, dk), kCpu.toArray()),
+                    Tensor.of(Shape.of(1, 1, tk, dk), vCpu.toArray()), scale, true)[0];
+            assertArrayEquals(want.toArray(), got.to(CPU).toArray(), 1e-3f, "pruned q" + bits);
+            kGpu.release();
+            vGpu.release();
+        }
+
+        // 3. Magic-float 4-bit packed matmul (matmul_packed.comp & matmul_packed_wide.comp)
+        Tensor wCpu = random(CPU, 401, 128, 96).quantized(4, 32);
+        Tensor wGpu = wCpu.to(gpu);
+        for (int m : new int[] {1, 8, 24}) {
+            Tensor xCpu = random(CPU, 410 + m, m, 128);
+            Tensor want = xCpu.matmul(wCpu);
+            Tensor got = xCpu.to(gpu).matmul(wGpu);
+            assertArrayEquals(want.toArray(), got.to(CPU).toArray(), 1e-3f, "q4 packed matmul m=" + m);
+        }
+        wGpu.release();
+    }
 }

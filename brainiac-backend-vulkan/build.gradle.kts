@@ -122,8 +122,14 @@ abstract class CompileShaders @Inject constructor(private val exec: ExecOperatio
             "attention" to listOf("attention" to emptyList(), "attention_split" to listOf("-DSPLIT")),
             "latent_attention" to listOf("latent_attention" to emptyList(),
                     "latent_attention_split" to listOf("-DSPLIT")),
-            // tiled for long caches: plain, and keys and values in 8-bit rows
-            "attention_tile" to listOf("attention_tile" to emptyList(), "attention_tile_q8" to listOf("-DQ8")),
+            "attention_q8" to listOf("attention_q8" to emptyList(), "attention_q4" to listOf("-DQ4")),
+            // tiled for long caches: plain, 8-bit rows, and 4-bit rows
+            "attention_tile" to listOf("attention_tile" to emptyList(),
+                    "attention_tile_q8" to listOf("-DQ8"),
+                    "attention_tile_q4" to listOf("-DQ4")),
+            // per-64-key-block min/max bounds for exact upper-bound sparse attention pruning
+            "kv_block_bounds" to listOf("kv_block_bounds_q8" to emptyList(),
+                    "kv_block_bounds_q4" to listOf("-DQ4")),
             // cooperative-matrix Q8 flash attention for 256-, 128- and 64-component heads
             "attention_coop_q8" to listOf("attention_coop_q8" to emptyList(),
                     "attention_coop_q8_128" to listOf("-DD=128"),
@@ -137,7 +143,7 @@ abstract class CompileShaders @Inject constructor(private val exec: ExecOperatio
                 // cooperative matrices: float16, and float32 rounded to it
                 for (type in if (base == "random") listOf("") else if (base == "matmul_coop") listOf("f16", "f32")
                         else if (base == "matmul_coop_q8" || base == "quantize_act8" || base == "matmul_crumbs_dot"
-                        || base == "attention_coop_q8") listOf("f32") else types) {
+                        || base == "attention_coop_q8" || base == "kv_block_bounds") listOf("f32") else types) {
                     val file = if (type.isEmpty()) "$name.spv" else "${name}_$type.spv"
                     val typeDefine = if (type.isEmpty()) emptyList() else listOf("-DTYPE_" + type.uppercase())
                     exec.exec {

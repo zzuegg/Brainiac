@@ -91,6 +91,8 @@ void main() {
     uint first = 0;
     uint last = p.tk;
 #endif
+    const float LOG2E = 1.4426950408889634;
+    float scale2 = p.scale * LOG2E;
     float m = uintBitsToFloat(0xff800000u);
     float l = 0;
     float o0 = 0;
@@ -108,25 +110,26 @@ void main() {
             for (uint d = 0; d < p.dr; d++) {
                 dot = fma(qs[2 * GROUP + d], float(LOAD(p.r, rr + d)), dot);
             }
-            s = dot * p.scale + float(LOAD(p.bias, biasRow + j * p.sj));
+            s = dot * scale2 + float(LOAD(p.bias, biasRow + j * p.sj)) * LOG2E;
         }
         float mNew = max(m, reduceMax(s, tid));
         // a block masked to -inf throughout (a float16 bias cannot hold -1e9) adds nothing
-        float w = j < last && !isinf(s) ? exp(s - mNew) : 0.0;
+        float w = j < last && !isinf(s) ? exp2(s - mNew) : 0.0;
         weights[tid] = w;
-        float alpha = m == mNew ? 1.0 : exp(m - mNew);
-        l = l * alpha + reduceSum(w, tid);   // its barriers also publish weights
+        bool grown = m != mNew;
+        float alpha = grown ? exp2(m - mNew) : 1.0;
+        l = (grown ? l * alpha : l) + reduceSum(w, tid);   // its barriers also publish weights
         uint n = min(uint(GROUP), last - c);
         uint vr = cBase + c * p.dc;
         if (tid < p.dc) {
-            float acc = o0 * alpha;
+            float acc = grown ? o0 * alpha : o0;
             for (uint jj = 0; jj < n; jj++) {
                 acc = fma(weights[jj], float(LOAD(p.c, vr + jj * p.dc + tid)), acc);
             }
             o0 = acc;
         }
         if (tid + GROUP < p.dc) {
-            float acc = o1 * alpha;
+            float acc = grown ? o1 * alpha : o1;
             for (uint jj = 0; jj < n; jj++) {
                 acc = fma(weights[jj], float(LOAD(p.c, vr + jj * p.dc + tid + GROUP)), acc);
             }
@@ -170,7 +173,7 @@ void main() {
     for (uint t = 0; t < p.parts; t++) {
         uint at = first0 + t * stride;
         float mi = p.part.v[at + p.dc];
-        float w = isinf(mi) && mi < 0 ? 0.0 : exp(mi - mx);
+        float w = isinf(mi) && mi < 0 ? 0.0 : exp2(mi - mx);
         lt += p.part.v[at + p.dc + 1] * w;
         if (tid < p.dc) {
             ot0 += p.part.v[at + tid] * w;

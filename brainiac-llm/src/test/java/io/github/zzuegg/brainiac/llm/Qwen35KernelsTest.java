@@ -168,6 +168,48 @@ class Qwen35KernelsTest {
         assertArrayEquals(want, got, 1e-4f);
     }
 
+    /** Chunkwise parallel WY DeltaNet prefill matches sequential DELTA across exact and remainder lengths. */
+    @ParameterizedTest
+    @CsvSource({"32, 2, 4, 64, 64", "64, 2, 4, 128, 128", "75, 2, 4, 64, 32", "33, 1, 2, 16, 16"})
+    void chunkwiseWyDeltaMatchesSequential(int n, int nk, int nv, int dk, int dv) {
+        Random r = new Random(n * 173 + dk * 7 + dv);
+        int cd = 2 * nk * dk + nv * dv;
+        int xsAt = 4;
+        int stateAt = 6;
+        int states = nv * dv * dk;
+        int baStride = 2 * nv + 1;
+        float[] xs = gaussian(r, xsAt + n * cd, 1);
+        float[] state = gaussian(r, stateAt + states, 0.1);
+        float[] beta = gaussian(r, n * baStride, 1);
+        float[] alpha = gaussian(r, n * baStride, 1);
+        float[] dtBias = gaussian(r, nv, 1);
+        float[] a = new float[nv];
+        for (int h = 0; h < nv; h++) {
+            a[h] = (float) -Math.exp(r.nextGaussian());
+        }
+        // Reference: sequential DELTA kernel on CPU
+        float[] want = Tensor.custom(Qwen35Kernels.DELTA, Shape.of(states + n * nv * dv), DType.FLOAT32,
+                new int[] {n, nk, nv, dk},
+                new float[] {1e-6f, (float) (1 / Math.sqrt(dv)), dv, baStride, nv, xsAt, stateAt, 0},
+                Tensor.of(Shape.of(xs.length), xs, Device.cpu()),
+                Tensor.of(Shape.of(state.length), state, Device.cpu()),
+                Tensor.of(Shape.of(beta.length), beta, Device.cpu()),
+                Tensor.of(Shape.of(alpha.length), alpha, Device.cpu()),
+                Tensor.of(Shape.of(nv), dtBias, Device.cpu()),
+                Tensor.of(Shape.of(nv), a, Device.cpu())).toArray();
+        // Chunkwise WY prefill on DEVICE (CPU or Vulkan)
+        float[] got = Qwen35Kernels.deltaChunked(
+                Tensor.of(Shape.of(xs.length), xs, DEVICE), xsAt,
+                Tensor.of(Shape.of(state.length), state, DEVICE), stateAt,
+                Tensor.of(Shape.of(beta.length), beta, DEVICE),
+                Tensor.of(Shape.of(alpha.length), alpha, DEVICE),
+                baStride, nv,
+                Tensor.of(Shape.of(nv), dtBias, DEVICE),
+                Tensor.of(Shape.of(nv), a, DEVICE),
+                n, nk, nv, dk, dv, 1e-6f).to(DType.FLOAT32).toArray();
+        assertArrayEquals(want, got, 1e-4f);
+    }
+
     private static float[] gaussian(Random r, int size, double sigma) {
         float[] out = new float[size];
         for (int i = 0; i < size; i++) {

@@ -1184,6 +1184,9 @@ public final class Generator {
         if (!sampling.plain()) {
             throw new IllegalArgumentException("speculative decoding does not support penalties or a logit bias");
         }
+        if (draft instanceof PromptLookup lookup && sampling.temperature() <= 10.0f) {
+            return speculativeLookup(prompt, lookup, lookahead, options, listener);
+        }
         Set<Integer> stops = stopTokens(options);
         Row row = new Row(0, prompt, options, listener);
         SplittableRandom random = new SplittableRandom(options.seed());
@@ -1271,6 +1274,177 @@ public final class Generator {
                 }
                 missing[missing.length - 1] = extra;
                 q = draft.next(small, new int[][] {missing}, null).toArray();
+            }
+        }
+        target.close();
+        small.close();
+        return new Speculation(row.finish(), proposed, accepted, targetSteps);
+    }
+
+    /**
+     * Zero-logit-allocation fast path of {@link #speculative(int[], LanguageModel, int, Options,
+     * Listener)} for {@link PromptLookup}: queries the O(1) n-gram index directly without
+     * allocating per-step vocabulary logit tensors, and uses on-device argmax when greedy.
+     */
+    private Speculation speculativeLookup(int[] prompt, PromptLookup lookup, int lookahead, Options options,
+            Listener listener) {
+        Sampling sampling = options.sampling();
+        Set<Integer> stops = stopTokens(options);
+        Row row = new Row(0, prompt, options, listener);
+        SplittableRandom random = new SplittableRandom(options.seed());
+        LanguageModel.State target = model.newState(1);
+        LanguageModel.State small = lookup.newState(1);
+        int proposed = 0;
+        int accepted = 0;
+        int targetSteps = 0;
+        if (options.maxNewTokens() > 0 && sampling.temperature() == 0) {
+            int firstBest = (int) model.next(target, new int[][] {prompt}, null).argmax(-1).toArray()[0];
+            int g = lookup.draftNext(small, prompt);
+            targetSteps++;
+            int pending = -1;
+            boolean done = false;
+            int[] guess = new int[lookahead];
+            while (!done) {
+                int base = target.length();
+                for (int i = 0; i < lookahead; i++) {
+                    guess[i] = g >= 0 ? g : 0;
+                    if (i + 1 < lookahead) {
+                        g = lookup.draftNext(small, guess[i]);
+                    }
+                }
+                int skip = pending < 0 ? 0 : 1;
+                int[] read = new int[skip + lookahead];
+                if (skip == 1) {
+                    read[0] = pending;
+                }
+                System.arraycopy(guess, 0, read, skip, lookahead);
+                float[] best = model.nextAll(target, new int[][] {read}).argmax(-1).toArray();
+                targetSteps++;
+                int keep = 0;
+                int extra = -1;
+                for (int i = 0; i < lookahead; i++) {
+                    int at = skip + i - 1;
+                    int expected = at < 0 ? firstBest : (int) best[at];
+                    if (guess[i] == expected) {
+                        keep++;
+                    } else {
+                        extra = expected;
+                        break;
+                    }
+                }
+                proposed += lookahead;
+                accepted += keep;
+                if (extra < 0) {
+                    extra = (int) best[skip + lookahead - 1];
+                }
+                for (int i = 0; i < keep && !done; i++) {
+                    done = row.add(guess[i], stops);
+                }
+                if (!done) {
+                    done = row.add(extra, stops);
+                }
+                if (done) {
+                    break;
+                }
+                target = target.truncate(base + skip + keep);
+                pending = extra;
+                int draftBase = base + skip;
+                int drafted = Math.min(keep, lookahead - 1);
+                small = small.truncate(draftBase + drafted);
+                int[] missing = new int[keep - drafted + 1];
+                for (int i = drafted; i < keep; i++) {
+                    missing[i - drafted] = guess[i];
+                }
+                missing[missing.length - 1] = extra;
+                g = lookup.draftNext(small, missing);
+            }
+        } else if (options.maxNewTokens() > 0) {
+            float[] p = model.next(target, new int[][] {prompt}, null).toArray();
+            int g = lookup.draftNext(small, prompt);
+            targetSteps++;
+            int vocab = model.vocabSize();
+            double[] uniformQ = null;
+            int pending = -1;
+            boolean done = false;
+            int[] guess = new int[lookahead];
+            boolean[] matched = new boolean[lookahead];
+            while (!done) {
+                int base = target.length();
+                for (int i = 0; i < lookahead; i++) {
+                    if (g >= 0) {
+                        guess[i] = g;
+                        matched[i] = true;
+                    } else {
+                        if (uniformQ == null) {
+                            uniformQ = sampling.probabilities(new float[vocab]);
+                        }
+                        guess[i] = draw(uniformQ, random);
+                        matched[i] = false;
+                    }
+                    if (i + 1 < lookahead) {
+                        g = lookup.draftNext(small, guess[i]);
+                    }
+                }
+                int skip = pending < 0 ? 0 : 1;
+                int[] read = new int[skip + lookahead];
+                if (skip == 1) {
+                    read[0] = pending;
+                }
+                System.arraycopy(guess, 0, read, skip, lookahead);
+                float[] all = model.nextAll(target, new int[][] {read}).toArray();
+                targetSteps++;
+                int keep = 0;
+                int extra = -1;
+                for (int i = 0; i < lookahead; i++) {
+                    int at = skip + i - 1;
+                    float[] logits = at < 0 ? p : Arrays.copyOfRange(all, at * vocab, (at + 1) * vocab);
+                    double[] ps = sampling.probabilities(logits);
+                    int x = guess[i];
+                    double qx = matched[i] ? 1.0 : uniformQ[x];
+                    if (random.nextDouble() * qx < ps[x]) {
+                        keep++;
+                        continue;
+                    }
+                    if (matched[i]) {
+                        // point-mass draft q(x) = 1: residual max(0, ps - q) simply zeroes ps[x]
+                        ps[x] = 0;
+                        extra = draw(ps, random);
+                    } else {
+                        double[] rest = new double[vocab];
+                        for (int t = 0; t < vocab; t++) {
+                            rest[t] = Math.max(0, ps[t] - uniformQ[t]);
+                        }
+                        extra = draw(rest, random);
+                    }
+                    break;
+                }
+                proposed += lookahead;
+                accepted += keep;
+                if (extra < 0) {
+                    int at = skip + lookahead - 1;
+                    extra = draw(sampling.probabilities(Arrays.copyOfRange(all, at * vocab, (at + 1) * vocab)),
+                            random);
+                }
+                for (int i = 0; i < keep && !done; i++) {
+                    done = row.add(guess[i], stops);
+                }
+                if (!done) {
+                    done = row.add(extra, stops);
+                }
+                if (done) {
+                    break;
+                }
+                target = target.truncate(base + skip + keep);
+                pending = extra;
+                int draftBase = base + skip;
+                int drafted = Math.min(keep, lookahead - 1);
+                small = small.truncate(draftBase + drafted);
+                int[] missing = new int[keep - drafted + 1];
+                for (int i = drafted; i < keep; i++) {
+                    missing[i - drafted] = guess[i];
+                }
+                missing[missing.length - 1] = extra;
+                g = lookup.draftNext(small, missing);
             }
         }
         target.close();

@@ -640,4 +640,80 @@ class LlamaTest {
         assertArrayEquals(model.forward(ids).value().toArray(), back.forward(ids).value().toArray());
         assertTrue(back.parameters().size() > 0);
     }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"llama", "qwen2", "qwen3"})
+    void foldNormsMatchesUnfoldedBeforeAndAfterFusion(String name) throws IOException {
+        Map<String, Object> e = expected(name + "/expected.json");
+        int[] ids = ints(e.get("ids"));
+        Llama ref = Llama.load(resource(name), DEVICE, DType.FLOAT32);
+        float[] wantForward = ref.forward(new int[][] {ids}).value().toArray();
+        LanguageModel.State refState = ref.newState(1);
+        float[] wantDecode = ref.next(refState, new int[][] {ids}, null).toArray();
+        refState.close();
+
+        // Fold BEFORE fuseProjections (and verify idempotence)
+        Llama foldedBefore = Llama.load(resource(name), DEVICE, DType.FLOAT32).foldNorms().foldNorms().fuseProjections();
+        assertArrayEquals(wantForward, foldedBefore.forward(new int[][] {ids}).value().toArray(), 1e-4f, name + " pre-fuse");
+        LanguageModel.State s1 = foldedBefore.newState(1);
+        assertArrayEquals(wantDecode, foldedBefore.next(s1, new int[][] {ids}, null).toArray(), 1e-4f, name + " pre-fuse decode");
+        s1.close();
+
+        // Fold AFTER fuseProjections
+        Llama foldedAfter = Llama.load(resource(name), DEVICE, DType.FLOAT32).fuseProjections().foldNorms();
+        assertArrayEquals(wantForward, foldedAfter.forward(new int[][] {ids}).value().toArray(), 1e-4f, name + " post-fuse");
+        LanguageModel.State s2 = foldedAfter.newState(1);
+        assertArrayEquals(wantDecode, foldedAfter.next(s2, new int[][] {ids}, null).toArray(), 1e-4f, name + " post-fuse decode");
+        s2.close();
+    }
+
+    @Test
+    void hadamardRotatedQ4KvCacheCompressesAndMatchesUnquantized(@TempDir Path dir) {
+        // headDim = 16 (power of two, multiple of 8): exercises Hadamard rotation + Q4 KV rows
+        Llama model = Llama.random(LlamaConfig.small(64, 64, 2, 4, 2), 99, DEVICE, DType.FLOAT32);
+        int[] prompt = {1, 5, 9, 12, 3, 7, 15, 2};
+        LanguageModel.State fpState = model.newState(1);
+        float[] fpLogits = model.next(fpState, new int[][] {prompt}, null).toArray();
+        int nextTok = argmax(fpLogits);
+        float[] fpNext = model.next(fpState, new int[][] {{nextTok}}, null).toArray();
+        long fpBytes = fpState.bytes();
+        fpState.close();
+
+        model.quantizeCache(8);
+        LanguageModel.State q8State = model.newState(1);
+        model.next(q8State, new int[][] {prompt}, null);
+        long q8Bytes = q8State.bytes();
+        q8State.close();
+
+        model.quantizeCache(4);
+        LanguageModel.State q4State = model.newState(1);
+        float[] q4Logits = model.next(q4State, new int[][] {prompt}, null).toArray();
+        float[] q4Next = model.next(q4State, new int[][] {{nextTok}}, null).toArray();
+        long q4Bytes = q4State.bytes();
+        assertTrue(q4Bytes < q8Bytes && q8Bytes < fpBytes,
+                "expected q4 < q8 < fp32 bytes, got " + q4Bytes + ", " + q8Bytes + ", " + fpBytes);
+
+        // Cosine similarity between Hadamard-Q4 and FP32 logits should be very high (> 0.95)
+        double dot = 0;
+        double n1 = 0;
+        double n2 = 0;
+        for (int i = 0; i < fpNext.length; i++) {
+            dot += fpNext[i] * q4Next[i];
+            n1 += fpNext[i] * fpNext[i];
+            n2 += q4Next[i] * q4Next[i];
+        }
+        double cos = dot / Math.sqrt(n1 * n2);
+        assertTrue(cos > 0.95, "Hadamard-Q4 KV cosine similarity too low: " + cos);
+
+        // saveState / loadState preserves 4-bit quantized state cleanly
+        Path saved = dir.resolve("q4.state");
+        model.saveState(q4State, saved);
+        LanguageModel.State loaded = model.loadState(saved);
+        assertEquals(q4State.length(), loaded.length());
+        float[] afterLoad = model.next(loaded, new int[][] {{4}}, null).toArray();
+        float[] afterOrig = model.next(q4State, new int[][] {{4}}, null).toArray();
+        assertArrayEquals(afterOrig, afterLoad, 1e-2f);
+        q4State.close();
+        loaded.close();
+    }
 }

@@ -59,14 +59,22 @@ void main() {
     // hasBias 2: no bias, and each head's keys and values are the first tk of sb rows (a cache)
     uint rowsPerHead = p.hasBias == 2u ? p.sb : p.tk;
     uint rowBase = (b * p.kvHeads + kvh) * rowsPerHead;
+#ifdef Q4
+    uint dkWords = p.dk >> 3;
+    uint dvWords = p.dv >> 3;
+#else
     uint dkWords = p.dk >> 2;
     uint dvWords = p.dv >> 2;
+#endif
     if (tid < p.dk) {
         qs[tid] = float(LOAD(p.q, row * p.dk + tid));
     }
     barrier();
     int seen = p.causal != 0 ? clamp(int(i + p.tk) - int(p.tq) + 1, 0, int(p.tk)) : int(p.tk);
     uint last = uint(seen);
+    const float LOG2E = 1.4426950408889634;
+    const float LN2 = 0.6931471805599453;
+    float scale2 = p.scale * LOG2E;
     float m = uintBitsToFloat(0xff800000u);
     float l = 0;
     float o = 0;
@@ -76,6 +84,19 @@ void main() {
         if (j < last) {
             float dot = 0;
             uint kw = (rowBase + j) * dkWords;
+#ifdef Q4
+            for (uint d = 0; d < p.dk; d += 8) {
+                int w = int(p.k.v[kw + (d >> 3)]);
+                dot = fma(qs[d], float(bitfieldExtract(w, 0, 4)), dot);
+                dot = fma(qs[d + 1], float(bitfieldExtract(w, 4, 4)), dot);
+                dot = fma(qs[d + 2], float(bitfieldExtract(w, 8, 4)), dot);
+                dot = fma(qs[d + 3], float(bitfieldExtract(w, 12, 4)), dot);
+                dot = fma(qs[d + 4], float(bitfieldExtract(w, 16, 4)), dot);
+                dot = fma(qs[d + 5], float(bitfieldExtract(w, 20, 4)), dot);
+                dot = fma(qs[d + 6], float(bitfieldExtract(w, 24, 4)), dot);
+                dot = fma(qs[d + 7], float(bitfieldExtract(w, 28, 4)), dot);
+            }
+#else
             for (uint d = 0; d < p.dk; d += 4) {
                 int w = int(p.k.v[kw + (d >> 2)]);
                 dot = fma(qs[d], float(bitfieldExtract(w, 0, 8)), dot);
@@ -83,25 +104,36 @@ void main() {
                 dot = fma(qs[d + 2], float(bitfieldExtract(w, 16, 8)), dot);
                 dot = fma(qs[d + 3], float(bitfieldExtract(w, 24, 8)), dot);
             }
-            s = dot * p.ks.v[rowBase + j] * p.scale;
+#endif
+            s = dot * p.ks.v[rowBase + j] * scale2;
             if (p.hasBias == 1u) {
-                s += float(LOAD(p.bias, b * p.sb + h * p.sh + i * p.si + j * p.sj));
+                s += float(LOAD(p.bias, b * p.sb + h * p.sh + i * p.si + j * p.sj)) * LOG2E;
             }
         }
         float mNew = max(m, reduceMax(s, tid));
-        float w = j < last && !isinf(s) ? exp(s - mNew) : 0.0;   // as attention.comp
+        float w = j < last && !isinf(s) ? exp2(s - mNew) : 0.0;   // as attention.comp
         weights[tid] = j < last ? w * p.vs.v[rowBase + j] : 0.0;
-        float alpha = m == mNew ? 1.0 : exp(m - mNew);
-        l = l * alpha + reduceSum(w, tid);   // its barriers also publish weights (scaled by the values')
+        bool grown = m != mNew;
+        float alpha = grown ? exp2(m - mNew) : 1.0;
+        l = (grown ? l * alpha : l) + reduceSum(w, tid);   // its barriers also publish weights (scaled by the values')
         if (tid < p.dv) {
-            float acc = o * alpha;
+            float acc = grown ? o * alpha : o;
             uint n = min(uint(GROUP), last - c);
+#ifdef Q4
+            uint vw = (rowBase + c) * dvWords + (tid >> 3);
+            int shift = int((tid & 7u) << 2);
+            for (uint jj = 0; jj < n; jj++) {
+                int val = bitfieldExtract(int(p.v.v[vw + jj * dvWords]), shift, 4);
+                acc = fma(weights[jj], float(val), acc);
+            }
+#else
             uint vw = (rowBase + c) * dvWords + (tid >> 2);
             int shift = int((tid & 3u) << 3);
             for (uint jj = 0; jj < n; jj++) {
                 int byteVal = bitfieldExtract(int(p.v.v[vw + jj * dvWords]), shift, 8);
                 acc = fma(weights[jj], float(byteVal), acc);
             }
+#endif
             o = acc;
         }
         m = mNew;
@@ -111,6 +143,6 @@ void main() {
         STORE(p.z, row * p.dv + tid, ACC(l > 0 ? o / l : 0.0));
     }
     if (tid == 0) {
-        STORE(p.lse, row, ACC(l > 0 ? m + log(l) : uintBitsToFloat(0xff800000u)));
+        STORE(p.lse, row, ACC(l > 0 ? m * LN2 + log(l) : uintBitsToFloat(0xff800000u)));
     }
 }

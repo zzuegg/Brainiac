@@ -12,6 +12,7 @@ import io.github.zzuegg.brainiac.nn.Functional;
 import io.github.zzuegg.brainiac.nn.HotCache;
 import io.github.zzuegg.brainiac.tensor.DType;
 import io.github.zzuegg.brainiac.tensor.Device;
+import io.github.zzuegg.brainiac.tensor.Kernel;
 import io.github.zzuegg.brainiac.tensor.Shape;
 import io.github.zzuegg.brainiac.tensor.Tensor;
 import io.github.zzuegg.brainiac.tensor.spi.ActivationOp;
@@ -205,6 +206,66 @@ public final class Llama implements LanguageModel {
     private boolean frozen;
     /** Per block, the joined projections of {@link #fuseProjections()}, or null. */
     private Fused[] fused;
+    /** Per block, whether {@link #foldNorms()} folded the attention query scale into {@code q}. */
+    private boolean[] qScaled;
+    /** Shared unit weights for fused RMSNorm kernels after {@link #foldNorms()} folded norm weights. */
+    private final Map<String, Tensor> unitWeights = new java.util.concurrent.ConcurrentHashMap<>();
+
+    /** Normalized Walsh-Hadamard transform along the last axis (power-of-two width up to 256). */
+    private static final Kernel HADAMARD = Kernel.of("llama_hadamard", 1, """
+            shared float sh[GROUP];
+            void main() {
+                uint g = gid();
+                uint l = gl_LocalInvocationID.x;
+                uint b = uint(p.ints[0]);
+                float scale = inversesqrt(float(b));
+                sh[l] = g < p.n ? float(LOAD(p.x0, g)) : 0.0;
+                barrier();
+                for (uint h = 1u; h < b; h <<= 1) {
+                    float v = (l & h) == 0u ? sh[l] + sh[l + h] : sh[l - h] - sh[l];
+                    barrier();
+                    sh[l] = v;
+                    barrier();
+                }
+                if (g < p.n) {
+                    STORE(p.y, g, ACC(sh[l] * scale));
+                }
+            }""", (in, out, ints, floats) -> {
+                int b = ints[0];
+                float scale = (float) (1.0 / Math.sqrt(b));
+                float[] buf = new float[b];
+                for (int o = 0; o < out.length; o += b) {
+                    for (int i = 0; i < b; i++) {
+                        buf[i] = (float) in[0][o + i];
+                    }
+                    for (int h = 1; h < b; h <<= 1) {
+                        for (int i = 0; i < b; i += h << 1) {
+                            for (int j = i; j < i + h; j++) {
+                                float x = buf[j];
+                                float y = buf[j + h];
+                                buf[j] = x + y;
+                                buf[j + h] = x - y;
+                            }
+                        }
+                    }
+                    for (int i = 0; i < b; i++) {
+                        out[o + i] = buf[i] * scale;
+                    }
+                }
+            });
+
+    private static Tensor hadamard(Tensor x, int b) {
+        return Tensor.custom(HADAMARD, x.shape(), x.dtype(), new int[] {b}, new float[0], x);
+    }
+
+    private Tensor unitWeight(Device dev, DType type, int width) {
+        String key = dev + ":" + type + ":" + width;
+        return unitWeights.computeIfAbsent(key, _ -> {
+            Tensor ones = Tensor.ones(Shape.of(width)).to(dev).to(type);
+            Tensor.evaluate(List.of(ones));
+            return ones;
+        });
+    }
 
     /** A block's q, k and v in one product, and gate and up in another; either may be null. */
     private record Fused(Linear qkv, Linear gateUp) {
@@ -878,8 +939,10 @@ public final class Llama implements LanguageModel {
         }
         headDevice = target;
         headType = dtype;
-        named.put("model.norm.weight", moved(norm, target, dtype));
-        norm = named.get("model.norm.weight");
+        if (norm != null) {
+            named.put("model.norm.weight", moved(norm, target, dtype));
+            norm = named.get("model.norm.weight");
+        }
         if (lmHead != null) {
             move("lm_head", lmHead, target, dtype);
         } else if (!target.equals(device)) {
@@ -985,7 +1048,9 @@ public final class Llama implements LanguageModel {
         }
         if (decoding && FUSED_NORM && x.value().hasRmsNorm() && x.dtype() == delta.dtype()
                 && x.shape().equals(delta.shape()) && x.value().device().equals(delta.value().device())) {
-            Tensor[] t = x.value().addRmsNorm(delta.value(), weight.value(), config.rmsEps());
+            Tensor w = weight != null ? weight.value()
+                    : unitWeight(x.value().device(), x.dtype(), x.shape().dim(-1));
+            Tensor[] t = x.value().addRmsNorm(delta.value(), w, config.rmsEps());
             return new Var[] {Var.of(t[0]), Var.of(t[1])};
         }
         Var sum = x.add(delta);
@@ -999,13 +1064,15 @@ public final class Llama implements LanguageModel {
     private Var rmsNorm(Var x, Var weight, boolean decoding, float eps) {
         if (decoding && FUSED_NORM && x.value().hasRmsNorm()) {
             // no gradients while decoding: one kernel instead of a reduction and its chains
-            return Var.of(x.value().rmsNorm(weight.value(), eps));
+            Tensor w = weight != null ? weight.value()
+                    : unitWeight(x.value().device(), x.dtype(), x.shape().dim(-1));
+            return Var.of(x.value().rmsNorm(w, eps));
         }
-        weight = base(weight);
         Var x32 = x.to(DType.FLOAT32);
         int last = x.shape().rank() - 1;
         Var y = x32.div(x32.square().mean(last, true).add(eps).sqrt());
-        return y.to(x.dtype()).mul(weight);
+        Var out = y.to(x.dtype());
+        return weight == null ? out : out.mul(base(weight));
     }
 
     /**
@@ -1025,11 +1092,14 @@ public final class Llama implements LanguageModel {
         /** Eviction: the first steps and the latest steps kept, or window 0 to keep all. */
         int sinks;
         int window;
-        /** Whether keys and values are kept as 8-bit rows. */
+        /** Bit width of quantized keys and values (0 = unquantized, 8 = Q8, 4 = Hadamard-rotated Q4). */
+        final int kvBits;
+        /** Whether keys and values are kept as quantized rows. */
         final boolean quantized;
 
-        Cache(int layers, int batch, boolean quantized) {
-            this.quantized = quantized;
+        Cache(int layers, int batch, int kvBits) {
+            this.kvBits = kvBits;
+            this.quantized = kvBits > 0;
             keys = new Tensor[layers];
             values = new Tensor[layers];
             padding = new boolean[batch][0];
@@ -1069,8 +1139,9 @@ public final class Llama implements LanguageModel {
             for (int l = 0; l < keys.length; l++) {
                 DType dtype = types.apply(l);
                 Device device = devices.apply(l);
-                Tensor k = quantized ? Tensor.quantizedRows(shape, dtype, device) : Tensor.zeros(shape, dtype, device);
-                Tensor v = quantized ? Tensor.quantizedRows(valueShape, dtype, device)
+                Tensor k = quantized ? Tensor.quantizedRows(shape, dtype, device, kvBits)
+                        : Tensor.zeros(shape, dtype, device);
+                Tensor v = quantized ? Tensor.quantizedRows(valueShape, dtype, device, kvBits)
                         : Tensor.zeros(valueShape, dtype, device);
                 Tensor.evaluate(List.of(k, v));
                 if (length > 0) {
@@ -1164,7 +1235,7 @@ public final class Llama implements LanguageModel {
 
         /** A new cache of chosen rows; this one stays as it is. */
         private Cache rows(int[] rows) {
-            Cache c = new Cache(keys.length, rows.length, quantized);
+            Cache c = new Cache(keys.length, rows.length, kvBits);
             c.sinks = sinks;
             c.window = window;
             if (capacity > 0) {
@@ -1202,10 +1273,10 @@ public final class Llama implements LanguageModel {
                 throw new IllegalArgumentException("only states of the same model join");
             }
             if (quantized || o.quantized || window > 0 || o.window > 0) {
-                throw new UnsupportedOperationException("8-bit and windowed caches do not join");
+                throw new UnsupportedOperationException("quantized and windowed caches do not join");
             }
             int batch = next.length + o.next.length;
-            Cache c = new Cache(keys.length, batch, false);
+            Cache c = new Cache(keys.length, batch, 0);
             int len = Math.max(length, o.length);
             Tensor any = capacity > 0 ? keys[0] : o.capacity > 0 ? o.keys[0] : null;
             if (any != null) {
@@ -1266,12 +1337,12 @@ public final class Llama implements LanguageModel {
             return out;
         }
 
-        /** Gathered values kept as 8-bit rows again, when this cache keeps them so. */
+        /** Gathered values kept as quantized rows again, when this cache keeps them so. */
         private Tensor requantized(Tensor values) {
             if (!quantized) {
                 return values;
             }
-            Tensor q = Tensor.quantizedRows(values.shape(), values.dtype(), values.device());
+            Tensor q = Tensor.quantizedRows(values.shape(), values.dtype(), values.device(), kvBits);
             q.write(2, 0, values);
             return q;
         }
@@ -1279,7 +1350,7 @@ public final class Llama implements LanguageModel {
 
     @Override
     public State newState(int batch) {
-        return new Cache(config.layers(), batch, quantizedCache && !config.extras().mla().present());
+        return new Cache(config.layers(), batch, config.extras().mla().present() ? 0 : cacheBits);
     }
 
     /** The cache's heads, key size and value size: latent attention keeps one latent and one rotary key. */
@@ -1294,7 +1365,7 @@ public final class Llama implements LanguageModel {
         cache.reserve(steps, s[0], s[1], s[2], this::typeOf, this::deviceOf);
     }
 
-    private volatile boolean quantizedCache;
+    private volatile int cacheBits;
 
     /**
      * Sets whether states made from now on keep their keys and values as 8-bit levels with a
@@ -1306,7 +1377,23 @@ public final class Llama implements LanguageModel {
      * @return this model
      */
     public Llama quantizeCache(boolean quantized) {
-        this.quantizedCache = quantized;
+        return quantizeCache(quantized ? 8 : 0);
+    }
+
+    /**
+     * Sets the bit width for key and value caches made from now on: {@code 0} for unquantized,
+     * {@code 8} for 8-bit per-row levels, or {@code 4} for 4-bit per-row levels (a quarter of
+     * float16's memory) with an orthogonal Walsh-Hadamard rotation on power-of-two head sizes
+     * to spread channel outliers before quantization.
+     *
+     * @param bits {@code 0}, {@code 4}, or {@code 8}
+     * @return this model
+     */
+    public Llama quantizeCache(int bits) {
+        if (bits != 0 && bits != 4 && bits != 8) {
+            throw new IllegalArgumentException("cache bits must be 0, 4, or 8, got " + bits);
+        }
+        this.cacheBits = bits;
         return this;
     }
 
@@ -1361,7 +1448,7 @@ public final class Llama implements LanguageModel {
             throw new IllegalArgumentException("sinks must be at least 0 and window at least 1, got " + sinks + ", "
                     + window);
         }
-        Cache c = new Cache(config.layers(), batch, quantizedCache && !config.extras().mla().present());
+        Cache c = new Cache(config.layers(), batch, config.extras().mla().present() ? 0 : cacheBits);
         c.sinks = sinks;
         c.window = window;
         return c;
@@ -1393,6 +1480,7 @@ public final class Llama implements LanguageModel {
         meta.put("sinks", (long) c.sinks);
         meta.put("window", (long) c.window);
         meta.put("quantized", c.quantized);
+        meta.put("quantizedBits", (long) c.kvBits);
         List<Object> next = new ArrayList<>();
         List<Object> padding = new ArrayList<>();
         for (int b = 0; b < c.next.length; b++) {
@@ -1429,7 +1517,9 @@ public final class Llama implements LanguageModel {
             List<Object> next = Json.array(meta.get("next"));
             List<Object> padding = Json.array(meta.get("padding"));
             int length = (int) Json.integer(meta, "length");
-            Cache c = new Cache(blocks.size(), next.size(), Boolean.TRUE.equals(meta.get("quantized")));
+            int kvBits = meta.containsKey("quantizedBits") ? (int) Json.integer(meta, "quantizedBits")
+                    : (Boolean.TRUE.equals(meta.get("quantized")) ? 8 : 0);
+            Cache c = new Cache(blocks.size(), next.size(), kvBits);
             c.sinks = (int) Json.integer(meta, "sinks");
             c.window = (int) Json.integer(meta, "window");
             for (int b = 0; b < next.size(); b++) {
@@ -2296,7 +2386,8 @@ public final class Llama implements LanguageModel {
         int steps = x.shape().dim(1);
         int hd = config.headDim();
         int rotary = config.rope().dim();
-        float scale = e.queryScale() > 0 ? e.queryScale() : (float) (1 / Math.sqrt(hd));
+        float scale = qScaled != null && qScaled[l] ? 1.0f
+                : (e.queryScale() > 0 ? e.queryScale() : (float) (1 / Math.sqrt(hd)));
         Block blk = blocks.get(l);
         Device layerDev = deviceOf(l);
         Var[] xh = addNorm(x, delta, blk.attnNorm, decoding);
@@ -2334,6 +2425,12 @@ public final class Llama implements LanguageModel {
         Rope r = localRope != null && e.local(l) ? localRope : rope;
         q = rotate(r, q, positions, rotary, hd);
         k = rotate(r, k, positions, rotary, hd);
+        boolean rotateKv = cache != null && cache.kvBits == 4 && hd >= 2 && hd <= 256 && Integer.bitCount(hd) == 1;
+        if (rotateKv) {
+            q = Var.of(hadamard(q.value(), hd));
+            k = Var.of(hadamard(k.value(), hd));
+            v = Var.of(hadamard(v.value(), hd));
+        }
         boolean causal = steps > 1;
         if (cache != null) {
             cache.keys[l].write(2, cache.length, k.value());
@@ -2381,6 +2478,9 @@ public final class Llama implements LanguageModel {
                     : e.attentionSoftcap() > 0 ? Functional.softCappedAttention(q, k, v, bias, scale, e.attentionSoftcap())
                     : bias != null ? Functional.attention(q, k, v, bias, scale, 0, null)
                     : Functional.attention(q, k, v, causal, scale);
+        }
+        if (rotateKv) {
+            a = Var.of(hadamard(a.value(), hd));
         }
         a = a.permute(0, 2, 1, 3).reshape(batch, steps, config.heads() * hd);
         Var attn = blk.o.apply(a);
@@ -3361,6 +3461,167 @@ public final class Llama implements LanguageModel {
         }
         Tensor.evaluate(weights);
         return this;
+    }
+
+    /**
+     * Folds RMSNorm weights ({@code attnNorm}, {@code ffnNorm}, and untied {@code norm}) and the
+     * attention query scale ({@code 1 / sqrt(headDim)} or {@code queryScale}) algebraically into
+     * the adjacent dense projection weights for inference. Packed weights, MoE blocks, latent
+     * attention norms, LoRA projections, tied output heads, and QK-normed query scales are left
+     * untouched. Calling this method is idempotent and works either before or after
+     * {@link #fuseProjections()} and before {@link #quantizeWeights(int, int)}.
+     *
+     * @return this model
+     */
+    public Llama foldNorms() {
+        LlamaConfig.Extras e = config.extras();
+        int hd = config.headDim();
+        float qScale = e.queryScale() > 0 ? e.queryScale() : (float) (1 / Math.sqrt(hd));
+        if (qScaled == null) {
+            qScaled = new boolean[blocks.size()];
+        }
+        String post = e.postNorms() ? "pre_feedforward_layernorm" : "post_attention_layernorm";
+        for (int i = 0; i < blocks.size(); i++) {
+            Block b = blocks.get(i);
+            String p = "model.layers." + i + ".";
+            Fused f = fused == null ? null : fused[i];
+            Var attnNorm = b.attnNorm;
+            Var ffnNorm = b.ffnNorm;
+
+            // 1. Fold attnNorm into dense qkv (or q, k, v)
+            if (attnNorm != null && b.latent == null) {
+                if (f != null && f.qkv() != null) {
+                    if (foldable(f.qkv())) {
+                        foldInputScale(f.qkv(), p + "self_attn.qkv_proj", attnNorm.value());
+                        attnNorm.value().release();
+                        named.remove(p + "input_layernorm.weight");
+                        attnNorm = null;
+                    }
+                } else if (foldable(b.q) && foldable(b.k) && foldable(b.v)) {
+                    Tensor g = attnNorm.value();
+                    foldInputScale(b.q, p + "self_attn.q_proj", g);
+                    foldInputScale(b.k, p + "self_attn.k_proj", g);
+                    foldInputScale(b.v, p + "self_attn.v_proj", g);
+                    g.release();
+                    named.remove(p + "input_layernorm.weight");
+                    attnNorm = null;
+                }
+            }
+
+            // 2. Fold query scale 1/sqrt(hd) into dense q (or q slice of qkv) when qNorm is absent
+            if (!qScaled[i] && b.latent == null && b.qNorm == null && qScale != 1.0f) {
+                if (f != null && f.qkv() != null) {
+                    if (foldable(f.qkv())) {
+                        foldOutputScale(f.qkv(), p + "self_attn.qkv_proj", config.heads() * hd, qScale);
+                        qScaled[i] = true;
+                    }
+                } else if (foldable(b.q)) {
+                    foldOutputScale(b.q, p + "self_attn.q_proj", config.heads() * hd, qScale);
+                    qScaled[i] = true;
+                }
+            }
+
+            // 3. Fold ffnNorm into dense gateUp (or gate, up)
+            if (ffnNorm != null && b.experts == null) {
+                if (f != null && f.gateUp() != null) {
+                    if (foldable(f.gateUp())) {
+                        foldInputScale(f.gateUp(), p + "mlp.gate_up_proj", ffnNorm.value());
+                        ffnNorm.value().release();
+                        named.remove(p + post + ".weight");
+                        ffnNorm = null;
+                    }
+                } else if (foldable(b.gate) && foldable(b.up)) {
+                    Tensor g = ffnNorm.value();
+                    foldInputScale(b.gate, p + "mlp.gate_proj", g);
+                    foldInputScale(b.up, p + "mlp.up_proj", g);
+                    g.release();
+                    named.remove(p + post + ".weight");
+                    ffnNorm = null;
+                }
+            }
+
+            if (attnNorm != b.attnNorm || ffnNorm != b.ffnNorm) {
+                blocks.set(i, new Block(attnNorm, b.q, b.k, b.v, b.o, ffnNorm, b.gate, b.up, b.down,
+                        b.qNorm, b.kNorm, b.postAttnNorm, b.postFfnNorm, b.experts, b.latent, b.sinks));
+            }
+        }
+        // 4. Fold final norm into untied dense lmHead
+        if (norm != null && !config.tieEmbeddings() && foldable(lmHead)) {
+            foldInputScale(lmHead, "lm_head", norm.value());
+            norm.value().release();
+            named.remove("model.norm.weight");
+            norm = null;
+        }
+        return this;
+    }
+
+    private static boolean foldable(Linear l) {
+        return l != null && l.weight != null && !l.weight.value().isPacked() && l.mapped == null && l.loraA == null;
+    }
+
+    /** Multiplies each input row {@code r} of {@code l.weight} {@code [in, out]} by {@code scale[r]}. */
+    private void foldInputScale(Linear l, String name, Tensor scale) {
+        Tensor w = l.weight.value();
+        Tensor gDev = scale.to(w.device());
+        Tensor g32 = gDev.to(DType.FLOAT32);
+        Tensor folded = w.to(DType.FLOAT32).mul(g32.reshape(scale.shape().dim(0), 1)).to(w.dtype());
+        Tensor.evaluate(List.of(folded));
+        if (g32 != gDev) {
+            g32.release();
+        }
+        if (gDev != scale) {
+            gDev.release();
+        }
+        w.release();
+        l.weight = Var.of(folded);
+        if (named.containsKey(name + ".weight")) {
+            named.put(name + ".weight", l.weight);
+        }
+    }
+
+    /** Multiplies the first {@code firstCols} output columns of {@code l.weight} (and {@code l.bias}) by {@code factor}. */
+    private void foldOutputScale(Linear l, String name, int firstCols, float factor) {
+        Tensor w = l.weight.value();
+        int outCols = w.shape().dim(1);
+        Tensor folded;
+        if (firstCols == outCols) {
+            folded = w.to(DType.FLOAT32).mul(factor).to(w.dtype());
+            Tensor.evaluate(List.of(folded));
+        } else {
+            float[] mask = new float[outCols];
+            java.util.Arrays.fill(mask, 0, firstCols, factor);
+            java.util.Arrays.fill(mask, firstCols, outCols, 1.0f);
+            Tensor colScale = Tensor.of(Shape.of(1, outCols), mask).to(w.device());
+            folded = w.to(DType.FLOAT32).mul(colScale).to(w.dtype());
+            Tensor.evaluate(List.of(folded));
+            colScale.release();
+        }
+        w.release();
+        l.weight = Var.of(folded);
+        if (named.containsKey(name + ".weight")) {
+            named.put(name + ".weight", l.weight);
+        }
+        if (l.bias != null) {
+            Tensor b = l.bias.value();
+            Tensor foldedBias;
+            if (firstCols == outCols) {
+                foldedBias = b.to(DType.FLOAT32).mul(factor).to(b.dtype());
+                Tensor.evaluate(List.of(foldedBias));
+            } else {
+                float[] mask = new float[outCols];
+                java.util.Arrays.fill(mask, 0, firstCols, factor);
+                java.util.Arrays.fill(mask, firstCols, outCols, 1.0f);
+                Tensor colScale = Tensor.of(Shape.of(outCols), mask).to(b.device());
+                foldedBias = b.to(DType.FLOAT32).mul(colScale).to(b.dtype());
+                Tensor.evaluate(List.of(foldedBias));
+                colScale.release();
+            }
+            b.release();
+            l.bias = Var.of(foldedBias);
+            if (named.containsKey(name + ".bias")) {
+                named.put(name + ".bias", l.bias);
+            }
+        }
     }
 
     /** One projection from several with the same input, or null if they cannot be joined. */

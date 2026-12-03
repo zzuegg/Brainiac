@@ -1024,6 +1024,12 @@ __device__ __forceinline__ void pk_factors4(const PackedLayout& p, const unsigne
     (int) (ubits(lw, 8 + (ls), 4) | (ubits(hw, 8 + (hs), pb) << 4)) - bias, \
     (int) (ubits(lw, 16 + (ls), 4) | (ubits(hw, 16 + (hs), pb) << 4)) - bias, \
     (int) (ubits(lw, 24 + (ls), 4) | (ubits(hw, 24 + (hs), pb) << 4)) - bias
+// decodes a signed 4-bit nibble directly via IEEE-754 float32 magic constant (8388608 + (v + 8) - 8388616)
+__device__ __forceinline__ float q4_magic_signed(unsigned u4) {
+    return __uint_as_float(0x4B000000u | (u4 ^ 8u)) - 8388616.0f;
+}
+#define PK_Q4(w, s) q4_magic_signed(((w) >> (s)) & 15u), q4_magic_signed(((w) >> (8 + (s))) & 15u), \
+    q4_magic_signed(((w) >> (16 + (s))) & 15u), q4_magic_signed(((w) >> (24 + (s))) & 15u)
 // the four signed fields of b bits at s, s + 8, s + 16 and s + 24 of w
 #define PK_FIELDS(w, s, b) sbits(w, s, b), sbits(w, 8 + (s), b), sbits(w, 16 + (s), b), sbits(w, 24 + (s), b)
 #define PK_TABLE(w, s) table[ubits(w, s, 4)], table[ubits(w, 8 + (s), 4)], table[ubits(w, 16 + (s), 4)], \
@@ -1291,15 +1297,15 @@ template <class D, int ROWS> __device__ void packed_mv_k(const typename D::T* a,
                     unsigned at = ((unsigned) (r >> 1) * n + c) >> 2;
                     unsigned w = q[at];
                     unsigned v = q[at + stride];
-                    PK_ACC(r, PK_FIELDS(w, 0, 4));
-                    PK_ACC(r + 1, PK_FIELDS(w, 4, 4));
-                    PK_ACC(r + 2, PK_FIELDS(v, 0, 4));
-                    PK_ACC(r + 3, PK_FIELDS(v, 4, 4));
+                    PK_ACC(r, PK_Q4(w, 0));
+                    PK_ACC(r + 1, PK_Q4(w, 4));
+                    PK_ACC(r + 2, PK_Q4(v, 0));
+                    PK_ACC(r + 3, PK_Q4(v, 4));
                 }
                 for (; r < stop; r += 2) {
                     unsigned w = q[((unsigned) (r >> 1) * n + c) >> 2];
-                    PK_ACC(r, PK_FIELDS(w, 0, 4));
-                    PK_ACC(r + 1, PK_FIELDS(w, 4, 4));
+                    PK_ACC(r, PK_Q4(w, 0));
+                    PK_ACC(r + 1, PK_Q4(w, 4));
                 }
             } else if (words && mode == 2) {
                 int perByte = 8 / planeBits;
@@ -1492,6 +1498,7 @@ __device__ __forceinline__ float warp_max(float v) {
 
 template <class D> __device__ void attention_row(const float* pr, typename D::T* out, typename D::T* lse, i64 r,
         int parts, int dv, int lane) {
+    const float LN2 = 0.6931471805599453f;
     int stride = dv + 2;
     float m = neg_inf();
     for (int p = lane; p < parts; p += 32) {
@@ -1504,7 +1511,7 @@ template <class D> __device__ void attention_row(const float* pr, typename D::T*
     for (int p = lane; p < parts; p += 32) {
         float lp = pr[p * stride + 1];
         if (lp > 0) {
-            l += lp * expf(pr[p * stride] - m);
+            l += lp * exp2f(pr[p * stride] - m);
         }
     }
     l = warp_sum(l);
@@ -1516,7 +1523,7 @@ template <class D> __device__ void attention_row(const float* pr, typename D::T*
     for (int p = 0; p < parts; p++) {
         const float* pp = pr + p * stride;
         if (pp[1] > 0) {
-            float w = expf(pp[0] - m);
+            float w = exp2f(pp[0] - m);
 #pragma unroll
             for (int t = 0; t < ATT_LANES; t++) {
                 int d = lane + 32 * t;
@@ -1534,7 +1541,7 @@ template <class D> __device__ void attention_row(const float* pr, typename D::T*
         }
     }
     if (lane == 0) {
-        D::st(lse, r, l > 0 ? m + logf(l) : neg_inf());
+        D::st(lse, r, l > 0 ? m * LN2 + logf(l) : neg_inf());
     }
 }
 
@@ -1564,6 +1571,9 @@ template <class D> __device__ void attention_k(const typename D::T* q, const typ
         qv[t] = d < s.dk ? (float) D::ld(q, r * s.dk + d) : 0.0f;
         acc[t] = 0.0f;
     }
+    const float LOG2E = 1.4426950408889634f;
+    const float LN2 = 0.6931471805599453f;
+    float scale2 = s.scale * LOG2E;
     float m = neg_inf();
     float l = 0.0f;
     int end = min(key_end(s, i), (p + 1) * chunk);
@@ -1589,11 +1599,11 @@ template <class D> __device__ void attention_k(const typename D::T* q, const typ
 #pragma unroll
         for (int u = 0; u < ATT_KEYS; u++) {
             int j = j0 + u;
-            float sc = warp_sum(score[u]) * s.scale;
+            float sc = warp_sum(score[u]) * scale2;
             if (j >= end) {
                 sc = neg_inf();
             } else if (hasBias) {
-                sc += (float) D::ld(bias, b * b0 + h * b1 + i * b2 + j * b3);
+                sc += (float) D::ld(bias, b * b0 + h * b1 + i * b2 + j * b3) * LOG2E;
             }
             score[u] = sc;
             mNew = fmaxf(mNew, sc);
@@ -1601,19 +1611,22 @@ template <class D> __device__ void attention_k(const typename D::T* q, const typ
         if (mNew == neg_inf()) {
             continue;   // every key so far masked out
         }
-        float correction = expf(m - mNew);
+        bool grown = mNew != m;
+        float correction = grown ? exp2f(m - mNew) : 1.0f;
         float weight[ATT_KEYS];
-        l *= correction;
+        if (grown) {
+            l *= correction;
+        }
 #pragma unroll
         for (int u = 0; u < ATT_KEYS; u++) {
-            weight[u] = score[u] == neg_inf() ? 0.0f : expf(score[u] - mNew);
+            weight[u] = score[u] == neg_inf() ? 0.0f : exp2f(score[u] - mNew);
             l += weight[u];
         }
 #pragma unroll
         for (int t = 0; t < ATT_LANES; t++) {
             int d = lane + 32 * t;
             if (d < s.dv) {
-                float a = acc[t] * correction;
+                float a = grown ? acc[t] * correction : acc[t];
 #pragma unroll
                 for (int u = 0; u < ATT_KEYS; u++) {
                     int j = min(j0 + u, end - 1);
@@ -1633,7 +1646,7 @@ template <class D> __device__ void attention_k(const typename D::T* q, const typ
             }
         }
         if (lane == 0) {
-            D::st(lse, r, l > 0 ? m + logf(l) : neg_inf());
+            D::st(lse, r, l > 0 ? m * LN2 + logf(l) : neg_inf());
         }
     } else {
         float* pp = part + w * (s.dv + 2);
@@ -2063,6 +2076,8 @@ template <class D> __device__ void attention_latent_k(const typename D::T* qc, c
         int d = lane + 32 * t;
         rv[t] = d < dr ? (float) D::ld(qr, row * dr + d) : 0.0f;
     }
+    const float LOG2E = 1.4426950408889634f;
+    float scale2 = scale * LOG2E;
     float m = neg_inf();
     float l = 0.0f;
     for (int j = 0; j < tk; j++) {
@@ -2083,20 +2098,21 @@ template <class D> __device__ void attention_latent_k(const typename D::T* qc, c
                 dot += rv[t] * (float) D::ld(rr, d);
             }
         }
-        float score = warp_sum(dot) * scale;
+        float score = warp_sum(dot) * scale2;
         if (hasBias) {
-            score += (float) D::ld(bias, b * b0 + h * b1 + i * b2 + j * b3);
+            score += (float) D::ld(bias, b * b0 + h * b1 + i * b2 + j * b3) * LOG2E;
         }
         if (score == neg_inf()) {
             continue;
         }
         float mNew = fmaxf(m, score);
-        float correction = expf(m - mNew);
-        float weight = expf(score - mNew);
-        l = l * correction + weight;
+        bool grown = mNew != m;
+        float correction = grown ? exp2f(m - mNew) : 1.0f;
+        float weight = exp2f(score - mNew);
+        l = (grown ? l * correction : l) + weight;
 #pragma unroll
         for (int t = 0; t < LAT_LANES; t++) {
-            acc[t] = acc[t] * correction + weight * cv[t];
+            acc[t] = (grown ? acc[t] * correction : acc[t]) + weight * cv[t];
         }
         m = mNew;
     }

@@ -4,6 +4,8 @@ import io.github.zzuegg.brainiac.tensor.DType;
 import io.github.zzuegg.brainiac.tensor.Kernel;
 import io.github.zzuegg.brainiac.tensor.Shape;
 import io.github.zzuegg.brainiac.tensor.Tensor;
+import java.util.ArrayList;
+import java.util.List;
 
 /**
  * The steps of {@link Qwen35}'s blocks between its products, as kernels on the model's device,
@@ -636,8 +638,463 @@ final class Qwen35Kernels {
     /** Whether {@link #DELTA4} runs ({@code -Dbrainiac.llm.delta4=false}: the one-value kernel). */
     private static final boolean USE_DELTA4 = !"false".equalsIgnoreCase(System.getProperty("brainiac.llm.delta4"));
 
+    /** Whether prompt prefill uses the chunkwise WY Tensor-Core formulation ({@code -Dbrainiac.llm.deltaChunked=false}: sequential). */
+    private static final boolean USE_DELTA_CHUNKED =
+            !"false".equalsIgnoreCase(System.getProperty("brainiac.llm.deltaChunked"));
+
+    /** Chunk size for the WY representation of Gated DeltaNet prefill. */
+    static final int WY_CHUNK = 32;
+    /** Maximum chunks prepared in one macro-batch (512 tokens) to bound temporary VRAM. */
+    private static final int WY_MACRO_CHUNKS = 16;
+
+    /**
+     * Prepares chunked normalized queries/keys, cumulative log-decays {@code G}, and
+     * decay-weighted factors ({@code Q_hat, Q_dec, K_hat, K_end, B_K, B_V, G, beta, chunkDecay})
+     * across all {@code numChunks * nv} (chunk, head) pairs in parallel for the chunkwise WY
+     * representation of the gated delta rule.
+     */
+    static final Kernel DELTA_WY_PREP = Kernel.of("qwen35_delta_wy_prep", 5, """
+            #define CHUNK 32u
+            shared float shG[CHUNK];
+            shared float shBeta[CHUNK];
+            shared float redQ[GROUP];
+            shared float redK[GROUP];
+            void main() {
+                uint wg = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+                uint tid = gl_LocalInvocationID.x;
+                uint n = uint(p.ints[0]);
+                uint nk = uint(p.ints[1]);
+                uint nv = uint(p.ints[2]);
+                uint dk = uint(p.ints[3]);
+                float eps = p.floats[0];
+                float qScale = p.floats[1];
+                uint dv = uint(p.floats[2]);
+                uint baStride = uint(p.floats[3]);
+                uint alphaAt = uint(p.floats[4]);
+                uint xsAt = uint(p.floats[5]);
+                uint tokStart = uint(p.floats[6]);
+                uint numChunks = (n + CHUNK - 1u) / CHUNK;
+                uint B = numChunks * nv;
+                if (wg >= B) {
+                    return;
+                }
+                uint c = wg / nv;
+                uint head = wg % nv;
+                uint kh = head % nk;
+                uint cd = 2u * nk * dk + nv * dv;
+                uint t0 = c * CHUNK;
+                float dtBias = float(LOAD(p.x3, head));
+                float a = float(LOAD(p.x4, head));
+                if (tid < CHUNK) {
+                    uint t = t0 + tid;
+                    if (t < n) {
+                        uint gt = tokStart + t;
+                        shBeta[tid] = 1.0 / (1.0 + exp(-float(LOAD(p.x1, gt * baStride + head))));
+                        float x = float(LOAD(p.x2, gt * baStride + alphaAt + head)) + dtBias;
+                        shG[tid] = (x > 20.0 ? x : log(1.0 + exp(x))) * a;
+                    } else {
+                        shBeta[tid] = 0.0;
+                        shG[tid] = 0.0;
+                    }
+                }
+                barrier();
+                if (tid == 0u) {
+                    float acc = 0.0;
+                    for (uint r = 0u; r < CHUNK; r++) {
+                        acc += shG[r];
+                        shG[r] = acc;
+                    }
+                }
+                barrier();
+                uint offQhat = 0u;
+                uint offQdec = B * CHUNK * dk;
+                uint offKhat = offQdec + B * CHUNK * dk;
+                uint offKend = offKhat + B * CHUNK * dk;
+                uint offBK   = offKend + B * CHUNK * dk;
+                uint offBV   = offBK   + B * CHUNK * dk;
+                uint offG    = offBV   + B * CHUNK * dv;
+                uint offBeta = offG    + B * CHUNK;
+                uint offDec  = offBeta + B * CHUNK;
+                float gLast = shG[CHUNK - 1u];
+                if (tid < CHUNK) {
+                    STORE(p.y, offG + wg * CHUNK + tid, ACC(shG[tid]));
+                    STORE(p.y, offBeta + wg * CHUNK + tid, ACC(shBeta[tid]));
+                }
+                if (tid == 0u) {
+                    STORE(p.y, offDec + wg, ACC(exp(gLast)));
+                }
+                uint tok = tid >> 3;
+                uint lane = tid & 7u;
+                uint t = t0 + tok;
+                bool valid = t < n;
+                uint row = valid ? xsAt + (tokStart + t) * cd : 0u;
+                float sq = 0.0;
+                float sk = 0.0;
+                if (valid) {
+                    for (uint i = lane; i < dk; i += 8u) {
+                        float qv = float(LOAD(p.x0, row + kh * dk + i));
+                        float kv = float(LOAD(p.x0, row + nk * dk + kh * dk + i));
+                        sq += qv * qv;
+                        sk += kv * kv;
+                    }
+                }
+                redQ[tid] = sq;
+                redK[tid] = sk;
+                barrier();
+                uint rBase = tok << 3;
+                float qq = redQ[rBase] + redQ[rBase + 1u] + redQ[rBase + 2u] + redQ[rBase + 3u]
+                         + redQ[rBase + 4u] + redQ[rBase + 5u] + redQ[rBase + 6u] + redQ[rBase + 7u];
+                float kk = redK[rBase] + redK[rBase + 1u] + redK[rBase + 2u] + redK[rBase + 3u]
+                         + redK[rBase + 4u] + redK[rBase + 5u] + redK[rBase + 6u] + redK[rBase + 7u];
+                float rq = valid ? inversesqrt(qq + eps) : 0.0;
+                float rk = valid ? inversesqrt(kk + eps) : 0.0;
+                float gt = shG[tok];
+                float bt = shBeta[tok];
+                float decStart = valid ? exp(gt) : 0.0;
+                float decEnd = valid ? exp(gLast - gt) : 0.0;
+                uint baseK = (wg * CHUNK + tok) * dk;
+                for (uint i = lane; i < dk; i += 8u) {
+                    float qh = valid ? float(LOAD(p.x0, row + kh * dk + i)) * rq : 0.0;
+                    float khv = valid ? float(LOAD(p.x0, row + nk * dk + kh * dk + i)) * rk : 0.0;
+                    STORE(p.y, offQhat + baseK + i, ACC(qh));
+                    STORE(p.y, offQdec + baseK + i, ACC(qh * (decStart * qScale)));
+                    STORE(p.y, offKhat + baseK + i, ACC(khv));
+                    STORE(p.y, offKend + baseK + i, ACC(khv * decEnd));
+                    STORE(p.y, offBK   + baseK + i, ACC(khv * (bt * decStart)));
+                }
+                uint baseV = (wg * CHUNK + tok) * dv;
+                for (uint j = lane; j < dv; j += 8u) {
+                    float vv = valid ? float(LOAD(p.x0, row + 2u * nk * dk + head * dv + j)) * bt : 0.0;
+                    STORE(p.y, offBV + baseV + j, ACC(vv));
+                }
+            }""", (in, out, ints, floats) -> {
+                int n = ints[0];
+                int nk = ints[1];
+                int nv = ints[2];
+                int dk = ints[3];
+                float eps = floats[0];
+                float qScale = floats[1];
+                int dv = (int) floats[2];
+                int baStride = (int) floats[3];
+                int alphaAt = (int) floats[4];
+                int xsAt = (int) floats[5];
+                int tokStart = (int) floats[6];
+                int numChunks = (n + WY_CHUNK - 1) / WY_CHUNK;
+                int B = numChunks * nv;
+                int cd = 2 * nk * dk + nv * dv;
+                int offQhat = 0;
+                int offQdec = B * WY_CHUNK * dk;
+                int offKhat = offQdec + B * WY_CHUNK * dk;
+                int offKend = offKhat + B * WY_CHUNK * dk;
+                int offBK = offKend + B * WY_CHUNK * dk;
+                int offBV = offBK + B * WY_CHUNK * dk;
+                int offG = offBV + B * WY_CHUNK * dv;
+                int offBeta = offG + B * WY_CHUNK;
+                int offDec = offBeta + B * WY_CHUNK;
+                float[] gArr = new float[WY_CHUNK];
+                float[] bArr = new float[WY_CHUNK];
+                for (int wg = 0; wg < B; wg++) {
+                    int c = wg / nv;
+                    int head = wg % nv;
+                    int kh = head % nk;
+                    int t0 = c * WY_CHUNK;
+                    float dtBias = (float) in[3][head];
+                    float a = (float) in[4][head];
+                    float acc = 0;
+                    for (int r = 0; r < WY_CHUNK; r++) {
+                        int t = t0 + r;
+                        if (t < n) {
+                            int gt = tokStart + t;
+                            bArr[r] = 1 / (1 + (float) Math.exp(-in[1][gt * baStride + head]));
+                            float x = (float) in[2][gt * baStride + alphaAt + head] + dtBias;
+                            acc += (x > 20 ? x : (float) Math.log1p(Math.exp(x))) * a;
+                        } else {
+                            bArr[r] = 0;
+                        }
+                        gArr[r] = acc;
+                        out[offG + wg * WY_CHUNK + r] = gArr[r];
+                        out[offBeta + wg * WY_CHUNK + r] = bArr[r];
+                    }
+                    float gLast = gArr[WY_CHUNK - 1];
+                    out[offDec + wg] = (float) Math.exp(gLast);
+                    for (int r = 0; r < WY_CHUNK; r++) {
+                        int t = t0 + r;
+                        boolean valid = t < n;
+                        int baseK = (wg * WY_CHUNK + r) * dk;
+                        int baseV = (wg * WY_CHUNK + r) * dv;
+                        if (!valid) {
+                            for (int i = 0; i < dk; i++) {
+                                out[offQhat + baseK + i] = 0;
+                                out[offQdec + baseK + i] = 0;
+                                out[offKhat + baseK + i] = 0;
+                                out[offKend + baseK + i] = 0;
+                                out[offBK + baseK + i] = 0;
+                            }
+                            for (int j = 0; j < dv; j++) {
+                                out[offBV + baseV + j] = 0;
+                            }
+                            continue;
+                        }
+                        int row = xsAt + (tokStart + t) * cd;
+                        float qq = 0;
+                        float kk = 0;
+                        for (int i = 0; i < dk; i++) {
+                            float qv = (float) in[0][row + kh * dk + i];
+                            float kv = (float) in[0][row + nk * dk + kh * dk + i];
+                            qq += qv * qv;
+                            kk += kv * kv;
+                        }
+                        float rq = (float) (1 / Math.sqrt(qq + eps));
+                        float rk = (float) (1 / Math.sqrt(kk + eps));
+                        float decStart = (float) Math.exp(gArr[r]);
+                        float decEnd = (float) Math.exp(gLast - gArr[r]);
+                        float bt = bArr[r];
+                        for (int i = 0; i < dk; i++) {
+                            float qh = (float) in[0][row + kh * dk + i] * rq;
+                            float khv = (float) in[0][row + nk * dk + kh * dk + i] * rk;
+                            out[offQhat + baseK + i] = qh;
+                            out[offQdec + baseK + i] = qh * (decStart * qScale);
+                            out[offKhat + baseK + i] = khv;
+                            out[offKend + baseK + i] = khv * decEnd;
+                            out[offBK + baseK + i] = khv * (bt * decStart);
+                        }
+                        for (int j = 0; j < dv; j++) {
+                            out[offBV + baseV + j] = (float) in[0][row + 2 * nk * dk + head * dv + j] * bt;
+                        }
+                    }
+                }
+            });
+
+    /**
+     * Inverts the unit lower-triangular {@code 32x32} intra-chunk system {@code M = I + tril(beta
+     * * exp(G_t - G_i) * KK, -1)} to produce {@code T = M^-1} and the causal intra-chunk attention
+     * matrix {@code L = qScale * tril(exp(G_t - G_i) * QK)} across all {@code B = numChunks * nv}
+     * (chunk, head) pairs in parallel.
+     */
+    static final Kernel DELTA_WY_SOLVE = Kernel.of("qwen35_delta_wy_solve", 3, """
+            #define CHUNK 32u
+            shared float shM[CHUNK * CHUNK];
+            shared float shT[CHUNK * CHUNK];
+            shared float shG[CHUNK];
+            shared float shB[CHUNK];
+            void main() {
+                uint wg = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+                uint tid = gl_LocalInvocationID.x;
+                uint B = uint(p.ints[0]);
+                uint offG = uint(p.ints[1]);
+                uint offBeta = uint(p.ints[2]);
+                if (wg >= B) {
+                    return;
+                }
+                float qScale = p.floats[0];
+                if (tid < CHUNK) {
+                    shG[tid] = float(LOAD(p.x2, offG + wg * CHUNK + tid));
+                    shB[tid] = float(LOAD(p.x2, offBeta + wg * CHUNK + tid));
+                }
+                barrier();
+                uint base = wg * 1024u;
+                uint lOff = B * 1024u + base;
+                for (uint e = tid; e < 1024u; e += GROUP) {
+                    uint row = e >> 5;
+                    uint col = e & 31u;
+                    float decay = col <= row ? exp(shG[row] - shG[col]) : 0.0;
+                    float mVal = col < row ? shB[row] * decay * float(LOAD(p.x0, base + e))
+                                           : (col == row ? 1.0 : 0.0);
+                    shM[e] = mVal;
+                    float lVal = col <= row ? qScale * decay * float(LOAD(p.x1, base + e)) : 0.0;
+                    STORE(p.y, lOff + e, ACC(lVal));
+                }
+                barrier();
+                if (tid < CHUNK) {
+                    uint col = tid;
+                    for (uint row = 0u; row < col; row++) {
+                        shT[row * CHUNK + col] = 0.0;
+                    }
+                    shT[col * CHUNK + col] = 1.0;
+                    for (uint row = col + 1u; row < CHUNK; row++) {
+                        float s = 0.0;
+                        for (uint r = col; r < row; r++) {
+                            s += shM[row * CHUNK + r] * shT[r * CHUNK + col];
+                        }
+                        shT[row * CHUNK + col] = -s;
+                    }
+                }
+                barrier();
+                for (uint e = tid; e < 1024u; e += GROUP) {
+                    STORE(p.y, base + e, ACC(shT[e]));
+                }
+            }""", (in, out, ints, floats) -> {
+                int B = ints[0];
+                int offG = ints[1];
+                int offBeta = ints[2];
+                float qScale = floats[0];
+                float[] M = new float[WY_CHUNK * WY_CHUNK];
+                float[] T = new float[WY_CHUNK * WY_CHUNK];
+                for (int wg = 0; wg < B; wg++) {
+                    int base = wg * 1024;
+                    int lOff = B * 1024 + base;
+                    for (int row = 0; row < WY_CHUNK; row++) {
+                        float gr = (float) in[2][offG + wg * WY_CHUNK + row];
+                        float br = (float) in[2][offBeta + wg * WY_CHUNK + row];
+                        for (int col = 0; col < WY_CHUNK; col++) {
+                            int e = row * WY_CHUNK + col;
+                            float decay = col <= row
+                                    ? (float) Math.exp(gr - (float) in[2][offG + wg * WY_CHUNK + col]) : 0;
+                            M[e] = col < row ? br * decay * (float) in[0][base + e] : (col == row ? 1.0f : 0.0f);
+                            out[lOff + e] = col <= row ? qScale * decay * (float) in[1][base + e] : 0.0f;
+                        }
+                    }
+                    for (int col = 0; col < WY_CHUNK; col++) {
+                        for (int row = 0; row < col; row++) {
+                            T[row * WY_CHUNK + col] = 0;
+                        }
+                        T[col * WY_CHUNK + col] = 1;
+                        for (int row = col + 1; row < WY_CHUNK; row++) {
+                            float s = 0;
+                            for (int r = col; r < row; r++) {
+                                s += M[row * WY_CHUNK + r] * T[r * WY_CHUNK + col];
+                            }
+                            T[row * WY_CHUNK + col] = -s;
+                        }
+                    }
+                    for (int e = 0; e < 1024; e++) {
+                        out[base + e] = T[e];
+                    }
+                }
+            });
+
+    /**
+     * Chunkwise parallel WY formulation of the gated delta rule for prefill: prepares all
+     * chunks in parallel, computes intra-chunk Gram matrices and WY factors with batched GEMMs,
+     * and advances the recurrent state one 32-token chunk at a time via three batched GEMMs.
+     * Produces the exact same {@code [nv*dv*dk + n*nv*dv]} layout as {@link #delta} with
+     * {@code each == false}.
+     */
+    static Tensor deltaChunked(Tensor xs, int xsAt, Tensor state, int stateAt, Tensor beta, Tensor alpha,
+            int baStride, int alphaAt, Tensor dtBias, Tensor a, int n, int nk, int nv, int dk, int dv, float eps) {
+        int states = nv * dv * dk;
+        float qScale = (float) (1.0 / Math.sqrt(dv));
+        Tensor curState = state.slice(0, stateAt, stateAt + states).reshape(nv, dv, dk);
+        boolean ownsState = false;
+        List<Tensor> outPieces = new ArrayList<>();
+        int macroTokens = WY_MACRO_CHUNKS * WY_CHUNK;
+        for (int tokStart = 0; tokStart < n; tokStart += macroTokens) {
+            int batchN = Math.min(macroTokens, n - tokStart);
+            int numChunks = (batchN + WY_CHUNK - 1) / WY_CHUNK;
+            int B = numChunks * nv;
+            int prepSize = Math.toIntExact((long) B * (WY_CHUNK * (5L * dk + dv + 2L) + 1L));
+            Tensor prep = Tensor.custom(DELTA_WY_PREP, Shape.of(prepSize), DType.FLOAT32,
+                    new int[] {batchN, nk, nv, dk},
+                    new float[] {eps, qScale, dv, baStride, alphaAt, xsAt, tokStart},
+                    xs, beta, alpha, dtBias, a);
+            int offQhat = 0;
+            int offQdec = B * WY_CHUNK * dk;
+            int offKhat = offQdec + B * WY_CHUNK * dk;
+            int offKend = offKhat + B * WY_CHUNK * dk;
+            int offBK = offKend + B * WY_CHUNK * dk;
+            int offBV = offBK + B * WY_CHUNK * dk;
+            int offG = offBV + B * WY_CHUNK * dv;
+            int offBeta = offG + B * WY_CHUNK;
+            int offDec = offBeta + B * WY_CHUNK;
+
+            Tensor qHat = prep.slice(0, offQhat, offQdec).reshape(numChunks, nv, WY_CHUNK, dk);
+            Tensor qDec = prep.slice(0, offQdec, offKhat).reshape(numChunks, nv, WY_CHUNK, dk);
+            Tensor kHat = prep.slice(0, offKhat, offKend).reshape(numChunks, nv, WY_CHUNK, dk);
+            Tensor kEnd = prep.slice(0, offKend, offBK).reshape(numChunks, nv, WY_CHUNK, dk);
+            Tensor bK = prep.slice(0, offBK, offBV).reshape(numChunks, nv, WY_CHUNK, dk);
+            Tensor bV = prep.slice(0, offBV, offG).reshape(numChunks, nv, WY_CHUNK, dv);
+            Tensor chunkDec = prep.slice(0, offDec, offDec + B).reshape(numChunks, nv, 1, 1);
+
+            Tensor kHatT = kHat.transpose();
+            Tensor kk = kHat.matmul(kHatT);
+            Tensor qk = qHat.matmul(kHatT);
+            Tensor tl = Tensor.custom(DELTA_WY_SOLVE, Shape.of(2 * B * WY_CHUNK * WY_CHUNK), DType.FLOAT32,
+                    new int[] {B, offG, offBeta}, new float[] {qScale}, kk, qk, prep);
+            Tensor tMat = tl.slice(0, 0, B * WY_CHUNK * WY_CHUNK).reshape(numChunks, nv, WY_CHUNK, WY_CHUNK);
+            Tensor lMat = tl.slice(0, B * WY_CHUNK * WY_CHUNK, 2 * B * WY_CHUNK * WY_CHUNK)
+                    .reshape(numChunks, nv, WY_CHUNK, WY_CHUNK);
+            Tensor wMat = tMat.matmul(bK);
+            Tensor uMat = tMat.matmul(bV);
+            Tensor.evaluate(List.of(wMat, uMat, lMat));
+            kk.release();
+            qk.release();
+
+            List<Tensor> chunkOuts = new ArrayList<>(numChunks);
+            for (int c = 0; c < numChunks; c++) {
+                Tensor wC = wMat.slice(0, c, c + 1).reshape(nv, WY_CHUNK, dk);
+                Tensor uC = uMat.slice(0, c, c + 1).reshape(nv, WY_CHUNK, dv);
+                Tensor qDecC = qDec.slice(0, c, c + 1).reshape(nv, WY_CHUNK, dk);
+                Tensor kEndC = kEnd.slice(0, c, c + 1).reshape(nv, WY_CHUNK, dk);
+                Tensor lC = lMat.slice(0, c, c + 1).reshape(nv, WY_CHUNK, WY_CHUNK);
+                Tensor decC = chunkDec.slice(0, c, c + 1).reshape(nv, 1, 1);
+
+                Tensor sT = curState.transpose();
+                Tensor ws = wC.matmul(sT);
+                Tensor deltaC = uC.sub(ws);
+                Tensor qs = qDecC.matmul(sT);
+                Tensor ld = lC.matmul(deltaC);
+                Tensor outC = qs.add(ld);
+                Tensor dK = deltaC.transpose().matmul(kEndC);
+                Tensor decayed = curState.mul(decC);
+                Tensor nextState = decayed.add(dK);
+                Tensor.evaluate(List.of(outC, nextState));
+                ws.release();
+                deltaC.release();
+                qs.release();
+                ld.release();
+                dK.release();
+                decayed.release();
+                if (ownsState) {
+                    curState.release();
+                }
+                curState = nextState;
+                ownsState = true;
+                chunkOuts.add(outC);
+            }
+            wMat.release();
+            uMat.release();
+            tl.release();
+            prep.release();
+
+            Tensor[] reshapedOuts = new Tensor[numChunks];
+            for (int c = 0; c < numChunks; c++) {
+                reshapedOuts[c] = chunkOuts.get(c).reshape(1, nv, WY_CHUNK, dv);
+            }
+            Tensor stacked = numChunks == 1 ? reshapedOuts[0] : Tensor.concat(0, reshapedOuts);
+            Tensor reordered = stacked.permute(0, 2, 1, 3).reshape(numChunks * WY_CHUNK, nv, dv);
+            Tensor trimmed = batchN == numChunks * WY_CHUNK ? reordered : reordered.slice(0, 0, batchN);
+            Tensor flatPiece = trimmed.reshape(batchN * nv * dv);
+            Tensor.evaluate(List.of(flatPiece));
+            if (numChunks > 1) {
+                stacked.release();
+            }
+            for (Tensor co : chunkOuts) {
+                co.release();
+            }
+            outPieces.add(flatPiece);
+        }
+        Tensor[] parts = new Tensor[1 + outPieces.size()];
+        parts[0] = curState.reshape(states);
+        for (int i = 0; i < outPieces.size(); i++) {
+            parts[1 + i] = outPieces.get(i);
+        }
+        Tensor result = Tensor.concat(0, parts);
+        Tensor.evaluate(List.of(result));
+        if (ownsState) {
+            curState.release();
+        }
+        for (Tensor piece : outPieces) {
+            piece.release();
+        }
+        return result;
+    }
+
     static Tensor delta(Tensor xs, int xsAt, Tensor state, int stateAt, boolean each, Tensor beta, Tensor alpha,
             int baStride, int alphaAt, Tensor dtBias, Tensor a, int n, int nk, int nv, int dk, int dv, float eps) {
+        if (!each && USE_DELTA_CHUNKED && n >= WY_CHUNK) {
+            return deltaChunked(xs, xsAt, state, stateAt, beta, alpha, baStride, alphaAt, dtBias, a,
+                    n, nk, nv, dk, dv, eps);
+        }
         int states = nv * dv * dk;
         boolean four = USE_DELTA4 && dk % 4 == 0 && 256 % (dk / 4) == 0;
         return Tensor.custom(!four ? DELTA : DELTA_CLUSTERED ? DELTA4 : DELTA4_SHARED, Shape.of((each ? n : 1) * states + n * nv * dv), DType.FLOAT32,
