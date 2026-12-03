@@ -1110,6 +1110,15 @@ template <class D> __device__ void unpack_words_k(PackedLayout p, typename D::T*
         part[i][2] += x * (A) lv_[2]; part[i][3] += x * (A) lv_[3]; \
         sum[i] += x; } }
 
+// float-decoded levels (e.g. magic-float 4-bit nibbles): avoids float->int narrowing
+#define PK_ACC_F(rr, ...) { \
+    const float lv_[4] = {__VA_ARGS__}; \
+    _Pragma("unroll") for (int i = 0; i < ROWS; i++) { \
+        A x = D::ld(a, rowOf[i] + (rr)); \
+        part[i][0] += x * (A) lv_[0]; part[i][1] += x * (A) lv_[1]; \
+        part[i][2] += x * (A) lv_[2]; part[i][3] += x * (A) lv_[3]; \
+        sum[i] += x; } }
+
 // the four values of row r at columns c .. c + 3 of a dense matrix with n a multiple of 4, in
 // one load (8 bytes for 16-bit formats, 16 for float32)
 template <class D> __device__ __forceinline__ void dense4(const typename D::T* w, i64 at, typename D::A* v) {
@@ -1297,15 +1306,15 @@ template <class D, int ROWS> __device__ void packed_mv_k(const typename D::T* a,
                     unsigned at = ((unsigned) (r >> 1) * n + c) >> 2;
                     unsigned w = q[at];
                     unsigned v = q[at + stride];
-                    PK_ACC(r, PK_Q4(w, 0));
-                    PK_ACC(r + 1, PK_Q4(w, 4));
-                    PK_ACC(r + 2, PK_Q4(v, 0));
-                    PK_ACC(r + 3, PK_Q4(v, 4));
+                    PK_ACC_F(r, PK_Q4(w, 0));
+                    PK_ACC_F(r + 1, PK_Q4(w, 4));
+                    PK_ACC_F(r + 2, PK_Q4(v, 0));
+                    PK_ACC_F(r + 3, PK_Q4(v, 4));
                 }
                 for (; r < stop; r += 2) {
                     unsigned w = q[((unsigned) (r >> 1) * n + c) >> 2];
-                    PK_ACC(r, PK_Q4(w, 0));
-                    PK_ACC(r + 1, PK_Q4(w, 4));
+                    PK_ACC_F(r, PK_Q4(w, 0));
+                    PK_ACC_F(r + 1, PK_Q4(w, 4));
                 }
             } else if (words && mode == 2) {
                 int perByte = 8 / planeBits;

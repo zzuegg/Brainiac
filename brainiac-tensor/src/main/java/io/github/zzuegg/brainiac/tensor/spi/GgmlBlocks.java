@@ -60,9 +60,15 @@ public final class GgmlBlocks implements PackedStorage {
 
     /**
      * The bytes of mapped files that stay in memory: {@code brainiac.mappedResidentBytes}, or
-     * by default half of the machine's memory, leaving the rest to the program and the system.
+     * by default physical memory less 12 GiB (at least half of physical memory), leaving room
+     * for the program and the system without forcing redundant re-reads on large-RAM hosts.
      */
-    private static final long RESIDENT = Long.getLong("brainiac.mappedResidentBytes", physicalMemory() / 2);
+    private static final long RESIDENT = Long.getLong("brainiac.mappedResidentBytes", defaultResidentBytes());
+
+    private static long defaultResidentBytes() {
+        long mem = physicalMemory();
+        return Math.max(mem / 2, mem - (12L << 30));
+    }
 
     /** Bytes per read when a matrix is loaded: many reads at once keep an SSD's queue full. */
     private static final long CHUNK = 1L << 20;

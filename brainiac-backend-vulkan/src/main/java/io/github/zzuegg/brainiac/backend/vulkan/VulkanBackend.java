@@ -2175,7 +2175,7 @@ public final class VulkanBackend implements Backend {
     private static final int PRUNE_MIN_KEYS = Integer.getInteger("brainiac.vulkan.pruneKeys", 512);
     private static final float PRUNE_MARGIN = Float.parseFloat(System.getProperty("brainiac.vulkan.pruneMargin", "18.0"));
     /** Shared memory required by attention_tile.comp (qs + kv + ss + red + qScales + row arrays). */
-    private static final int TILE_ATTENTION_SHARED = 38_664;
+    private static final int TILE_ATTENTION_SHARED = 30_472;
     /** Query rows and keys per tile of attention_tile.comp (its ROWS and KEYS). */
     private static final int TILE_ROWS = 16;
     private static final int TILE_KEYS = 64;

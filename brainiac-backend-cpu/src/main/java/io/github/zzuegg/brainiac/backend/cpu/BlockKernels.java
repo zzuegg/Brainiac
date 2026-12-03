@@ -13,7 +13,7 @@ final class BlockKernels {
     private static final int FUSED_ROWS = 4;
 
     /** Left rows from which decoded rows are multiplied in register tiles ({@code VectorBlockKernels.tiles}). */
-    private static final int TILED_ROWS = 8;
+    private static final int TILED_ROWS = 5;
 
     /** Outputs per parallel task. */
     static final int CHUNK = 16;

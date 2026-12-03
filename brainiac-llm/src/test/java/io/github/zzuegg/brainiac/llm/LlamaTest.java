@@ -413,8 +413,9 @@ class LlamaTest {
         int v = model.vocabSize();
         for (int b = 0; b < 2; b++) {
             int row = (b * 8 + 7) * v;
+            // forward() runs lmHead on m=16 (may use float16 coopmat), while next() slices to m=2 (float32)
             assertArrayEquals(java.util.Arrays.copyOfRange(all, row, row + v),
-                    java.util.Arrays.copyOfRange(last, b * v, b * v + v), 1e-4f);
+                    java.util.Arrays.copyOfRange(last, b * v, b * v + v), 1e-3f);
         }
     }
 

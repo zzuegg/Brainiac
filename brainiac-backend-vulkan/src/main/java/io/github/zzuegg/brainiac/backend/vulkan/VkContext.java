@@ -438,7 +438,8 @@ final class VkContext {
                 VkPhysicalDeviceShaderIntegerDotProductFeaturesKHR dot = VkPhysicalDeviceShaderIntegerDotProductFeaturesKHR
                         .calloc(st).sType$Default().shaderIntegerDotProduct(true).pNext(coopMatrix ? coop.address() : 0);
                 VkPhysicalDeviceVulkan12Features f12 = VkPhysicalDeviceVulkan12Features.calloc(st).sType$Default()
-                        .bufferDeviceAddress(true).vulkanMemoryModel(coopMatrix).shaderFloat16(coopMatrix).shaderInt8(coopInt8)
+                        .bufferDeviceAddress(true).vulkanMemoryModel(coopMatrix)
+                        .vulkanMemoryModelDeviceScope(coopMatrix).shaderFloat16(coopMatrix).shaderInt8(coopInt8)
                         .pNext(integerDot ? dot.address() : coopMatrix ? coop.address() : 0);
                 VkPhysicalDeviceVulkan11Features f11 = VkPhysicalDeviceVulkan11Features.calloc(st).sType$Default()
                         .pNext(f12.address()).storageBuffer16BitAccess(storage16);
@@ -597,8 +598,8 @@ final class VkContext {
                 fp64 = f2.features().shaderFloat64();
                 int16 = f2.features().shaderInt16();
                 storage16 = f11.storageBuffer16BitAccess();
-                coopMatrix = storage16 && f12.vulkanMemoryModel() && f12.shaderFloat16()
-                        && cooperativeMatrix(pd);
+                coopMatrix = storage16 && f12.vulkanMemoryModel() && f12.vulkanMemoryModelDeviceScope()
+                        && f12.shaderFloat16() && cooperativeMatrix(pd);
                 if (!f12.bufferDeviceAddress()) {
                     problem = "no buffer device address";
                 } else if (!f2.features().shaderInt64()) {
@@ -955,7 +956,7 @@ final class VkContext {
 
     private Slot create(long size) {
         createdSinceCollect += size;
-        if (createdSinceCollect > Math.min(128L << 20, budget / 16) && collectDue()) {
+        if (inUse > budget / 2 && createdSinceCollect > Math.min(256L << 20, budget / 16) && collectDue()) {
             // Slots return to the pool only once the JVM collects their tensors, which can
             // take long when little Java memory is allocated (inference queues many batches
             // and releases nothing). Ask for it rather than filling the device with new blocks.

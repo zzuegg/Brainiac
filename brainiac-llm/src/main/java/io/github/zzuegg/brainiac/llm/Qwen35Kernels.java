@@ -291,6 +291,35 @@ final class Qwen35Kernels {
         return Tensor.custom(k, x.shape(), DType.FLOAT32, new int[] {width, block, nk, rep}, new float[0], x, signs);
     }
 
+    /** Fused SwiGLU of gate and up side by side in {@code [n, 2 * ff]} -> {@code [n, ff]}. */
+    static final Kernel SWIGLU = Kernel.of("qwen35_swiglu", 1, """
+            void main() {
+                uint g = gid();
+                if (g >= p.n) {
+                    return;
+                }
+                uint f = uint(p.ints[0]);
+                uint row = g / f;
+                uint col = g % f;
+                uint at = row * 2u * f + col;
+                float gate = float(LOAD(p.x0, at));
+                float up = float(LOAD(p.x0, at + f));
+                STORE(p.y, g, ACC((gate / (1.0 + exp(-gate))) * up));
+            }""", (in, out, ints, floats) -> {
+                int f = ints[0];
+                for (int g = 0; g < out.length; g++) {
+                    int at = (g / f) * 2 * f + g % f;
+                    float gate = (float) in[0][at];
+                    float up = (float) in[0][at + f];
+                    out[g] = (gate / (1f + (float) Math.exp(-gate))) * up;
+                }
+            });
+
+    static Tensor swiglu(Tensor gateUp, int ff) {
+        return Tensor.custom(SWIGLU, Shape.of(gateUp.shape().dim(0), ff), DType.FLOAT32, new int[] {ff}, new float[0],
+                gateUp);
+    }
+
     // ---------------------------------------------------------------- the delta net
 
     /**

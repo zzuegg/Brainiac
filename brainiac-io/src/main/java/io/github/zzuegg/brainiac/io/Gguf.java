@@ -476,6 +476,20 @@ public final class Gguf implements WeightSource {
             Tensor t = Tensor.of(e.shape, raw(name), stored, device);
             return t.to(dtype);
         }
+        if (stored == null && dtype != DType.FLOAT64 && switch (e.format) {
+            case I8, I16, I32, I64 -> false;
+            default -> true;
+        }) {
+            float[] values = GgmlQuants.decodeFloatsParallel(e.format, raw(name), e.shape.size());
+            if (dtype == DType.FLOAT32) {
+                return Tensor.of(e.shape, values, device);
+            }
+            Tensor t = Tensor.of(e.shape, values, device);
+            Tensor out = t.to(dtype);
+            Tensor.evaluate(java.util.List.of(out));
+            t.release();
+            return out;
+        }
         double[] values = stored != null ? RawValues.decode(raw(name), stored, e.shape.size())
                 : GgmlQuants.decode(e.format, raw(name), e.shape.size());
         return Tensor.of(e.shape, values, dtype, device);

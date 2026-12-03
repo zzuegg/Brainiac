@@ -1264,6 +1264,32 @@ public final class Functional {
                     + " choices and " + weights.length + " weights");
         }
         Device device = x.device();
+        if (n == 1) {
+            // Single-token decode: run each active expert on the caller thread so CPU block
+            // matmuls use the spinning Parallel.TEAM cleanly without commonPool vs POOL thrashing.
+            float[] sum = null;
+            int out = 0;
+            for (int s = 0; s < k; s++) {
+                int e = chosen[s];
+                if (e < 0) {
+                    continue;
+                }
+                Tensor y = experts.apply(e).apply(x);
+                float[] vals = y.to(DType.FLOAT32).toArray();
+                float w = weights[s];
+                if (sum == null) {
+                    out = y.shape().dim(1);
+                    sum = new float[out];
+                }
+                for (int c = 0; c < out; c++) {
+                    sum[c] += w * vals[c];
+                }
+            }
+            if (sum == null) {
+                throw new IllegalArgumentException("no slot chose an expert");
+            }
+            return Tensor.of(Shape.of(1, out), sum, device);
+        }
         // each expert used, with the slots (token * k + j) that chose it
         java.util.Map<Integer, List<Integer>> slots = new java.util.TreeMap<>();
         for (int s = 0; s < chosen.length; s++) {

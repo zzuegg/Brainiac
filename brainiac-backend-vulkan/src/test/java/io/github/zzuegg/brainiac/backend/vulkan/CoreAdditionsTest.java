@@ -341,7 +341,9 @@ class CoreAdditionsTest {
             Tensor xCpu = random(CPU, 410 + m, m, 128);
             Tensor want = xCpu.matmul(wCpu);
             Tensor got = xCpu.to(gpu).matmul(wGpu);
-            assertArrayEquals(want.toArray(), got.to(CPU).toArray(), 1e-3f, "q4 packed matmul m=" + m);
+            // m=24 may dispatch float16 cooperative matrices (matmul_coop_packedh*) when coopRows <= 24
+            float tol = m <= 8 ? 1e-3f : 5e-2f;
+            assertArrayEquals(want.toArray(), got.to(CPU).toArray(), tol, "q4 packed matmul m=" + m);
         }
         wGpu.release();
     }

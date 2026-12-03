@@ -211,15 +211,26 @@ public final class Llama implements LanguageModel {
     /** Shared unit weights for fused RMSNorm kernels after {@link #foldNorms()} folded norm weights. */
     private final Map<String, Tensor> unitWeights = new java.util.concurrent.ConcurrentHashMap<>();
 
-    /** Normalized Walsh-Hadamard transform along the last axis (power-of-two width up to 256). */
+    /** Randomized Walsh-Hadamard transform along the last axis (H*D when ints[1]==0, D*H when ints[1]!=0). */
     private static final Kernel HADAMARD = Kernel.of("llama_hadamard", 1, """
             shared float sh[GROUP];
+            float rademacher(uint i) {
+                uint m = i ^ 0x5bf03635u;
+                m *= 0x85ebca6bu;
+                m ^= m >> 13;
+                m *= 0xc2b2ae35u;
+                m ^= m >> 16;
+                return (m & 1u) == 0u ? 1.0 : -1.0;
+            }
             void main() {
                 uint g = gid();
                 uint l = gl_LocalInvocationID.x;
                 uint b = uint(p.ints[0]);
+                bool inv = p.ints[1] != 0;
                 float scale = inversesqrt(float(b));
-                sh[l] = g < p.n ? float(LOAD(p.x0, g)) : 0.0;
+                float sgn = rademacher(l & (b - 1u));
+                float x = g < p.n ? float(LOAD(p.x0, g)) : 0.0;
+                sh[l] = inv ? x : x * sgn;
                 barrier();
                 for (uint h = 1u; h < b; h <<= 1) {
                     float v = (l & h) == 0u ? sh[l] + sh[l + h] : sh[l - h] - sh[l];
@@ -228,15 +239,26 @@ public final class Llama implements LanguageModel {
                     barrier();
                 }
                 if (g < p.n) {
-                    STORE(p.y, g, ACC(sh[l] * scale));
+                    STORE(p.y, g, ACC(sh[l] * scale * (inv ? sgn : 1.0)));
                 }
             }""", (in, out, ints, floats) -> {
                 int b = ints[0];
+                boolean inv = ints[1] != 0;
                 float scale = (float) (1.0 / Math.sqrt(b));
+                float[] sgn = new float[b];
+                for (int i = 0; i < b; i++) {
+                    int m = i ^ 0x5bf03635;
+                    m *= 0x85ebca6b;
+                    m ^= m >>> 13;
+                    m *= 0xc2b2ae35;
+                    m ^= m >>> 16;
+                    sgn[i] = (m & 1) == 0 ? 1.0f : -1.0f;
+                }
                 float[] buf = new float[b];
                 for (int o = 0; o < out.length; o += b) {
                     for (int i = 0; i < b; i++) {
-                        buf[i] = (float) in[0][o + i];
+                        float x = (float) in[0][o + i];
+                        buf[i] = inv ? x : x * sgn[i];
                     }
                     for (int h = 1; h < b; h <<= 1) {
                         for (int i = 0; i < b; i += h << 1) {
@@ -249,13 +271,13 @@ public final class Llama implements LanguageModel {
                         }
                     }
                     for (int i = 0; i < b; i++) {
-                        out[o + i] = buf[i] * scale;
+                        out[o + i] = buf[i] * scale * (inv ? sgn[i] : 1.0f);
                     }
                 }
             });
 
-    private static Tensor hadamard(Tensor x, int b) {
-        return Tensor.custom(HADAMARD, x.shape(), x.dtype(), new int[] {b}, new float[0], x);
+    private static Tensor hadamard(Tensor x, int b, boolean inverse) {
+        return Tensor.custom(HADAMARD, x.shape(), x.dtype(), new int[] {b, inverse ? 1 : 0}, new float[0], x);
     }
 
     private Tensor unitWeight(Device dev, DType type, int width) {
@@ -641,7 +663,12 @@ public final class Llama implements LanguageModel {
                                     : linear(gguf, name, hf, null, d, t, new LinkedHashMap<>(), null).weight.value();
                             linears.put(hf, l);
                         } else {
-                            linears.put(hf, linear(gguf, w, hf, null, expertDev, expertType, named, bias));
+                            Linear l = linear(gguf, w, hf, null, expertDev, expertType, named, bias);
+                            if (expertDev.kind() == Device.Kind.GPU && l.weight.value().isPacked()) {
+                                // upload each expert before decoding the next so host copies never pile up in heap
+                                Tensor.prefetchNow(List.of(l.weight.value()));
+                            }
+                            linears.put(hf, l);
                         }
                     }
                 }
@@ -2427,9 +2454,9 @@ public final class Llama implements LanguageModel {
         k = rotate(r, k, positions, rotary, hd);
         boolean rotateKv = cache != null && cache.kvBits == 4 && hd >= 2 && hd <= 256 && Integer.bitCount(hd) == 1;
         if (rotateKv) {
-            q = Var.of(hadamard(q.value(), hd));
-            k = Var.of(hadamard(k.value(), hd));
-            v = Var.of(hadamard(v.value(), hd));
+            q = Var.of(hadamard(q.value(), hd, false));
+            k = Var.of(hadamard(k.value(), hd, false));
+            v = Var.of(hadamard(v.value(), hd, false));
         }
         boolean causal = steps > 1;
         if (cache != null) {
@@ -2480,7 +2507,7 @@ public final class Llama implements LanguageModel {
                     : Functional.attention(q, k, v, causal, scale);
         }
         if (rotateKv) {
-            a = Var.of(hadamard(a.value(), hd));
+            a = Var.of(hadamard(a.value(), hd, true));
         }
         a = a.permute(0, 2, 1, 3).reshape(batch, steps, config.heads() * hd);
         Var attn = blk.o.apply(a);
@@ -2752,7 +2779,6 @@ public final class Llama implements LanguageModel {
         Router r = routers.computeIfAbsent(m, e -> new Router(e.router(), home, e.choiceBias()));
         float[] p = scores(apply(r.linear, x).to(DType.FLOAT32).toArray(), n, count, routing.sigmoid());
         int[] chosen = Functional.chooseExperts(p, r.choiceBias, n, count, k, groups(routing));
-        readAhead(m, x, chosen, home);
         float[] w = new float[n * k];
         for (int t = 0; t < n; t++) {
             double total = 0;
@@ -2768,50 +2794,68 @@ public final class Llama implements LanguageModel {
                 w[t * k + j] *= routing.scale();
             }
         }
-        // experts with a copy here run here, queued before the rest start on the CPU
+        // experts with a copy here run here, queued and flushed BEFORE readAhead/prefetch/CPU work
         int[] rest = chosen;
         Tensor near = null;
+        boolean anyCold = true;
         HotCache<ExpertKey, Linear[]> cache = dev.equals(cacheDevice) ? expertCache : null;
         if (cache != null) {
-            rest = chosen.clone();
-            Map<Integer, List<Integer>> slots = new java.util.TreeMap<>();
-            for (int i = 0; i < chosen.length; i++) {
-                slots.computeIfAbsent(chosen[i], e -> new ArrayList<>()).add(i);
-            }
             Tensor xd = flat.value();
-            for (Map.Entry<Integer, List<Integer>> e : slots.entrySet()) {
-                Linear[] copy = cache.use(new ExpertKey(m, e.getKey()), e.getValue().size());
-                if (copy == null) {
-                    continue;
+            if (n == 1) {
+                rest = chosen.clone();
+                anyCold = false;
+                for (int j = 0; j < k; j++) {
+                    Linear[] copy = cache.use(new ExpertKey(m, chosen[j]), 1);
+                    if (copy == null) {
+                        anyCold = true;
+                        continue;
+                    }
+                    rest[j] = -1;
+                    Tensor ye = apply(copy[2], gated(apply(copy[0], xd), apply(copy[1], xd))).mul(w[j]);
+                    near = near == null ? ye : near.add(ye);
                 }
-                int[] rows = new int[e.getValue().size()];
-                float[] ws = new float[rows.length];
-                for (int j = 0; j < rows.length; j++) {
-                    int slot = e.getValue().get(j);
-                    rows[j] = slot / k;
-                    ws[j] = w[slot];
-                    rest[slot] = -1;
+            } else {
+                rest = chosen.clone();
+                Map<Integer, List<Integer>> slots = new java.util.TreeMap<>();
+                for (int i = 0; i < chosen.length; i++) {
+                    slots.computeIfAbsent(chosen[i], e -> new ArrayList<>()).add(i);
                 }
-                Tensor xe = n == 1 ? xd : xd.gather(0, indices(rows, dev));
-                Tensor ye = apply(copy[2], gated(apply(copy[0], xe), apply(copy[1], xe)));
-                ye = ye.mul(Tensor.of(Shape.of(rows.length, 1), ws, dev).to(ye.dtype()));
-                if (n != 1) {
+                for (Map.Entry<Integer, List<Integer>> e : slots.entrySet()) {
+                    Linear[] copy = cache.use(new ExpertKey(m, e.getKey()), e.getValue().size());
+                    if (copy == null) {
+                        continue;
+                    }
+                    int[] rows = new int[e.getValue().size()];
+                    float[] ws = new float[rows.length];
+                    for (int j = 0; j < rows.length; j++) {
+                        int slot = e.getValue().get(j);
+                        rows[j] = slot / k;
+                        ws[j] = w[slot];
+                        rest[slot] = -1;
+                    }
+                    Tensor xe = xd.gather(0, indices(rows, dev));
+                    Tensor ye = apply(copy[2], gated(apply(copy[0], xe), apply(copy[1], xe)));
+                    ye = ye.mul(Tensor.of(Shape.of(rows.length, 1), ws, dev).to(ye.dtype()));
                     ye = ye.scatterAdd(0, indices(rows, dev), n);
+                    near = near == null ? ye : near.add(ye);
                 }
-                near = near == null ? ye : near.add(ye);
+                anyCold = java.util.Arrays.stream(rest).anyMatch(e -> e >= 0);
             }
         }
         if (near != null) {
-            // submit GPU-cached expert work before running cold experts on CPU so both overlap
-            // and cached expert buffers are read before any later HotCache eviction
+            // submit GPU-cached expert work before readAhead/prefetch/CPU work so GPU and CPU/IO overlap
             Tensor.evaluate(List.of(near));
             dev.flush();
         }
+        readAhead(m, x, chosen, home);
         Var out = null;
-        if (near == null || java.util.Arrays.stream(rest).anyMatch(e -> e >= 0)) {
+        if (anyCold) {
             prefetch(m, rest);
+            boolean fuseCpu = home.equals(Device.cpu())
+                    && (moe.swigluLimit() > 0 || config.extras().activation() == ActivationOp.SILU);
             Tensor y = Functional.routedExpertsAtOnce(x, rest, w, k, e -> xe -> apply(m.down()[e],
-                    gated(apply(m.gate()[e], xe), apply(m.up()[e], xe))));
+                    fuseCpu ? gatedLinearCpu(xe, m.gate()[e], m.up()[e])
+                            : gated(apply(m.gate()[e], xe), apply(m.up()[e], xe))));
             out = Var.of(y.to(dev).to(flat.value().dtype()));
         }
         if (near != null) {
@@ -2983,9 +3027,74 @@ public final class Llama implements LanguageModel {
     /** Copies of the routers of blocks whose experts are elsewhere, made on first use. */
     private final Map<Experts, Router> routers = new java.util.concurrent.ConcurrentHashMap<>();
 
+    /** Cached host copies of CPU expert bias vectors, keyed by their tensor. */
+    private final Map<Tensor, float[]> cpuBiases = new java.util.concurrent.ConcurrentHashMap<>();
+
+    /** Fuses gate/up bias addition and SwiGLU/clipped-SwiGLU into one CPU pass (eliminates 2 add dispatches/expert). */
+    private Tensor gatedLinearCpu(Tensor xe, Linear gate, Linear up) {
+        Tensor gt = xe.matmul(gate.weight.value());
+        Tensor ut = xe.matmul(up.weight.value());
+        float[] g = gt.toArray();
+        float[] u = ut.toArray();
+        float[] gb = gate.bias == null ? null : cpuBiases.computeIfAbsent(gate.bias.value(), Tensor::toArray);
+        float[] ub = up.bias == null ? null : cpuBiases.computeIfAbsent(up.bias.value(), Tensor::toArray);
+        int cols = gt.shape().dim(1);
+        int rows = gt.shape().dim(0);
+        float limit = config.extras().moe().swigluLimit();
+        float[] out = new float[g.length];
+        if (limit > 0) {
+            for (int r = 0; r < rows; r++) {
+                int base = r * cols;
+                for (int i = 0; i < cols; i++) {
+                    float gv = g[base + i] + (gb == null ? 0f : gb[i]);
+                    if (gv > limit) {
+                        gv = limit;
+                    }
+                    float uv = u[base + i] + (ub == null ? 0f : ub[i]);
+                    if (uv < -limit) {
+                        uv = -limit;
+                    } else if (uv > limit) {
+                        uv = limit;
+                    }
+                    out[base + i] = (uv + 1f) * (gv / (1f + (float) Math.exp(-1.702f * gv)));
+                }
+            }
+        } else {
+            for (int r = 0; r < rows; r++) {
+                int base = r * cols;
+                for (int i = 0; i < cols; i++) {
+                    float gv = g[base + i] + (gb == null ? 0f : gb[i]);
+                    float uv = u[base + i] + (ub == null ? 0f : ub[i]);
+                    out[base + i] = (gv / (1f + (float) Math.exp(-gv))) * uv;
+                }
+            }
+        }
+        return Tensor.of(gt.shape(), out, Device.cpu());
+    }
+
     /** As {@link #gated(Var, Var)}, on plain tensors. */
     private Tensor gated(Tensor gate, Tensor up) {
         float limit = config.extras().moe().swigluLimit();
+        if (gate.device().equals(Device.cpu())) {
+            float[] g = gate.to(DType.FLOAT32).toArray();
+            float[] u = up.to(DType.FLOAT32).toArray();
+            float[] out = new float[g.length];
+            if (limit > 0) {
+                for (int i = 0; i < g.length; i++) {
+                    float gv = Math.min(g[i], limit);
+                    float uv = Math.max(-limit, Math.min(limit, u[i])) + 1f;
+                    out[i] = uv * (gv / (1f + (float) Math.exp(-1.702f * gv)));
+                }
+                return Tensor.of(gate.shape(), out, Device.cpu());
+            }
+            if (config.extras().activation() == ActivationOp.SILU) {
+                for (int i = 0; i < g.length; i++) {
+                    float gv = g[i];
+                    out[i] = (gv / (1f + (float) Math.exp(-gv))) * u[i];
+                }
+                return Tensor.of(gate.shape(), out, Device.cpu());
+            }
+        }
         if (limit > 0) {
             Tensor g = gate.minimum(limit);
             return up.clamp(-limit, limit).add(1f).mul(g.mul(g.mul(1.702f).sigmoid()));

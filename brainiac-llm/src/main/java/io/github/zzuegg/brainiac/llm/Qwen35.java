@@ -208,11 +208,59 @@ public final class Qwen35 implements LanguageModel, SelfDrafting, AutoCloseable 
         return load(gguf, device, WHOLE_PASS && !device.equals(Device.cpu()));
     }
 
+    /**
+     * Loads a mixture-of-experts model with its routed experts on the CPU (read in place from the
+     * file, zero copy) and everything else (delta nets, attention, shared experts, norms, output
+     * layer and caches) on {@code device}. {@code gpuExpertLayers} keeps the first layers' routed
+     * experts on {@code device} to fill leftover GPU memory.
+     *
+     * @param path the {@code .gguf} file
+     * @param device where everything but the CPU-offloaded experts runs, usually a GPU
+     * @param gpuExpertLayers how many of the first layers keep their experts on {@code device}
+     * @return the model
+     * @throws IllegalArgumentException if the model has no experts or {@code gpuExpertLayers < 0}
+     */
+    public static Qwen35 loadExpertsOnCpu(Path path, Device device, int gpuExpertLayers) {
+        if (gpuExpertLayers < 0) {
+            throw new IllegalArgumentException("gpuExpertLayers is " + gpuExpertLayers);
+        }
+        Gguf gguf = Gguf.open(path, true);
+        try {
+            return loadExpertsOnCpu(gguf, device, gpuExpertLayers);
+        } catch (RuntimeException e) {
+            gguf.close();
+            throw e;
+        }
+    }
+
+    /**
+     * As {@link #loadExpertsOnCpu(Path, Device, int)}, from an already open file which must stay
+     * open while the model is used.
+     *
+     * @param gguf the file
+     * @param device where everything but the CPU-offloaded experts runs
+     * @param gpuExpertLayers how many of the first layers keep their experts on {@code device}
+     * @return the model
+     */
+    public static Qwen35 loadExpertsOnCpu(Gguf gguf, Device device, int gpuExpertLayers) {
+        if (gpuExpertLayers < 0) {
+            throw new IllegalArgumentException("gpuExpertLayers is " + gpuExpertLayers);
+        }
+        if (!reads(gguf)) {
+            throw new IllegalArgumentException("not a qwen35 or qwen35moe model: " + gguf.architecture());
+        }
+        Config c = config(gguf);
+        if (c.experts() <= 0) {
+            throw new IllegalArgumentException("model has no experts to keep on the CPU");
+        }
+        return load(gguf, device, WHOLE_PASS && !device.equals(Device.cpu()), Math.min(gpuExpertLayers, c.layers()));
+    }
+
     /** As {@link #load(Path, Device)}, choosing where the steps between the products run; for tests. */
     static Qwen35 load(Path path, Device device, boolean wholePass) {
         Gguf gguf = Gguf.open(path, true);
         try {
-            return load(gguf, device, wholePass);
+            return load(gguf, device, wholePass, -1);
         } catch (RuntimeException e) {
             gguf.close();
             throw e;
@@ -220,23 +268,119 @@ public final class Qwen35 implements LanguageModel, SelfDrafting, AutoCloseable 
     }
 
     private static Qwen35 load(Gguf gguf, Device device, boolean wholePass) {
+        return load(gguf, device, wholePass, -1);
+    }
+
+    private static Qwen35 load(Gguf gguf, Device device, boolean wholePass, int requestedGpuExpertLayers) {
         if (!reads(gguf)) {
             throw new IllegalArgumentException("not a qwen35 or qwen35moe model: " + gguf.architecture());
         }
         Config c = config(gguf);
+        int fixedGpuExpertLayers = fixedGpuExpertLayers(c, device, requestedGpuExpertLayers);
         Rotations rot = Rotations.of(gguf, c);
         GgmlBlocks embed = gguf.mapped("token_embd.weight");
         String outName = gguf.contains("output.weight") ? "output.weight" : "token_embd.weight";
         Proj output = new Proj(weight(gguf, outName, device), rot.forward(outName), c.embd(), c.vocab(), device);
         Block[] blocks = new Block[c.layers()];
+        Device.Memory mem = device.memory().orElse(null);
+        long autoBudget = mem != null && mem.budget() > 0 ? (long) (mem.budget() * 0.86) : 0;
+        long[] layerNonExpEst = fixedGpuExpertLayers < 0 && autoBudget > 0 ? estimateNonExpertSuffix(gguf, c) : null;
+        long measuredExpertLayer = 0;
+        boolean gpuExpertsFull = false;
         for (int i = 0; i < c.layers(); i++) {
-            blocks[i] = Block.load(gguf, c, i, device, rot);
+            Device expDev = device;
+            if (c.experts() > 0) {
+                if (fixedGpuExpertLayers >= 0) {
+                    expDev = i < fixedGpuExpertLayers ? device : Device.cpu();
+                } else if (autoBudget > 0) {
+                    long inUse = device.memory().map(Device.Memory::inUse).orElse(0L);
+                    long remNonExp = layerNonExpEst[i];
+                    long nextExp = measuredExpertLayer > 0 ? measuredExpertLayer : estimateLayerExperts(gguf, i);
+                    if (gpuExpertsFull || inUse + remNonExp + nextExp > autoBudget) {
+                        gpuExpertsFull = true;
+                        expDev = Device.cpu();
+                    }
+                }
+            }
+            long before = expDev.equals(device) && c.experts() > 0 && fixedGpuExpertLayers < 0 && autoBudget > 0
+                    ? device.memory().map(Device.Memory::inUse).orElse(0L) : 0L;
+            blocks[i] = Block.load(gguf, c, i, device, expDev, rot);
+            if (expDev.equals(device) && c.experts() > 0 && fixedGpuExpertLayers < 0 && autoBudget > 0) {
+                long after = device.memory().map(Device.Memory::inUse).orElse(0L);
+                long delta = Math.max(0L, after - before);
+                if (delta > measuredExpertLayer) {
+                    measuredExpertLayer = delta;
+                }
+            }
         }
-        boolean whole = wholePass && c.experts() == 0 && Qwen35Kernels.GROUP % c.keyDim() == 0;
+        boolean whole = wholePass && Qwen35Kernels.GROUP % c.keyDim() == 0;
         String nextn = "blk." + c.layers() + ".nextn.eh_proj.weight";
-        Mtp mtp = whole && MTP && gguf.contains(nextn) ? Mtp.load(gguf, c, device, rot, output) : null;
+        Mtp mtp = whole && c.experts() == 0 && MTP && gguf.contains(nextn) ? Mtp.load(gguf, c, device, rot, output) : null;
         return new Qwen35(gguf, c, device, embed, rot.inverse("token_embd.weight"), output,
                 floats(gguf, "output_norm.weight"), blocks, whole, mtp);
+    }
+
+    /** Returns an explicit gpuExpertLayers count, or -1 for automatic VRAM-budgeted placement. */
+    private static int fixedGpuExpertLayers(Config c, Device device, int requested) {
+        if (c.experts() <= 0 || device.kind() != Device.Kind.GPU) {
+            return c.layers();
+        }
+        if (requested >= 0) {
+            return Math.min(requested, c.layers());
+        }
+        String prop = System.getProperty("brainiac.llm.gpuExpertLayers");
+        if (prop != null) {
+            return Math.max(0, Math.min(Integer.parseInt(prop), c.layers()));
+        }
+        return -1;
+    }
+
+    /** Suffix sums of estimated GPU bytes for non-expert weights in blocks {@code i..layers-1}. */
+    private static long[] estimateNonExpertSuffix(Gguf gguf, Config c) {
+        long[] perLayer = new long[c.layers()];
+        for (String name : gguf.names()) {
+            if (!name.startsWith("blk.") || name.contains("_exps.")) {
+                continue;
+            }
+            int dot = name.indexOf('.', 4);
+            if (dot < 0) {
+                continue;
+            }
+            int idx = Integer.parseInt(name.substring(4, dot));
+            if (idx >= 0 && idx < c.layers()) {
+                perLayer[idx] += estimatedGpuBytes(gguf, name);
+            }
+        }
+        long[] suffix = new long[c.layers() + 1];
+        for (int i = c.layers() - 1; i >= 0; i--) {
+            suffix[i] = suffix[i + 1] + perLayer[i];
+        }
+        return suffix;
+    }
+
+    private static long estimateLayerExperts(Gguf gguf, int layer) {
+        String p = "blk." + layer + ".";
+        long total = 0;
+        for (String name : gguf.names()) {
+            if (name.startsWith(p) && name.contains("_exps.")) {
+                total += estimatedGpuBytes(gguf, name);
+            }
+        }
+        return total;
+    }
+
+    /** Conservative estimate of a tensor's packed/float size on a GPU. */
+    private static long estimatedGpuBytes(Gguf gguf, String name) {
+        long elems = gguf.shape(name).size();
+        return switch (gguf.format(name)) {
+            case "Q2_K", "Q3_K", "Q4_0", "Q4_1", "Q4_K", "TQ1_0", "TQ2_0", "Q1_0", "Q2_0", "PQ2_0", "PTQ1_0",
+                 "IQ3_XXS", "IQ2_XXS", "IQ2_XS", "IQ2_S", "IQ1_S", "IQ1_M" ->
+                elems * 5 / 8;
+            case "Q5_0", "Q5_1", "Q5_K", "Q6_K", "Q8_0", "Q8_1", "MXFP4", "IQ4_NL", "IQ4_XS", "IQ3_S" ->
+                elems * 9 / 8;
+            case "F16", "BF16" -> elems * 2;
+            default -> elems * 4;
+        };
     }
 
     /** @return the hyperparameters */
@@ -326,8 +470,9 @@ public final class Qwen35 implements LanguageModel, SelfDrafting, AutoCloseable 
                 }
                 Row row = cache.rows[b];
                 Tensor last = null;
-                for (int from = 0; from < real.size(); from += DEVICE_CHUNK) {
-                    int to = Math.min(real.size(), from + DEVICE_CHUNK);
+                int chunk = config.experts() > 0 ? Math.min(DEVICE_CHUNK, CHUNK) : DEVICE_CHUNK;
+                for (int from = 0; from < real.size(); from += chunk) {
+                    int to = Math.min(real.size(), from + chunk);
                     int[] ids = new int[to - from];
                     for (int i = 0; i < ids.length; i++) {
                         ids[i] = real.get(from + i);
@@ -414,8 +559,9 @@ public final class Qwen35 implements LanguageModel, SelfDrafting, AutoCloseable 
             for (int b = 0; b < batch; b++) {
                 Row row = cache.rows[b];
                 List<Tensor> parts = new ArrayList<>();
-                for (int from = 0; from < steps; from += DEVICE_CHUNK) {
-                    int[] ids = Arrays.copyOfRange(tokens[b], from, Math.min(steps, from + DEVICE_CHUNK));
+                int chunk = config.experts() > 0 ? Math.min(DEVICE_CHUNK, CHUNK) : DEVICE_CHUNK;
+                for (int from = 0; from < steps; from += chunk) {
+                    int[] ids = Arrays.copyOfRange(tokens[b], from, Math.min(steps, from + chunk));
                     parts.add(forwardOnDevice(row, embedded(ids), ids.length, true, true));
                 }
                 if (parts.size() == 1) {
@@ -539,24 +685,30 @@ public final class Qwen35 implements LanguageModel, SelfDrafting, AutoCloseable 
             }
             dead.add(x);
             x = x.add(y);
-            Dense f = (Dense) b.ffn();
-            h = dead(dead, Hadamard.shared(d, f.gate(), f.up())
-                    ? f.gate().rotation().fused(1, x, null, w.postNorm(), d, c.eps())
-                    : rmsNorm(x, w.postNorm(), c.eps()));
-            Tensor act;
-            if (w.gateUp() != null) {
-                Tensor in = dead(dead, f.gate().rotation().forward(h, d));
-                act = f.down().rotation().fusedSwiGlu(dead(dead, in.matmul(w.gateUp())), f.down().in());
+            Tensor ffnOut;
+            if (b.ffn() instanceof Dense f) {
+                h = dead(dead, Hadamard.shared(d, f.gate(), f.up())
+                        ? f.gate().rotation().fused(1, x, null, w.postNorm(), d, c.eps())
+                        : rmsNorm(x, w.postNorm(), c.eps()));
+                Tensor act;
+                if (w.gateUp() != null) {
+                    Tensor in = dead(dead, f.gate().rotation().forward(h, d));
+                    act = f.down().rotation().fusedSwiGlu(dead(dead, in.matmul(w.gateUp())), f.down().in());
+                } else {
+                    Tensor gate = f.gate().apply(h, dead);
+                    Tensor up = f.up().apply(h, dead);
+                    act = Hadamard.shared(f.down().in(), f.down())
+                            ? f.down().rotation().fused(2, gate, up, null, f.down().in(), c.eps())
+                            : gate.activation(ActivationOp.SILU, 0).mul(up);
+                }
+                ffnOut = f.down().apply(dead(dead, act), dead);
             } else {
-                Tensor gate = f.gate().apply(h, dead);
-                Tensor up = f.up().apply(h, dead);
-                act = Hadamard.shared(f.down().in(), f.down())
-                        ? f.down().rotation().fused(2, gate, up, null, f.down().in(), c.eps())
-                        : gate.activation(ActivationOp.SILU, 0).mul(up);
+                Experts exp = (Experts) b.ffn();
+                h = dead(dead, rmsNorm(x, w.postNorm(), c.eps()));
+                ffnOut = expertsOnDevice(exp, h, w, n, c, dead);
             }
-            Tensor down = f.down().apply(dead(dead, act), dead);
             dead.add(x);
-            x = x.add(down);
+            x = x.add(ffnOut);
             Tensor.evaluate(List.of(x));   // nothing deferred still reads what is released
             if (compact != null) {
                 compact.compact(dead);
@@ -594,6 +746,151 @@ public final class Qwen35 implements LanguageModel, SelfDrafting, AutoCloseable 
         Tensor.release(dead, logits == null ? List.of() : List.of(logits));
         row.position += n;
         return logits;
+    }
+
+    /**
+     * Runs a MoE block's FFN on {@code device}: the shared expert always runs on {@code device}.
+     * When the routed experts live on the CPU, {@code h} is downloaded once, the shared expert is
+     * flushed to overlap with CPU routing and expert execution, and the routed sum is uploaded
+     * back; when the routed experts live on {@code device}, only the tiny router logits cross to
+     * the host to pick top-k indices and all active experts run on {@code device}.
+     */
+    private Tensor expertsOnDevice(Experts exp, Tensor h, OnDevice w, int n, Config c, List<Tensor> dead) {
+        int d = c.embd();
+        if (exp.expertDevice().equals(Device.cpu())) {
+            float[] hArr = h.toArray();
+            Tensor sharedOut = sharedOnDevice(exp, h, w, d, c, dead);
+            if (sharedOut != null) {
+                Tensor.evaluate(List.of(sharedOut));
+                device.flush();
+            }
+            float[] routedArr = exp.applyRouted(hArr, n, c);
+            Tensor routed = dead(dead, Tensor.of(Shape.of(n, d), routedArr, device));
+            return sharedOut == null ? routed : dead(dead, routed.add(sharedOut));
+        }
+        // GPU-resident routed experts: compute router logits first (1 small sync), then queue
+        // shared expert + only the active experts on GPU
+        float[] logits = exp.router().apply(h, dead).toArray();
+        Tensor sharedOut = sharedOnDevice(exp, h, w, d, c, dead);
+        int e = c.experts();
+        int k = c.expertsUsed();
+        if (n == 1) {
+            int[] top = new int[k];
+            float[] wt = new float[k];
+            routeOne(logits, 0, e, k, c.expertScale(), top, wt);
+            Tensor routed = null;
+            for (int j = 0; j < k; j++) {
+                Tensor ye = runGpuExpert(exp, top[j], h, c, dead);
+                ye = dead(dead, ye.mul(wt[j]));
+                routed = routed == null ? ye : dead(dead, routed.add(ye));
+            }
+            return sharedOut == null ? routed : dead(dead, routed.add(sharedOut));
+        }
+        int[] counts = new int[e];
+        int[] chosen = new int[n * k];
+        float[] weights = new float[n * k];
+        int[] top = new int[k];
+        float[] wt = new float[k];
+        for (int t = 0; t < n; t++) {
+            routeOne(logits, t * e, e, k, c.expertScale(), top, wt);
+            for (int j = 0; j < k; j++) {
+                int ex = top[j];
+                chosen[t * k + j] = ex;
+                weights[t * k + j] = wt[j];
+                counts[ex]++;
+            }
+        }
+        int[] offsets = new int[e + 1];
+        for (int ex = 0; ex < e; ex++) {
+            offsets[ex + 1] = offsets[ex] + counts[ex];
+        }
+        int[] tokIdx = new int[n * k];
+        float[] tokWt = new float[n * k];
+        int[] pos = offsets.clone();
+        for (int t = 0; t < n; t++) {
+            for (int j = 0; j < k; j++) {
+                int ex = chosen[t * k + j];
+                int at = pos[ex]++;
+                tokIdx[at] = t;
+                tokWt[at] = weights[t * k + j];
+            }
+        }
+        Tensor routed = null;
+        List<Tensor> batchDead = new ArrayList<>();
+        int ran = 0;
+        for (int ex = 0; ex < e; ex++) {
+            int start = offsets[ex];
+            int m = offsets[ex + 1] - start;
+            if (m == 0) {
+                continue;
+            }
+            float[] idxF = new float[m];
+            float[] ws = new float[m];
+            for (int r = 0; r < m; r++) {
+                idxF[r] = tokIdx[start + r];
+                ws[r] = tokWt[start + r];
+            }
+            Tensor idxT = dead(batchDead, Tensor.of(Shape.of(m), idxF, device));
+            Tensor xe = dead(batchDead, h.gather(0, idxT));
+            Tensor ye = runGpuExpert(exp, ex, xe, c, batchDead);
+            ye = dead(batchDead, ye.mul(dead(batchDead, Tensor.of(Shape.of(m, 1), ws, device))));
+            Tensor scattered = dead(batchDead, ye.scatterAdd(0, idxT, n));
+            if (routed == null) {
+                routed = scattered;
+                batchDead.remove(batchDead.size() - 1);
+            } else {
+                batchDead.add(routed);
+                routed = routed.add(scattered);
+            }
+            if (++ran % 16 == 0) {
+                Tensor.evaluate(List.of(routed));
+                Tensor.release(batchDead, List.of(routed));
+                batchDead.clear();
+            }
+        }
+        if (!batchDead.isEmpty() && routed != null) {
+            Tensor.evaluate(List.of(routed));
+            Tensor.release(batchDead, List.of(routed));
+            batchDead.clear();
+        }
+        if (routed != null) {
+            dead.add(routed);
+        }
+        return sharedOut == null ? routed : dead(dead, routed.add(sharedOut));
+    }
+
+    private Tensor sharedOnDevice(Experts exp, Tensor h, OnDevice w, int d, Config c, List<Tensor> dead) {
+        if (exp.shared() == null) {
+            return null;
+        }
+        Dense sh = exp.shared();
+        Tensor sGate = sh.gate().apply(h, dead);
+        Tensor sUp = sh.up().apply(h, dead);
+        Tensor sAct = Hadamard.shared(sh.down().in(), sh.down())
+                ? dead(dead, sh.down().rotation().fused(2, sGate, sUp, null, sh.down().in(), c.eps()))
+                : dead(dead, sGate.activation(ActivationOp.SILU, 0).mul(sUp));
+        Tensor sDown = sh.down().apply(sAct, dead);
+        Tensor sIn = exp.sharedRotation() == null ? h : dead(dead, exp.sharedRotation().forward(h, d));
+        Tensor sScale = dead(dead, sIn.matmul(w.sharedGate()).activation(ActivationOp.SIGMOID, 0));
+        return dead(dead, sDown.mul(sScale));
+    }
+
+    private static Tensor runGpuExpert(Experts exp, int ex, Tensor xe, Config c, List<Tensor> dead) {
+        Tensor act;
+        if (exp.gateUp() != null) {
+            Tensor gu = exp.gateUp()[ex].apply(xe, dead);
+            int ff = gu.shape().dim(1) / 2;
+            act = Hadamard.shared(exp.down()[ex].in(), exp.down()[ex])
+                    ? dead(dead, exp.down()[ex].rotation().fusedSwiGlu(gu, ff))
+                    : dead(dead, Qwen35Kernels.swiglu(gu, ff));
+        } else {
+            Tensor g = exp.gate()[ex].apply(xe, dead);
+            Tensor u = exp.up()[ex].apply(xe, dead);
+            act = Hadamard.shared(exp.down()[ex].in(), exp.down()[ex])
+                    ? dead(dead, exp.down()[ex].rotation().fused(2, g, u, null, exp.down()[ex].in(), c.eps()))
+                    : dead(dead, g.activation(ActivationOp.SILU, 0).mul(u));
+        }
+        return exp.down()[ex].apply(act, dead);
     }
 
     /** The cosines and sines of the rotary positions {@code [n, ropeDim / 2]} from {@code position}. */
@@ -865,21 +1162,26 @@ public final class Qwen35 implements LanguageModel, SelfDrafting, AutoCloseable 
 
     /** A block's norms and small weights on the device. */
     private record OnDevice(Tensor attnNorm, Tensor postNorm, Tensor conv, Tensor dtBias, Tensor a, Tensor norm,
-            Tensor qNorm, Tensor kNorm, Tensor gateUp) {
+            Tensor qNorm, Tensor kNorm, Tensor gateUp, Tensor sharedGate) {
 
         OnDevice(Tensor attnNorm, Tensor postNorm, Tensor conv, Tensor dtBias, Tensor a, Tensor norm, Tensor qNorm,
                 Tensor kNorm) {
-            this(attnNorm, postNorm, conv, dtBias, a, norm, qNorm, kNorm, null);
+            this(attnNorm, postNorm, conv, dtBias, a, norm, qNorm, kNorm, null, null);
         }
 
         static OnDevice of(Block b, Device device) {
             DeltaNet dn = b.delta();
             Attention at = b.attention();
+            Tensor sharedGate = null;
+            if (b.ffn() instanceof Experts exp && exp.sharedGate() != null) {
+                float[] sg = exp.sharedGate();
+                sharedGate = Tensor.of(Shape.of(sg.length, 1), sg, device);
+            }
             return new OnDevice(vector(b.attnNorm(), device), vector(b.postNorm(), device),
                     dn == null ? null : vector(dn.conv(), device), dn == null ? null : vector(dn.dtBias(), device),
                     dn == null ? null : vector(dn.a(), device), dn == null ? null : vector(dn.norm(), device),
                     at == null ? null : vector(at.qNorm(), device), at == null ? null : vector(at.kNorm(), device),
-                    gateUp(b.ffn()));
+                    gateUp(b.ffn()), sharedGate);
         }
 
         /**
@@ -927,9 +1229,19 @@ public final class Qwen35 implements LanguageModel, SelfDrafting, AutoCloseable 
             linear += r ? 1 : 0;
         }
         String down = config.experts() > 0 ? "blk.0.ffn_down_exps.weight" : "blk.0.ffn_down.weight";
+        String split = "";
+        if (config.experts() > 0 && device.kind() == Device.Kind.GPU) {
+            int gpuExp = 0;
+            for (Block b : blocks) {
+                if (b.ffn() instanceof Experts exp && !exp.expertDevice().equals(Device.cpu())) {
+                    gpuExp++;
+                }
+            }
+            split = ", " + gpuExp + "/" + config.layers() + " expert layers on GPU";
+        }
         return "Qwen35[" + config.layers() + " blocks (" + linear + " delta net), width " + config.embd()
                 + (config.experts() > 0 ? ", " + config.expertsUsed() + " of " + config.experts() + " experts" : "")
-                + ", " + gguf.format(down) + "]";
+                + split + ", " + gguf.format(down) + "]";
     }
 
     // ---------------------------------------------------------------- loading
@@ -1363,7 +1675,7 @@ public final class Qwen35 implements LanguageModel, SelfDrafting, AutoCloseable 
 
     private record Block(float[] attnNorm, float[] postNorm, Ffn ffn, Attention attention, DeltaNet delta) {
 
-        static Block load(Gguf g, Config c, int i, Device device, Rotations rot) {
+        static Block load(Gguf g, Config c, int i, Device device, Device expertDevice, Rotations rot) {
             String p = "blk." + i + ".";
             Attention attention = null;
             DeltaNet delta = null;
@@ -1372,7 +1684,7 @@ public final class Qwen35 implements LanguageModel, SelfDrafting, AutoCloseable 
             } else {
                 attention = Attention.load(g, c, p, device, rot);
             }
-            Ffn ffn = c.experts() > 0 ? Experts.load(g, c, p, device, rot)
+            Ffn ffn = c.experts() > 0 ? Experts.load(g, c, p, device, expertDevice, rot)
                     : new Dense(Proj.toJoinGateUp(g, p + "ffn_gate.weight", device, rot),
                             Proj.toJoinGateUp(g, p + "ffn_up.weight", device, rot),
                             Proj.of(g, p + "ffn_down.weight", device, rot));
@@ -1431,6 +1743,57 @@ public final class Qwen35 implements LanguageModel, SelfDrafting, AutoCloseable 
         return gate;
     }
 
+    private static float[] swigluInterleaved(float[] gu, int m, int ff) {
+        float[] act = new float[m * ff];
+        for (int r = 0; r < m; r++) {
+            int src = r * 2 * ff;
+            int dst = r * ff;
+            for (int i = 0; i < ff; i++) {
+                float g = gu[src + i];
+                act[dst + i] = silu(g) * gu[src + ff + i];
+            }
+        }
+        return act;
+    }
+
+    /** Softmax + top-k expert selection for one token's logits starting at {@code base}. */
+    private static void routeOne(float[] logits, int base, int e, int k, float scale, int[] top, float[] wt) {
+        float max = Float.NEGATIVE_INFINITY;
+        for (int x = 0; x < e; x++) {
+            float v = logits[base + x];
+            if (v > max) {
+                max = v;
+            }
+        }
+        float[] p = new float[e];
+        float sum = 0;
+        for (int x = 0; x < e; x++) {
+            float v = (float) Math.exp(logits[base + x] - max);
+            p[x] = v;
+            sum += v;
+        }
+        boolean[] taken = new boolean[e];
+        float chosen = 0;
+        for (int j = 0; j < k; j++) {
+            int best = -1;
+            float bestP = -1;
+            for (int x = 0; x < e; x++) {
+                if (!taken[x] && p[x] > bestP) {
+                    best = x;
+                    bestP = p[x];
+                }
+            }
+            taken[best] = true;
+            top[j] = best;
+            chosen += bestP / sum;
+        }
+        chosen = Math.max(chosen, 6.103515625e-5f);
+        float inv = (scale != 0 ? scale : 1f) / (sum * chosen);
+        for (int j = 0; j < k; j++) {
+            wt[j] = p[top[j]] * inv;
+        }
+    }
+
     /**
      * A mixture of SwiGLU experts (llama.cpp's build_moe_ffn for qwen35moe): a softmax over the
      * router's logits picks the top {@code expertsUsed}, whose weights are renormalized to sum
@@ -1438,23 +1801,76 @@ public final class Qwen35 implements LanguageModel, SelfDrafting, AutoCloseable 
      * token by {@code sigmoid(x . gate_inp_shexp)}, adds to every token.
      */
     private record Experts(Proj router, Proj[] gate, Proj[] up, Proj[] gateUp, Proj[] down, Dense shared,
-            float[] sharedGate, Hadamard sharedRotation) implements Ffn {
+            float[] sharedGate, Hadamard sharedRotation, Device expertDevice) implements Ffn {
 
-        static Experts load(Gguf g, Config c, String p, Device device, Rotations rot) {
+        static Experts load(Gguf g, Config c, String p, Device device, Device expertDevice, Rotations rot) {
             int e = c.experts();
             boolean joined = g.contains(p + "ffn_gate_up_exps.weight");
-            Proj[] gate = joined ? null : new Proj[e];
-            Proj[] up = joined ? null : new Proj[e];
-            Proj[] gateUp = joined ? new Proj[e] : null;
+            boolean gpuExp = expertDevice.kind() == Device.Kind.GPU;
+            Proj[] gate = null;
+            Proj[] up = null;
+            Proj[] gateUp = null;
+            if (joined) {
+                gateUp = new Proj[e];
+            } else if (gpuExp && JOIN) {
+                // try joining separate gate + up experts into one GPU matmul + fused SwiGLU
+                Proj g0 = Proj.toJoin(g, g.slice(p + "ffn_gate_exps.weight", 0), expertDevice, rot);
+                Proj u0 = Proj.toJoin(g, g.slice(p + "ffn_up_exps.weight", 0), expertDevice, rot);
+                Proj gu0 = Proj.join(g0, u0);
+                if (gu0 != null) {
+                    gateUp = new Proj[e];
+                    gateUp[0] = gu0;
+                    if (gu0.w().isPacked()) {
+                        Tensor.prefetchNow(List.of(gu0.w()));
+                    }
+                } else {
+                    gate = new Proj[e];
+                    up = new Proj[e];
+                    gate[0] = g0;
+                    up[0] = u0;
+                    if (g0.w().isPacked()) {
+                        Tensor.prefetchNow(List.of(g0.w()));
+                    }
+                    if (u0.w().isPacked()) {
+                        Tensor.prefetchNow(List.of(u0.w()));
+                    }
+                }
+            } else {
+                gate = new Proj[e];
+                up = new Proj[e];
+            }
             Proj[] down = new Proj[e];
             for (int x = 0; x < e; x++) {
                 if (joined) {
-                    gateUp[x] = Proj.of(g, g.slice(p + "ffn_gate_up_exps.weight", x), device, rot);
-                } else {
-                    gate[x] = Proj.of(g, g.slice(p + "ffn_gate_exps.weight", x), device, rot);
-                    up[x] = Proj.of(g, g.slice(p + "ffn_up_exps.weight", x), device, rot);
+                    gateUp[x] = Proj.of(g, g.slice(p + "ffn_gate_up_exps.weight", x), expertDevice, rot);
+                    if (gpuExp && gateUp[x].w().isPacked()) {
+                        Tensor.prefetchNow(List.of(gateUp[x].w()));
+                    }
+                } else if (gateUp != null) {
+                    if (x > 0) {
+                        Proj gx = Proj.toJoin(g, g.slice(p + "ffn_gate_exps.weight", x), expertDevice, rot);
+                        Proj ux = Proj.toJoin(g, g.slice(p + "ffn_up_exps.weight", x), expertDevice, rot);
+                        gateUp[x] = Proj.join(gx, ux);
+                        if (gateUp[x].w().isPacked()) {
+                            Tensor.prefetchNow(List.of(gateUp[x].w()));
+                        }
+                    }
+                } else if (!(gpuExp && JOIN && x == 0)) {
+                    gate[x] = Proj.of(g, g.slice(p + "ffn_gate_exps.weight", x), expertDevice, rot);
+                    up[x] = Proj.of(g, g.slice(p + "ffn_up_exps.weight", x), expertDevice, rot);
+                    if (gpuExp) {
+                        if (gate[x].w().isPacked()) {
+                            Tensor.prefetchNow(List.of(gate[x].w()));
+                        }
+                        if (up[x].w().isPacked()) {
+                            Tensor.prefetchNow(List.of(up[x].w()));
+                        }
+                    }
                 }
-                down[x] = Proj.of(g, g.slice(p + "ffn_down_exps.weight", x), device, rot);
+                down[x] = Proj.of(g, g.slice(p + "ffn_down_exps.weight", x), expertDevice, rot);
+                if (gpuExp && down[x].w().isPacked()) {
+                    Tensor.prefetchNow(List.of(down[x].w()));
+                }
             }
             Dense shared = null;
             float[] sharedGate = null;
@@ -1466,93 +1882,124 @@ public final class Qwen35 implements LanguageModel, SelfDrafting, AutoCloseable 
                 sharedGate = floats(g, p + "ffn_gate_inp_shexp.weight");
                 sharedRotation = rot.forward(p + "ffn_gate_inp_shexp.weight");
             }
-            return new Experts(Proj.of(g, p + "ffn_gate_inp.weight", device, rot), gate, up, gateUp, down, shared,
-                    sharedGate, sharedRotation);
+            // router lives on expertDevice so CPU-expert layers route locally with one GPU sync
+            return new Experts(Proj.of(g, p + "ffn_gate_inp.weight", expertDevice, rot), gate, up, gateUp, down, shared,
+                    sharedGate, sharedRotation, expertDevice);
+        }
+
+        float[] applyRouted(float[] h, int n, Config c) {
+            int d = c.embd();
+            int e = c.experts();
+            int k = c.expertsUsed();
+            float[] logits = router.apply(h, n);
+            float[] out = new float[n * d];
+            if (n == 1) {
+                int[] top = new int[k];
+                float[] wt = new float[k];
+                routeOne(logits, 0, e, k, c.expertScale(), top, wt);
+                Tensor hTensor = expertDevice.equals(Device.cpu()) ? Tensor.of(Shape.of(1, d), h, Device.cpu()) : null;
+                for (int j = 0; j < k; j++) {
+                    float[] y = runOne(top[j], h, hTensor, 1);
+                    float w = wt[j];
+                    for (int i = 0; i < d; i++) {
+                        out[i] += w * y[i];
+                    }
+                }
+                return out;
+            }
+            int[] counts = new int[e];
+            int[] chosen = new int[n * k];
+            float[] weights = new float[n * k];
+            int[] top = new int[k];
+            float[] wt = new float[k];
+            for (int t = 0; t < n; t++) {
+                routeOne(logits, t * e, e, k, c.expertScale(), top, wt);
+                for (int j = 0; j < k; j++) {
+                    int x = top[j];
+                    chosen[t * k + j] = x;
+                    weights[t * k + j] = wt[j];
+                    counts[x]++;
+                }
+            }
+            int[] offsets = new int[e + 1];
+            int activeCount = 0;
+            for (int x = 0; x < e; x++) {
+                offsets[x + 1] = offsets[x] + counts[x];
+                if (counts[x] > 0) {
+                    activeCount++;
+                }
+            }
+            int[] active = new int[activeCount];
+            int ai = 0;
+            for (int x = 0; x < e; x++) {
+                if (counts[x] > 0) {
+                    active[ai++] = x;
+                }
+            }
+            int[] tokIdx = new int[n * k];
+            float[] tokWt = new float[n * k];
+            int[] pos = offsets.clone();
+            for (int t = 0; t < n; t++) {
+                for (int j = 0; j < k; j++) {
+                    int x = chosen[t * k + j];
+                    int at = pos[x]++;
+                    tokIdx[at] = t;
+                    tokWt[at] = weights[t * k + j];
+                }
+            }
+            float[][] each = new float[activeCount][];
+            IntStream.range(0, activeCount).parallel().forEach(idx -> {
+                int x = active[idx];
+                int start = offsets[x];
+                int m = offsets[x + 1] - start;
+                float[] rows = new float[m * d];
+                for (int r = 0; r < m; r++) {
+                    System.arraycopy(h, tokIdx[start + r] * d, rows, r * d, d);
+                }
+                each[idx] = runOne(x, rows, m);
+            });
+            for (int idx = 0; idx < activeCount; idx++) {
+                int x = active[idx];
+                int start = offsets[x];
+                int m = offsets[x + 1] - start;
+                float[] y = each[idx];
+                for (int r = 0; r < m; r++) {
+                    float w = tokWt[start + r];
+                    int o = tokIdx[start + r] * d;
+                    int src = r * d;
+                    for (int i = 0; i < d; i++) {
+                        out[o + i] += w * y[src + i];
+                    }
+                }
+            }
+            return out;
+        }
+
+        private float[] runOne(int x, float[] rows, int m) {
+            return runOne(x, rows, null, m);
+        }
+
+        private float[] runOne(int x, float[] rows, Tensor rowsTensor, int m) {
+            float[] act;
+            if (gateUp != null) {
+                float[] gu = rowsTensor != null && gateUp[x].rotation() == null
+                        ? rowsTensor.matmul(gateUp[x].w()).toArray() : gateUp[x].apply(rows, m);
+                int ff = gu.length / m / 2;
+                act = swigluInterleaved(gu, m, ff);
+            } else {
+                float[] g = rowsTensor != null && gate[x].rotation() == null
+                        ? rowsTensor.matmul(gate[x].w()).toArray() : gate[x].apply(rows, m);
+                float[] u = rowsTensor != null && up[x].rotation() == null
+                        ? rowsTensor.matmul(up[x].w()).toArray() : up[x].apply(rows, m);
+                act = swiglu(g, u);
+            }
+            return down[x].apply(act, m);
         }
 
         @Override
         public float[] apply(float[] h, int n, Config c) {
             int d = c.embd();
-            int e = c.experts();
-            int k = c.expertsUsed();
-            float[] logits = router.apply(h, n);
-            // each expert's tokens and their weights
-            List<List<Integer>> tokens = new ArrayList<>();
-            List<List<Float>> weights = new ArrayList<>();
-            for (int x = 0; x < e; x++) {
-                tokens.add(new ArrayList<>());
-                weights.add(new ArrayList<>());
-            }
-            float[] p = new float[e];
-            for (int t = 0; t < n; t++) {
-                float max = Float.NEGATIVE_INFINITY;
-                for (int x = 0; x < e; x++) {
-                    max = Math.max(max, logits[t * e + x]);
-                }
-                float sum = 0;
-                for (int x = 0; x < e; x++) {
-                    p[x] = (float) Math.exp(logits[t * e + x] - max);
-                    sum += p[x];
-                }
-                int[] top = new int[k];
-                boolean[] taken = new boolean[e];
-                float chosen = 0;
-                for (int j = 0; j < k; j++) {
-                    int best = -1;
-                    for (int x = 0; x < e; x++) {
-                        if (!taken[x] && (best < 0 || p[x] > p[best])) {
-                            best = x;
-                        }
-                    }
-                    taken[best] = true;
-                    top[j] = best;
-                    chosen += p[best] / sum;
-                }
-                chosen = Math.max(chosen, 6.103515625e-5f);
-                for (int j = 0; j < k; j++) {
-                    float w = p[top[j]] / sum / chosen;
-                    tokens.get(top[j]).add(t);
-                    weights.get(top[j]).add(c.expertScale() != 0 ? w * c.expertScale() : w);
-                }
-            }
-            float[][] each = new float[e][];
-            IntStream.range(0, e).parallel().filter(x -> !tokens.get(x).isEmpty()).forEach(x -> {
-                List<Integer> mine = tokens.get(x);
-                int m = mine.size();
-                float[] rows = new float[m * d];
-                for (int r = 0; r < m; r++) {
-                    System.arraycopy(h, mine.get(r) * d, rows, r * d, d);
-                }
-                float[] act;
-                if (gateUp != null) {
-                    float[] gu = gateUp[x].apply(rows, m);
-                    int ff = gu.length / m / 2;
-                    float[] g = new float[m * ff];
-                    float[] u = new float[m * ff];
-                    for (int r = 0; r < m; r++) {
-                        System.arraycopy(gu, r * 2 * ff, g, r * ff, ff);
-                        System.arraycopy(gu, r * 2 * ff + ff, u, r * ff, ff);
-                    }
-                    act = swiglu(g, u);
-                } else {
-                    act = swiglu(gate[x].apply(rows, m), up[x].apply(rows, m));
-                }
-                each[x] = down[x].apply(act, m);
-            });
-            float[] out = new float[n * d];
-            for (int x = 0; x < e; x++) {
-                if (each[x] == null) {
-                    continue;
-                }
-                List<Integer> mine = tokens.get(x);
-                for (int r = 0; r < mine.size(); r++) {
-                    float w = weights.get(x).get(r);
-                    int o = mine.get(r) * d;
-                    for (int i = 0; i < d; i++) {
-                        out[o + i] += w * each[x][r * d + i];
-                    }
-                }
-            }
+            float[] out = applyRouted(h, n, c);
             if (shared != null) {
                 float[] s = shared.apply(h, n, c);
                 float[] in = h;

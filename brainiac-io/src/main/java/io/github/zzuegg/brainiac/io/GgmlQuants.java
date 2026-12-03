@@ -163,6 +163,20 @@ final class GgmlQuants {
 
     private static final ThreadLocal<byte[]> BLOCK_BYTES = ThreadLocal.withInitial(() -> new byte[0]);
 
+    /** Decodes {@code count} values (whole blocks) of a quantized format into floats, in parallel. */
+    static float[] decodeFloatsParallel(Gguf.Format format, MemorySegment m, long count) {
+        float[] y = new float[Math.toIntExact(count)];
+        int blocks = Math.toIntExact(count / format.block);
+        int perTask = Math.max(1, 65536 / format.block);
+        java.util.stream.IntStream.range(0, Math.ceilDiv(blocks, perTask)).parallel().forEach(task -> {
+            int first = task * perTask;
+            int n = Math.min(blocks, first + perTask) - first;
+            decodeFloats(format, m.asSlice((long) first * format.bytes, (long) n * format.bytes), n * format.block, y,
+                    first * format.block);
+        });
+        return y;
+    }
+
     /**
      * Decodes {@code count} values, whole blocks, into floats: the values {@link #decode}
      * gives, rounded to float. The formats of most large models (MXFP4, Q8_0, Q4_K, Q6_K,
@@ -180,7 +194,7 @@ final class GgmlQuants {
                             : Float.intBitsToFloat((bits & 0xFFFF) << 16);
                 }
             }
-            case MXFP4, Q8_0, Q4_K, Q6_K, IQ4_XS -> {
+            case MXFP4, Q8_0, Q3_K, Q4_K, Q6_K, IQ4_XS, IQ3_XXS -> {
                 int bytes = Math.toIntExact((long) blocks * format.bytes);
                 byte[] b = BLOCK_BYTES.get();
                 if (b.length < bytes) {
@@ -199,8 +213,10 @@ final class GgmlQuants {
                                 y[o + j] = b[from + 2 + j] * d;
                             }
                         }
+                        case Q3_K -> q3k(b, from, y, o);
                         case Q4_K -> q4k(b, from, y, o);
                         case Q6_K -> q6k(b, from, y, o);
+                        case IQ3_XXS -> iq3xxs(b, from, y, o);
                         default -> iq4xs(b, from, y, o);
                     }
                 }
@@ -321,8 +337,17 @@ final class GgmlQuants {
         }
     }
 
+    /** Precomputed E8M0 scales: {@code 2^(e - 128)} for unsigned byte {@code e}, bit-exact with {@link Math#scalb}. */
+    private static final float[] E8M0 = new float[256];
+
+    static {
+        for (int i = 0; i < 256; i++) {
+            E8M0[i] = Math.scalb(1f, i - 128);
+        }
+    }
+
     private static void mxfp4(byte[] b, int at, float[] y, int o) {
-        float d = Math.scalb(1f, (b[at] & 0xFF) - 128);
+        float d = E8M0[b[at] & 0xFF];
         for (int j = 0; j < 16; j++) {
             int q = b[at + 1 + j] & 0xFF;
             y[o + j] = MXFP4_VALUES[q & 0xF] * d;
@@ -455,7 +480,9 @@ final class GgmlQuants {
     /** Reads every value as a level, a scale and an offset. */
     static void levels(Gguf.Format format, MemorySegment m, long count, Sink y) {
         int blocks = (int) (count / format.block);
-        boolean fast = format == Gguf.Format.Q4_K || format == Gguf.Format.Q6_K || format == Gguf.Format.Q8_0;
+        boolean fast = format == Gguf.Format.Q3_K || format == Gguf.Format.Q4_K || format == Gguf.Format.Q6_K
+                || format == Gguf.Format.Q8_0 || format == Gguf.Format.IQ3_XXS || format == Gguf.Format.IQ4_XS
+                || format == Gguf.Format.MXFP4;
         if (fast && y instanceof Values v) {
             // through a row, then each value as put would compute it from the same factors
             Row row = new Row(blocks * format.block, group(format));
@@ -476,8 +503,12 @@ final class GgmlQuants {
                 int at = k * format.bytes;
                 int o = k * format.block;
                 switch (format) {
+                    case Q3_K -> q3k(b, at, row, o);
                     case Q4_K -> q4k(b, at, row, o);
                     case Q6_K -> q6k(b, at, row, o);
+                    case IQ3_XXS -> iq3xxs(b, at, row, o);
+                    case IQ4_XS -> iq4xs(b, at, row, o);
+                    case MXFP4 -> mxfp4(b, at, row, o);
                     default -> q80(b, at, row, o);
                 }
             }
@@ -868,6 +899,183 @@ final class GgmlQuants {
         y.factors(o, 1, 0, d, 0);
         y.group(o, d, 0);
         System.arraycopy(b, at + 2, y.levels, o, 32);
+    }
+
+    private static int i32(byte[] b, int at) {
+        return (b[at] & 0xFF) | ((b[at + 1] & 0xFF) << 8) | ((b[at + 2] & 0xFF) << 16) | (b[at + 3] << 24);
+    }
+
+    /** As mxfp4, from an array into a row. */
+    private static void mxfp4(byte[] b, int at, Row y, int o) {
+        float d = E8M0[b[at] & 0xFF];
+        y.group(o, d, 0);
+        byte[] levels = y.levels;
+        for (int j = 0; j < 16; j++) {
+            int q = b[at + 1 + j] & 0xFF;
+            levels[o + j] = (byte) MXFP4_VALUES[q & 0xF];
+            levels[o + j + 16] = (byte) MXFP4_VALUES[q >>> 4];
+        }
+    }
+
+    /** As iq4xs, from an array into a row. */
+    private static void iq4xs(byte[] b, int at, Row y, int o) {
+        float d = f16(b, at);
+        int high = (b[at + 2] & 0xFF) | ((b[at + 3] & 0xFF) << 8);
+        byte[] levels = y.levels;
+        for (int ib = 0; ib < 8; ib++) {
+            int ls = (((b[at + 4 + ib / 2] & 0xFF) >>> (4 * (ib % 2))) & 0xF) | (((high >>> (2 * ib)) & 3) << 4);
+            int out = o + 32 * ib;
+            y.group(out, d * (ls - 32), 0);
+            int qs = at + 8 + 16 * ib;
+            for (int j = 0; j < 16; j++) {
+                int q = b[qs + j] & 0xFF;
+                levels[out + j] = (byte) IQ4[q & 0xF];
+                levels[out + j + 16] = (byte) IQ4[q >>> 4];
+            }
+        }
+    }
+
+    /** As iq3xxs, from an array into floats. */
+    private static void iq3xxs(byte[] b, int at, float[] y, int o) {
+        float d = f16(b, at) * 0.5f;
+        int qs = at + 2;
+        for (int ib = 0; ib < 8; ib++) {
+            int a = i32(b, at + 66 + 4 * ib);
+            float db = d * (0.5f + (a >>> 28));
+            int out = o + 32 * ib;
+            int q0 = qs + 8 * ib;
+            for (int l = 0; l < 4; l++) {
+                int bits = signs((a >>> (7 * l)) & 0x7F);
+                int g0 = IQ3XXS + (b[q0 + 2 * l] & 0xFF) * 4;
+                int g1 = IQ3XXS + (b[q0 + 2 * l + 1] & 0xFF) * 4;
+                int base = out + 8 * l;
+                y[base] = ((bits & 1) != 0 ? -GRIDS[g0] : GRIDS[g0]) * db;
+                y[base + 1] = ((bits & 2) != 0 ? -GRIDS[g0 + 1] : GRIDS[g0 + 1]) * db;
+                y[base + 2] = ((bits & 4) != 0 ? -GRIDS[g0 + 2] : GRIDS[g0 + 2]) * db;
+                y[base + 3] = ((bits & 8) != 0 ? -GRIDS[g0 + 3] : GRIDS[g0 + 3]) * db;
+                y[base + 4] = ((bits & 16) != 0 ? -GRIDS[g1] : GRIDS[g1]) * db;
+                y[base + 5] = ((bits & 32) != 0 ? -GRIDS[g1 + 1] : GRIDS[g1 + 1]) * db;
+                y[base + 6] = ((bits & 64) != 0 ? -GRIDS[g1 + 2] : GRIDS[g1 + 2]) * db;
+                y[base + 7] = ((bits & 128) != 0 ? -GRIDS[g1 + 3] : GRIDS[g1 + 3]) * db;
+            }
+        }
+    }
+
+    /** As iq3xxs, from an array into a row. */
+    private static void iq3xxs(byte[] b, int at, Row y, int o) {
+        float d = f16(b, at) * 0.5f;
+        int qs = at + 2;
+        byte[] levels = y.levels;
+        for (int ib = 0; ib < 8; ib++) {
+            int a = i32(b, at + 66 + 4 * ib);
+            float db = d * (0.5f + (a >>> 28));
+            int out = o + 32 * ib;
+            y.group(out, db, 0);
+            int q0 = qs + 8 * ib;
+            for (int l = 0; l < 4; l++) {
+                int bits = signs((a >>> (7 * l)) & 0x7F);
+                int g0 = IQ3XXS + (b[q0 + 2 * l] & 0xFF) * 4;
+                int g1 = IQ3XXS + (b[q0 + 2 * l + 1] & 0xFF) * 4;
+                int base = out + 8 * l;
+                levels[base] = (byte) ((bits & 1) != 0 ? -GRIDS[g0] : GRIDS[g0]);
+                levels[base + 1] = (byte) ((bits & 2) != 0 ? -GRIDS[g0 + 1] : GRIDS[g0 + 1]);
+                levels[base + 2] = (byte) ((bits & 4) != 0 ? -GRIDS[g0 + 2] : GRIDS[g0 + 2]);
+                levels[base + 3] = (byte) ((bits & 8) != 0 ? -GRIDS[g0 + 3] : GRIDS[g0 + 3]);
+                levels[base + 4] = (byte) ((bits & 16) != 0 ? -GRIDS[g1] : GRIDS[g1]);
+                levels[base + 5] = (byte) ((bits & 32) != 0 ? -GRIDS[g1 + 1] : GRIDS[g1 + 1]);
+                levels[base + 6] = (byte) ((bits & 64) != 0 ? -GRIDS[g1 + 2] : GRIDS[g1 + 2]);
+                levels[base + 7] = (byte) ((bits & 128) != 0 ? -GRIDS[g1 + 3] : GRIDS[g1 + 3]);
+            }
+        }
+    }
+
+    /** As q3k, from an array into floats. */
+    private static void q3k(byte[] b, int at, float[] y, int o) {
+        int hm = at;
+        int qs = at + 32;
+        int sAt = at + 96;
+        float d = f16(b, at + 108);
+        int raw0 = i32(b, sAt);
+        int raw1 = i32(b, sAt + 4);
+        int tmp = i32(b, sAt + 8);
+        int kmask1 = 0x03030303;
+        int kmask2 = 0x0f0f0f0f;
+        int a0 = (raw0 & kmask2) | ((tmp & kmask1) << 4);
+        int a1 = (raw1 & kmask2) | (((tmp >>> 2) & kmask1) << 4);
+        int a2 = ((raw0 >>> 4) & kmask2) | (((tmp >>> 4) & kmask1) << 4);
+        int a3 = ((raw1 >>> 4) & kmask2) | (((tmp >>> 6) & kmask1) << 4);
+        int bit = 1;
+        int out = o;
+        for (int half = 0; half < 2; half++) {
+            int w0 = half == 0 ? a0 : a2;
+            int w1 = half == 0 ? a1 : a3;
+            int shift = 0;
+            for (int j = 0; j < 4; j++) {
+                int sWord = j < 2 ? w0 : w1;
+                int sShift = (j & 1) * 16;
+                float dl0 = d * (((sWord >>> sShift) & 0xFF) - 32);
+                float dl1 = d * (((sWord >>> (sShift + 8)) & 0xFF) - 32);
+                for (int l = 0; l < 16; l++) {
+                    int q = ((b[qs + l] & 0xFF) >>> shift) & 3;
+                    y[out + l] = (q - ((b[hm + l] & bit) != 0 ? 0 : 4)) * dl0;
+                }
+                for (int l = 0; l < 16; l++) {
+                    int q = ((b[qs + l + 16] & 0xFF) >>> shift) & 3;
+                    y[out + 16 + l] = (q - ((b[hm + l + 16] & bit) != 0 ? 0 : 4)) * dl1;
+                }
+                out += 32;
+                shift += 2;
+                bit <<= 1;
+            }
+            qs += 32;
+        }
+    }
+
+    /** As q3k, from an array into a row. */
+    private static void q3k(byte[] b, int at, Row y, int o) {
+        int hm = at;
+        int qs = at + 32;
+        int sAt = at + 96;
+        float d = f16(b, at + 108);
+        int raw0 = i32(b, sAt);
+        int raw1 = i32(b, sAt + 4);
+        int tmp = i32(b, sAt + 8);
+        int kmask1 = 0x03030303;
+        int kmask2 = 0x0f0f0f0f;
+        int a0 = (raw0 & kmask2) | ((tmp & kmask1) << 4);
+        int a1 = (raw1 & kmask2) | (((tmp >>> 2) & kmask1) << 4);
+        int a2 = ((raw0 >>> 4) & kmask2) | (((tmp >>> 4) & kmask1) << 4);
+        int a3 = ((raw1 >>> 4) & kmask2) | (((tmp >>> 6) & kmask1) << 4);
+        byte[] levels = y.levels;
+        int bit = 1;
+        int out = o;
+        for (int half = 0; half < 2; half++) {
+            int w0 = half == 0 ? a0 : a2;
+            int w1 = half == 0 ? a1 : a3;
+            int shift = 0;
+            for (int j = 0; j < 4; j++) {
+                int sWord = j < 2 ? w0 : w1;
+                int sShift = (j & 1) * 16;
+                int c0 = ((sWord >>> sShift) & 0xFF) - 32;
+                int c1 = ((sWord >>> (sShift + 8)) & 0xFF) - 32;
+                y.factors(out, c0, 0, d, 0);
+                y.group(out, d * c0, 0);
+                y.factors(out + 16, c1, 0, d, 0);
+                y.group(out + 16, d * c1, 0);
+                for (int l = 0; l < 16; l++) {
+                    int q = ((b[qs + l] & 0xFF) >>> shift) & 3;
+                    levels[out + l] = (byte) (q - ((b[hm + l] & bit) != 0 ? 0 : 4));
+                }
+                for (int l = 0; l < 16; l++) {
+                    int q = ((b[qs + l + 16] & 0xFF) >>> shift) & 3;
+                    levels[out + 16 + l] = (byte) (q - ((b[hm + l + 16] & bit) != 0 ? 0 : 4));
+                }
+                out += 32;
+                shift += 2;
+                bit <<= 1;
+            }
+            qs += 32;
+        }
     }
 
     /** As q4k, from an array into a row. */

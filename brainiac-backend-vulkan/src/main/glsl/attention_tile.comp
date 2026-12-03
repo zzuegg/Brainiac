@@ -16,8 +16,8 @@
 // Heads of up to GROUP components; with Q8, multiples of 4; with Q4, multiples of 8.
 #define ROWS 16
 #define KEYS 64
-#define DC 64
-#define VK 16
+#define DC 32
+#define VK 8
 layout(local_size_x = GROUP) in;
 layout(buffer_reference, std430, buffer_reference_align = 4) coherent buffer Parts { float v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 4) coherent buffer Counters { uint v[]; };
