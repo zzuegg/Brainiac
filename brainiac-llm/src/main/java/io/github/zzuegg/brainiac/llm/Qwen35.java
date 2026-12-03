@@ -86,6 +86,16 @@ public final class Qwen35 implements LanguageModel, SelfDrafting, AutoCloseable 
     private final Tensor outputNormOnDevice;
     /** The multi-token-prediction block, on the device, or null. */
     private final Mtp mtp;
+    /** Inverse rotary frequencies {@code base^(-2i / ropeDim)}, precomputed once per model. */
+    private final double[] ropeInv;
+    /** Growing on-device cos/sin table {@code [capacity, ropeDim / 2]} for zero-upload decode. */
+    private volatile RopeTable ropeTable;
+
+    private record RopeTable(int capacity, Tensor cos, Tensor sin) {
+    }
+
+    private static final int ROPE_TABLE_CHUNK = 1024;
+    private static final int MAX_ROPE_TABLE = 131_072;
 
     private Qwen35(Gguf gguf, Config config, Device device, GgmlBlocks embed, Hadamard embedInverse, Proj output,
             float[] outputNorm, Block[] blocks, boolean wholePass, Mtp mtp) {
@@ -98,6 +108,11 @@ public final class Qwen35 implements LanguageModel, SelfDrafting, AutoCloseable 
         this.output = output;
         this.outputNorm = outputNorm;
         this.blocks = blocks;
+        int half = config.ropeDim() / 2;
+        this.ropeInv = new double[half];
+        for (int i = 0; i < half; i++) {
+            this.ropeInv[i] = Math.pow(config.ropeBase(), -2.0 * i / config.ropeDim());
+        }
         if (wholePass) {
             onDevice = new OnDevice[blocks.length];
             for (int i = 0; i < blocks.length; i++) {
@@ -518,7 +533,7 @@ public final class Qwen35 implements LanguageModel, SelfDrafting, AutoCloseable 
                 }
             } else {
                 if (rope == null) {
-                    rope = rope(row.position, n, c, device);
+                    rope = rope(row.position, n);
                 }
                 y = b.attention().forward(h, n, row.attentionOnDevice(i), rope, w, c, keep, dead);
             }
@@ -582,18 +597,62 @@ public final class Qwen35 implements LanguageModel, SelfDrafting, AutoCloseable 
     }
 
     /** The cosines and sines of the rotary positions {@code [n, ropeDim / 2]} from {@code position}. */
-    private static Tensor[] rope(int position, int n, Config c, Device device) {
-        int half = c.ropeDim() / 2;
+    private Tensor[] rope(int position, int n) {
+        int half = ropeInv.length;
+        if (half > 0 && n > 0 && position >= 0 && position + n <= MAX_ROPE_TABLE) {
+            RopeTable tbl = ropeTable(position + n);
+            Tensor c = tbl.cos.slice(0, position, position + n).reshape(n * half);
+            Tensor s = tbl.sin.slice(0, position, position + n).reshape(n * half);
+            Tensor.evaluate(List.of(c, s));
+            return new Tensor[] {c, s};
+        }
         float[] cos = new float[Math.max(1, n * half)];
         float[] sin = new float[cos.length];
         for (int t = 0; t < n; t++) {
             for (int i = 0; i < half; i++) {
-                double theta = (position + t) * Math.pow(c.ropeBase(), -2.0 * i / c.ropeDim());
+                double theta = (position + t) * ropeInv[i];
                 cos[t * half + i] = (float) Math.cos(theta);
                 sin[t * half + i] = (float) Math.sin(theta);
             }
         }
         return new Tensor[] {Tensor.of(Shape.of(cos.length), cos, device), Tensor.of(Shape.of(sin.length), sin, device)};
+    }
+
+    /** Returns an on-device cos/sin table covering at least {@code needed} positions, growing on demand. */
+    private RopeTable ropeTable(int needed) {
+        RopeTable tbl = ropeTable;
+        if (tbl != null && tbl.capacity >= needed) {
+            return tbl;
+        }
+        synchronized (this) {
+            tbl = ropeTable;
+            if (tbl != null && tbl.capacity >= needed) {
+                return tbl;
+            }
+            int half = ropeInv.length;
+            int cap = Math.min(MAX_ROPE_TABLE,
+                    Math.max(ROPE_TABLE_CHUNK, ((needed + ROPE_TABLE_CHUNK - 1) / ROPE_TABLE_CHUNK) * ROPE_TABLE_CHUNK));
+            if (tbl != null) {
+                cap = Math.min(MAX_ROPE_TABLE, Math.max(cap, tbl.capacity * 2));
+            }
+            float[] cos = new float[cap * half];
+            float[] sin = new float[cap * half];
+            for (int p = 0; p < cap; p++) {
+                int row = p * half;
+                for (int i = 0; i < half; i++) {
+                    double theta = p * ropeInv[i];
+                    cos[row + i] = (float) Math.cos(theta);
+                    sin[row + i] = (float) Math.sin(theta);
+                }
+            }
+            Shape shape = Shape.of(cap, half);
+            Tensor c = Tensor.of(shape, cos, device);
+            Tensor s = Tensor.of(shape, sin, device);
+            Tensor.evaluate(List.of(c, s));
+            RopeTable built = new RopeTable(cap, c, s);
+            ropeTable = built;
+            return built;
+        }
     }
 
     /** RMSNorm over the rows, in one kernel where the device has it. */
@@ -761,7 +820,7 @@ public final class Qwen35 implements LanguageModel, SelfDrafting, AutoCloseable 
             Tensor joined = dead(dead, Tensor.concat(1, dead(dead, rmsNorm(e, enorm, c.eps())),
                     dead(dead, rmsNorm(h, hnorm, c.eps()))));
             Tensor x = eh.apply(joined, dead);
-            Tensor[] rope = rope(at + MTP_SHIFT, m, c, device);
+            Tensor[] rope = model.rope(at + MTP_SHIFT, m);
             dead.addAll(List.of(rope));
             Tensor y = attention.forward(dead(dead, rmsNorm(x, w.attnNorm(), c.eps())), m, row.mtpCache, rope, w, c,
                     false, dead);

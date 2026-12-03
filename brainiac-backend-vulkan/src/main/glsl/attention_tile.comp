@@ -37,6 +37,10 @@ layout(push_constant) uniform P {
 shared float qs[ROWS * GROUP];
 shared float kv[KEYS * (DC + 1) > VK * GROUP ? KEYS * (DC + 1) : VK * GROUP];
 shared float ss[KEYS * ROWS];   // [key][row]: a key's weights side by side
+shared float red[GROUP];        // 16 rows x 16 lanes for conflict-free softmax reductions
+#ifdef Q8
+shared float qScales[KEYS];     // staged per-key / per-value quantization scales
+#endif
 shared float mRow[ROWS];
 shared float lRow[ROWS];
 shared float aRow[ROWS];
@@ -55,6 +59,7 @@ void main() {
     uint kvh = bh % p.kvHeads;
     uint count = group * p.tq;   // the key head's query rows, position by position
     uint f0 = tile * ROWS;
+    uint activeRows = min(uint(ROWS), count - f0);
 #ifdef Q8
     uint rowBase = bh * p.rowsPerHead;
 #else
@@ -88,7 +93,7 @@ void main() {
     barrier();
     // the most keys a row of the tile sees: its last row's
     uint last = 0;
-    for (uint r = 0; r < ROWS; r++) {
+    for (uint r = 0; r < activeRows; r++) {
         last = max(last, uint(seenRow[r]));
     }
     uint first = min(piece * p.chunk, last);
@@ -96,23 +101,32 @@ void main() {
 
     uint key = tid % KEYS;
     uint rg = tid / KEYS;   // rows rg, rg + 4, rg + 8, rg + 12
+    uint rRed = tid & 15u;
+    uint lane = tid >> 4;
     float o[ROWS];
     for (uint r = 0; r < ROWS; r++) {
         o[r] = 0;
     }
     for (uint c = first; c < last; c += KEYS) {
-        // scores of four rows against one key, DC components at a time
+#ifdef Q8
+        if (tid < KEYS) {
+            uint j = c + tid;
+            qScales[tid] = j < last ? p.ks.v[rowBase + j] : 0.0;
+        }
+        barrier();
+#endif
+        // scores of up to four rows against one key, DC components at a time
         float s0 = 0, s1 = 0, s2 = 0, s3 = 0;
         for (uint d0 = 0; d0 < p.dk; d0 += DC) {
 #ifdef Q8
-            // KEYS keys of DC levels: DC / 4 words each, scaled by the key's scale
+            // KEYS keys of DC levels: DC / 4 words each, scaled by the staged key scale
             for (uint e = tid; e < KEYS * DC / 4; e += GROUP) {
                 uint kk = e / (DC / 4);
                 uint w4 = (e % (DC / 4)) * 4;
                 uint j = c + kk;
                 if (j < last && d0 + w4 < p.dk) {
                     int w = int(p.k.v[(rowBase + j) * (p.dk >> 2) + ((d0 + w4) >> 2)]);
-                    float sc = p.ks.v[rowBase + j];
+                    float sc = qScales[kk];
                     kv[kk * (DC + 1) + w4] = float(bitfieldExtract(w, 0, 8)) * sc;
                     kv[kk * (DC + 1) + w4 + 1] = float(bitfieldExtract(w, 8, 8)) * sc;
                     kv[kk * (DC + 1) + w4 + 2] = float(bitfieldExtract(w, 16, 8)) * sc;
@@ -134,47 +148,82 @@ void main() {
 #endif
             barrier();
             uint n = min(uint(DC), p.dk - d0);
-            for (uint d = 0; d < n; d++) {
-                float x = kv[key * (DC + 1) + d];
-                s0 = fma(qs[rg * GROUP + d0 + d], x, s0);
-                s1 = fma(qs[(rg + 4) * GROUP + d0 + d], x, s1);
-                s2 = fma(qs[(rg + 8) * GROUP + d0 + d], x, s2);
-                s3 = fma(qs[(rg + 12) * GROUP + d0 + d], x, s3);
+            if (activeRows <= 4u) {
+                for (uint d = 0; d < n; d++) {
+                    float x = kv[key * (DC + 1) + d];
+                    s0 = fma(qs[rg * GROUP + d0 + d], x, s0);
+                }
+            } else if (activeRows <= 8u) {
+                for (uint d = 0; d < n; d++) {
+                    float x = kv[key * (DC + 1) + d];
+                    s0 = fma(qs[rg * GROUP + d0 + d], x, s0);
+                    s1 = fma(qs[(rg + 4) * GROUP + d0 + d], x, s1);
+                }
+            } else {
+                for (uint d = 0; d < n; d++) {
+                    float x = kv[key * (DC + 1) + d];
+                    s0 = fma(qs[rg * GROUP + d0 + d], x, s0);
+                    s1 = fma(qs[(rg + 4) * GROUP + d0 + d], x, s1);
+                    s2 = fma(qs[(rg + 8) * GROUP + d0 + d], x, s2);
+                    s3 = fma(qs[(rg + 12) * GROUP + d0 + d], x, s3);
+                }
             }
             barrier();   // kv is restaged
         }
         uint j = c + key;
         float ninf = uintBitsToFloat(0xff800000u);
         ss[(key) * ROWS + rg] = j < uint(seenRow[rg]) ? s0 : ninf;
-        ss[(key) * ROWS + (rg + 4)] = j < uint(seenRow[rg + 4]) ? s1 : ninf;
-        ss[(key) * ROWS + (rg + 8)] = j < uint(seenRow[rg + 8]) ? s2 : ninf;
-        ss[(key) * ROWS + (rg + 12)] = j < uint(seenRow[rg + 12]) ? s3 : ninf;
+        if (activeRows > 4u) {
+            ss[(key) * ROWS + (rg + 4)] = j < uint(seenRow[rg + 4]) ? s1 : ninf;
+        }
+        if (activeRows > 8u) {
+            ss[(key) * ROWS + (rg + 8)] = j < uint(seenRow[rg + 8]) ? s2 : ninf;
+            ss[(key) * ROWS + (rg + 12)] = j < uint(seenRow[rg + 12]) ? s3 : ninf;
+        }
         barrier();
-        // each row's new maximum, and how far its sums so far shrink
-        if (tid < ROWS) {
-            float mx = mRow[tid];
-            for (uint jj = 0; jj < KEYS; jj++) {
-                mx = max(mx, ss[(jj) * ROWS + tid]);
-            }
+        // each row's new maximum, and how far its sums so far shrink (16 lanes/row, conflict-free)
+        if (rRed < activeRows) {
+            float mx = max(max(ss[lane * ROWS + rRed], ss[(lane + 16u) * ROWS + rRed]),
+                           max(ss[(lane + 32u) * ROWS + rRed], ss[(lane + 48u) * ROWS + rRed]));
+            red[lane * ROWS + rRed] = mx;
+        }
+        barrier();
+        if (tid < activeRows) {
             float m = mRow[tid];
+            float mx = m;
+            for (uint u = 0; u < 16u; u++) {
+                mx = max(mx, red[u * ROWS + tid]);
+            }
             aRow[tid] = m == mx ? 1.0 : exp(m - mx);
             mRow[tid] = mx;
         }
         barrier();
         // weights; a row masked to -inf throughout adds nothing (exp(-inf - -inf) would be NaN)
-        for (uint r = rg; r < ROWS; r += 4) {
+        for (uint r = rg; r < activeRows; r += 4) {
             float s = ss[(key) * ROWS + r];
             ss[(key) * ROWS + r] = isinf(s) ? 0.0 : exp(s - mRow[r]);
         }
+#ifdef Q8
+        if (tid < KEYS) {
+            uint jv = c + tid;
+            qScales[tid] = jv < last ? p.vs.v[rowBase + jv] : 0.0;
+        }
+#endif
         barrier();
-        if (tid < ROWS) {
+        if (rRed < activeRows) {
+            float sum = ss[lane * ROWS + rRed] + ss[(lane + 16u) * ROWS + rRed]
+                      + ss[(lane + 32u) * ROWS + rRed] + ss[(lane + 48u) * ROWS + rRed];
+            red[lane * ROWS + rRed] = sum;
+        }
+        barrier();
+        if (tid < activeRows) {
             float sum = 0;
-            for (uint jj = 0; jj < KEYS; jj++) {
-                sum += ss[(jj) * ROWS + tid];
+            for (uint u = 0; u < 16u; u++) {
+                sum += red[u * ROWS + tid];
             }
             lRow[tid] = lRow[tid] * aRow[tid] + sum;
         }
-        for (uint r = 0; r < ROWS; r++) {
+        for (uint r = 0; r < activeRows; r++) {
             o[r] *= aRow[r];
         }
         // the block's values, VK keys at a time
@@ -184,9 +233,9 @@ void main() {
             for (uint e = tid; e < VK * p.dv / 4; e += GROUP) {
                 uint kk = e / (p.dv / 4);
                 uint w4 = (e % (p.dv / 4)) * 4;
-                uint j = c + v0 + kk;
-                float sc = j < last ? p.vs.v[rowBase + j] : 0.0;
-                int w = j < last ? int(p.v.v[(rowBase + j) * (p.dv >> 2) + (w4 >> 2)]) : 0;
+                uint jv = c + v0 + kk;
+                float sc = qScales[v0 + kk];
+                int w = jv < last ? int(p.v.v[(rowBase + jv) * (p.dv >> 2) + (w4 >> 2)]) : 0;
                 kv[kk * GROUP + w4] = float(bitfieldExtract(w, 0, 8)) * sc;
                 kv[kk * GROUP + w4 + 1] = float(bitfieldExtract(w, 8, 8)) * sc;
                 kv[kk * GROUP + w4 + 2] = float(bitfieldExtract(w, 16, 8)) * sc;
@@ -196,8 +245,8 @@ void main() {
             for (uint e = tid; e < VK * p.dv; e += GROUP) {
                 uint kk = e / p.dv;
                 uint d = e % p.dv;
-                uint j = c + v0 + kk;
-                kv[kk * GROUP + d] = j < last ? float(LOAD(p.v, vBase + j * p.dv + d)) : 0.0;
+                uint jv = c + v0 + kk;
+                kv[kk * GROUP + d] = jv < last ? float(LOAD(p.v, vBase + jv * p.dv + d)) : 0.0;
             }
 #endif
             barrier();
@@ -205,7 +254,7 @@ void main() {
                 uint m = min(uint(VK), n - v0);
                 for (uint jj = 0; jj < m; jj++) {
                     float x = kv[jj * GROUP + tid];
-                    for (uint r = 0; r < ROWS; r++) {
+                    for (uint r = 0; r < activeRows; r++) {
                         o[r] = fma(ss[(v0 + jj) * ROWS + r], x, o[r]);
                     }
                 }
@@ -218,11 +267,11 @@ void main() {
         uint stride = p.dv + 2;
         uint base = id * ROWS * stride;   // this piece's rows
         if (tid < p.dv) {
-            for (uint r = 0; r < ROWS; r++) {
+            for (uint r = 0; r < activeRows; r++) {
                 p.part.v[base + r * stride + tid] = o[r];
             }
         }
-        if (tid < ROWS) {
+        if (tid < activeRows) {
             p.part.v[base + tid * stride + p.dv] = mRow[tid];
             p.part.v[base + tid * stride + p.dv + 1] = lRow[tid];
         }
@@ -239,7 +288,7 @@ void main() {
         }
         memoryBarrierBuffer();
         uint first0 = t * p.parts * ROWS * stride;
-        for (uint r = 0; r < ROWS; r++) {
+        for (uint r = 0; r < activeRows; r++) {
             float mx = uintBitsToFloat(0xff800000u);
             for (uint u = 0; u < p.parts; u++) {
                 mx = max(mx, p.part.v[first0 + (u * ROWS + r) * stride + p.dv]);
@@ -266,11 +315,8 @@ void main() {
             p.counters.v[t] = 0u;   // ready for the next attention
         }
     }
-    for (uint r = 0; r < ROWS; r++) {
+    for (uint r = 0; r < activeRows; r++) {
         uint f = f0 + r;
-        if (f >= count) {
-            break;
-        }
         uint row = (b * p.heads + kvh * group + f % group) * p.tq + f / group;
         float l = lRow[r];
         if (tid < p.dv) {

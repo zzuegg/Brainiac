@@ -1809,15 +1809,21 @@ public final class HipBackend implements Backend {
     }
 
     @Override
+    public boolean hasAttentionPrefix(int[] shape, DType type, boolean quantized) {
+        return !quantized && hasAttention(shape, type, false);
+    }
+
+    @Override
     public void attention(Storage q, Storage k, Storage v, int[] shape, float scale, boolean causal, Storage out,
             Storage lse) {
         attention(q, k, v, shape, scale, causal, null, new long[4], out, lse);
     }
 
-    /** {@code batch, heads, kvHeads, tq, tk, dk, dv} and the scale as the kernels' AttShape struct. */
+    /** {@code batch, heads, kvHeads, tq, tk, dk, dv}, scale, causal and kvStride as the kernels' AttShape struct. */
     private static int[] attShape(int[] shape, float scale, boolean causal) {
+        int kvStride = shape.length > 7 && shape[7] > 0 ? shape[7] : shape[4];
         return new int[] {shape[1], shape[2], shape[3], shape[4], shape[5], shape[6], Float.floatToRawIntBits(scale),
-            causal ? 1 : 0};
+            causal ? 1 : 0, kvStride};
     }
 
     private void checkAttention(int[] shape, DType type) {

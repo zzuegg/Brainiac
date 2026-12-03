@@ -16,7 +16,9 @@
 // shrink by the change of the maximum, and the block's values (again staged as float16) add
 // the weighted values. Heads of D = 256 components (keys and values). Scores and sums in
 // float32; queries, weights, keys and values rounded to float16.
+#ifndef D
 #define D 256
+#endif
 #define BR 64          // query rows per work group
 #define BC 32          // keys per block
 #define SG 4           // subgroups

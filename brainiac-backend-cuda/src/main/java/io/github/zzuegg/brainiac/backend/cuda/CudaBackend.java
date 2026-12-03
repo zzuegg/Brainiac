@@ -410,6 +410,38 @@ public final class CudaBackend implements Backend {
         return out;
     }
 
+    /**
+     * Queues a small float32 read-back (decoding's chosen tokens) and returns at once, so the
+     * next step can be queued while the device still works on this one; larger or other reads
+     * happen now.
+     */
+    @Override
+    public synchronized java.util.function.Supplier<float[]> downloadLater(Storage src) {
+        CudaStorage s = cs(src);
+        CudaContext c = ctx();
+        if (s.dtype != DType.FLOAT32 || !c.readsLater(s.bytes())) {
+            float[] now = download(s);
+            return () -> now;
+        }
+        CudaContext.Pending p = c.downloadLater(s.address(), s.bytes());
+        int n = Math.toIntExact(s.size);
+        return new java.util.function.Supplier<>() {
+            private float[] got;
+
+            @Override
+            public float[] get() {
+                synchronized (CudaBackend.this) {
+                    if (got == null) {
+                        got = new float[n];
+                        MemorySegment.copy(c.read(p), java.lang.foreign.ValueLayout.JAVA_FLOAT, 0, got, 0, n);
+                        c.release(p);
+                    }
+                    return got;
+                }
+            }
+        };
+    }
+
     @Override
     public synchronized double[] downloadDouble(Storage src) {
         CudaStorage s = cs(src);
@@ -608,6 +640,7 @@ public final class CudaBackend implements Backend {
             } else {
                 c.launch(kernel("argmax", y.dtype), rows);
             }
+            y.indexBound = length;
         } else {
             reduce(c, op.ordinal(), x, y, rows, length, inner);
         }
@@ -861,15 +894,21 @@ public final class CudaBackend implements Backend {
     }
 
     @Override
+    public boolean hasAttentionPrefix(int[] shape, DType type, boolean quantized) {
+        return !quantized && hasAttention(shape, type, false);
+    }
+
+    @Override
     public void attention(Storage q, Storage k, Storage v, int[] shape, float scale, boolean causal, Storage out,
             Storage lse) {
         attention(q, k, v, shape, scale, causal, null, new long[4], out, lse);
     }
 
-    /** {@code batch, heads, kvHeads, tq, tk, dk, dv} and the scale as the kernels' AttShape struct. */
+    /** {@code batch, heads, kvHeads, tq, tk, dk, dv}, scale, causal and kvStride as the kernels' AttShape struct. */
     private static int[] attShape(int[] shape, float scale, boolean causal) {
+        int kvStride = shape.length > 7 && shape[7] > 0 ? shape[7] : shape[4];
         return new int[] {shape[1], shape[2], shape[3], shape[4], shape[5], shape[6], Float.floatToRawIntBits(scale),
-            causal ? 1 : 0};
+            causal ? 1 : 0, kvStride};
     }
 
     private void checkAttention(int[] shape, DType type) {
@@ -1339,7 +1378,10 @@ public final class CudaBackend implements Backend {
         CudaStorage z = cs(out);
         z.invalidate();
         CudaContext c = ctx();
-        indices(cs(indices), count, length);
+        long bound = cs(indices).indexBound;
+        if (bound <= 0 || bound > length) {
+            indices(cs(indices), count, length);   // else made on the device in range: no download
+        }
         CudaStorage x = as(cs(in), z.dtype);
         CudaStorage ind = as(cs(indices), DType.FLOAT32);
         long total = outer * count * inner;

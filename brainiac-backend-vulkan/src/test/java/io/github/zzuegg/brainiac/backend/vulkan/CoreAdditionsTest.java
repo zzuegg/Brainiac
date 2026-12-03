@@ -217,4 +217,46 @@ class CoreAdditionsTest {
         idx.release();
         delta.release();
     }
+
+    @Test
+    void tiledAndSplitLatentAttentionMatchCpu() {
+        // Exercise attention_tile.comp activeRows branches (<=4, <=8, >8) and Q8 scale staging
+        for (int group : new int[] {4, 7, 8, 16}) {
+            int heads = group * 2;
+            int kvHeads = 2;
+            float scale = 1f / (float) Math.sqrt(64);
+            // Single-token decode (count == group) with long key cache -> flash decoding + activeRows
+            same(d -> Tensor.attention(random(d, 80 + group, 1, heads, 1, 64),
+                    random(d, 90 + group, 1, kvHeads, 300, 64),
+                    random(d, 100 + group, 1, kvHeads, 300, 64), scale, true)[0], 1e-3f);
+            // Causal prefill crossing multiple 16-row tiles
+            same(d -> Tensor.attention(random(d, 110 + group, 1, heads, 9, 64),
+                    random(d, 120 + group, 1, kvHeads, 140, 64),
+                    random(d, 130 + group, 1, kvHeads, 140, 64), scale, true)[0], 1e-3f);
+        }
+        // Exercise Q8 quantized tiled attention (attention_tile_q8) with activeRows <= 4 and > 8
+        for (int heads : new int[] {4, 12}) {
+            float scale = 1f / (float) Math.sqrt(64);
+            Tensor qCpu = random(CPU, 150 + heads, 1, heads, 1, 64);
+            Tensor kCpu = random(CPU, 160 + heads, 1, 1, 200, 64);
+            Tensor vCpu = random(CPU, 170 + heads, 1, 1, 200, 64);
+            Tensor kqGpu = Tensor.quantizedRows(Shape.of(1, 1, 256, 64), DType.FLOAT32, gpu);
+            Tensor vqGpu = Tensor.quantizedRows(Shape.of(1, 1, 256, 64), DType.FLOAT32, gpu);
+            kqGpu.write(2, 0, kCpu.to(gpu));
+            vqGpu.write(2, 0, vCpu.to(gpu));
+            Tensor want = Tensor.attention(qCpu, kCpu, vCpu, scale, true)[0];
+            Tensor got = Tensor.attention(qCpu.to(gpu), kqGpu, vqGpu, scale, true, 200)[0];
+            float[] w = want.toArray();
+            float[] g = got.to(CPU).toArray();
+            for (int i = 0; i < w.length; i++) {
+                assertEquals(w[i], g[i], 0.05f * Math.max(1, Math.abs(w[i])), "q8[" + i + "]");
+            }
+        }
+        // Exercise latent_attention_split (dc = 288 > GROUP=256 so both o0 and o1 are combined across parts)
+        int tk = 1024;
+        float scale = 1f / (float) Math.sqrt(288 + 64);
+        same(d -> Tensor.latentAttention(random(d, 201, 1, 4, 1, 288), random(d, 202, 1, 4, 1, 64),
+                random(d, 203, 1, 1, tk, 288), random(d, 204, 1, 1, tk, 64),
+                Tensor.zeros(Shape.of(1, 1, 1, tk), DType.FLOAT32, d), scale), 1e-3f);
+    }
 }

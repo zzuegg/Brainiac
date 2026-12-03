@@ -36,6 +36,7 @@ final class CudaDriver {
     static final int ATTR_COMPUTE_CAPABILITY_MINOR = 76;
 
     static final int CU_STREAM_NON_BLOCKING = 1;
+    static final int CU_EVENT_DISABLE_TIMING = 2;
     static final int CU_JIT_ERROR_LOG_BUFFER = 5;
     static final int CU_JIT_ERROR_LOG_BUFFER_SIZE_BYTES = 6;
 
@@ -55,6 +56,10 @@ final class CudaDriver {
     private final MethodHandle cuCtxSynchronize;
     private final MethodHandle cuStreamCreate;
     private final MethodHandle cuStreamSynchronize;
+    private final MethodHandle cuEventCreate;
+    private final MethodHandle cuEventRecord;
+    private final MethodHandle cuEventSynchronize;
+    private final MethodHandle cuEventDestroy;
     private final MethodHandle cuMemAlloc;
     private final MethodHandle cuMemFree;
     private final MethodHandle cuMemGetInfo;
@@ -95,6 +100,11 @@ final class CudaDriver {
         cuCtxSynchronize = b.bind("cuCtxSynchronize", FunctionDescriptor.of(JAVA_INT), false);
         cuStreamCreate = b.bind("cuStreamCreate", FunctionDescriptor.of(JAVA_INT, PTR, JAVA_INT), false);
         cuStreamSynchronize = b.bind("cuStreamSynchronize", FunctionDescriptor.of(JAVA_INT, JAVA_LONG), false);
+        cuEventCreate = b.optional("cuEventCreate", FunctionDescriptor.of(JAVA_INT, PTR, JAVA_INT));
+        cuEventRecord = b.optional("cuEventRecord", FunctionDescriptor.of(JAVA_INT, JAVA_LONG, JAVA_LONG));
+        cuEventSynchronize = b.optional("cuEventSynchronize", FunctionDescriptor.of(JAVA_INT, JAVA_LONG));
+        MethodHandle destroy = b.optional("cuEventDestroy_v2", FunctionDescriptor.of(JAVA_INT, JAVA_LONG));
+        cuEventDestroy = destroy != null ? destroy : b.optional("cuEventDestroy", FunctionDescriptor.of(JAVA_INT, JAVA_LONG));
         cuMemAlloc = b.bind("cuMemAlloc_v2", FunctionDescriptor.of(JAVA_INT, PTR, JAVA_LONG), false);
         cuMemFree = b.bind("cuMemFree_v2", FunctionDescriptor.of(JAVA_INT, JAVA_LONG), false);
         cuMemGetInfo = b.bind("cuMemGetInfo_v2", FunctionDescriptor.of(JAVA_INT, PTR, PTR), false);
@@ -285,6 +295,50 @@ final class CudaDriver {
         } catch (Throwable t) {
             throw Binder.fail("cuStreamSynchronize", t);
         }
+    }
+
+    boolean hasEvents() {
+        return cuEventCreate != null && cuEventRecord != null && cuEventSynchronize != null && cuEventDestroy != null;
+    }
+
+    long createEvent() {
+        try (Arena a = Arena.ofConfined()) {
+            MemorySegment v = a.allocate(JAVA_LONG);
+            check((int) cuEventCreate.invokeExact(v, CU_EVENT_DISABLE_TIMING), "cuEventCreate");
+            return v.get(JAVA_LONG, 0);
+        } catch (Throwable t) {
+            throw Binder.fail("cuEventCreate", t);
+        }
+    }
+
+    void recordEvent(long event, long stream) {
+        int r;
+        try {
+            r = (int) cuEventRecord.invokeExact(event, stream);
+        } catch (Throwable t) {
+            throw Binder.fail("cuEventRecord", t);
+        }
+        check(r, "cuEventRecord");
+    }
+
+    void synchronizeEvent(long event) {
+        int r;
+        try {
+            r = (int) cuEventSynchronize.invokeExact(event);
+        } catch (Throwable t) {
+            throw Binder.fail("cuEventSynchronize", t);
+        }
+        check(r, "cuEventSynchronize");
+    }
+
+    void destroyEvent(long event) {
+        int r;
+        try {
+            r = (int) cuEventDestroy.invokeExact(event);
+        } catch (Throwable t) {
+            throw Binder.fail("cuEventDestroy", t);
+        }
+        check(r, "cuEventDestroy");
     }
 
     // ------------------------------------------------------------------ memory

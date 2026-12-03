@@ -140,5 +140,11 @@ class HipHostTest {
             "ATTENTION_F16", "ATTENTION_BF16", "FFT"}) {
             assertTrue(source.contains("#ifdef BRAINIAC_" + part + "\n"), part);
         }
+        assertTrue(source.contains("int kvStride;"), "AttShape.kvStride missing in kernels.hip");
+        HipBackend b = new HipBackend();
+        int[] prefixShape = {1, 8, 2, 1, 64, 128, 128, 256};
+        assertFalse(b.hasAttentionPrefix(prefixShape, io.github.zzuegg.brainiac.tensor.DType.FLOAT32, true));
+        assertEquals(b.hasAttention(prefixShape, io.github.zzuegg.brainiac.tensor.DType.FLOAT32, false),
+                b.hasAttentionPrefix(prefixShape, io.github.zzuegg.brainiac.tensor.DType.FLOAT32, false));
     }
 }

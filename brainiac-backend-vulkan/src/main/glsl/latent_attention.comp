@@ -8,11 +8,25 @@
 // space: softmax(scale (qc c^T + qr r^T) + bias) c. Each invocation scores one key of a
 // block and keeps output components tid and tid + 256 (latents of up to 512, as DeepSeek's),
 // rescaled online as the running maximum grows. Computed in float32 whatever the format.
+// With SPLIT (flash decoding), each row's keys are shared out in pieces of `chunk` among
+// `parts` work groups, which write their unnormalized output, maximum and sum to `part`;
+// the last piece of a row to finish (a counter per row) joins them and resets the counter.
 layout(local_size_x = GROUP) in;
+#ifdef SPLIT
+layout(buffer_reference, std430, buffer_reference_align = 4) coherent buffer Parts { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) coherent buffer Counters { uint v[]; };
+shared bool lastPiece;
+#endif
 layout(push_constant) uniform P {
     In qc; In qr; In c; In r; Buf z; In bias;
+#ifdef SPLIT
+    Parts part; Counters counters;
+#endif
     uint heads; uint tq; uint tk; uint dc; uint dr; float scale; uint rows;
     uint sb; uint sh; uint si; uint sj;
+#ifdef SPLIT
+    uint parts; uint chunk;
+#endif
 } p;
 // the query: latent part first (up to 2 GROUP), rotary part after it (up to GROUP)
 shared float qs[3 * GROUP];
@@ -48,7 +62,13 @@ float reduceSum(float x, uint tid) {
 }
 
 void main() {
-    uint row = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+    uint id = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+#ifdef SPLIT
+    uint row = id / p.parts;
+    uint piece = id % p.parts;
+#else
+    uint row = id;
+#endif
     if (row >= p.rows) return;   // whole work groups: barriers stay uniform
     uint tid = gl_LocalInvocationID.x;
     uint i = row % p.tq;
@@ -64,14 +84,21 @@ void main() {
     }
     barrier();
     uint biasRow = b * p.sb + h * p.sh + i * p.si;
+#ifdef SPLIT
+    uint first = min(piece * p.chunk, p.tk);
+    uint last = min(first + p.chunk, p.tk);
+#else
+    uint first = 0;
+    uint last = p.tk;
+#endif
     float m = uintBitsToFloat(0xff800000u);
     float l = 0;
     float o0 = 0;
     float o1 = 0;
-    for (uint c = 0; c < p.tk; c += GROUP) {
+    for (uint c = first; c < last; c += GROUP) {
         uint j = c + tid;
         float s = uintBitsToFloat(0xff800000u);
-        if (j < p.tk) {
+        if (j < last) {
             float dot = 0;
             uint cr = cBase + j * p.dc;
             for (uint d = 0; d < p.dc; d++) {
@@ -85,11 +112,11 @@ void main() {
         }
         float mNew = max(m, reduceMax(s, tid));
         // a block masked to -inf throughout (a float16 bias cannot hold -1e9) adds nothing
-        float w = j < p.tk && !isinf(s) ? exp(s - mNew) : 0.0;
+        float w = j < last && !isinf(s) ? exp(s - mNew) : 0.0;
         weights[tid] = w;
         float alpha = m == mNew ? 1.0 : exp(m - mNew);
         l = l * alpha + reduceSum(w, tid);   // its barriers also publish weights
-        uint n = min(uint(GROUP), p.tk - c);
+        uint n = min(uint(GROUP), last - c);
         uint vr = cBase + c * p.dc;
         if (tid < p.dc) {
             float acc = o0 * alpha;
@@ -108,10 +135,65 @@ void main() {
         m = mNew;
         barrier();   // weights are rewritten by the next block
     }
+#ifdef SPLIT
+    uint stride = p.dc + 2;
+    uint base = (row * p.parts + piece) * stride;
+    if (tid < p.dc) {
+        p.part.v[base + tid] = o0;
+    }
+    if (tid + GROUP < p.dc) {
+        p.part.v[base + tid + GROUP] = o1;
+    }
+    if (tid == 0) {
+        p.part.v[base + p.dc] = m;
+        p.part.v[base + p.dc + 1] = l;
+    }
+    memoryBarrierBuffer();
+    barrier();
+    if (tid == 0) {
+        uint done = atomicAdd(p.counters.v[row], 1u);
+        lastPiece = done == p.parts - 1;
+    }
+    barrier();
+    if (!lastPiece) {
+        return;
+    }
+    memoryBarrierBuffer();
+    uint first0 = row * p.parts * stride;
+    float mx = uintBitsToFloat(0xff800000u);
+    for (uint t = 0; t < p.parts; t++) {
+        mx = max(mx, p.part.v[first0 + t * stride + p.dc]);
+    }
+    float lt = 0;
+    float ot0 = 0;
+    float ot1 = 0;
+    for (uint t = 0; t < p.parts; t++) {
+        uint at = first0 + t * stride;
+        float mi = p.part.v[at + p.dc];
+        float w = isinf(mi) && mi < 0 ? 0.0 : exp(mi - mx);
+        lt += p.part.v[at + p.dc + 1] * w;
+        if (tid < p.dc) {
+            ot0 += p.part.v[at + tid] * w;
+        }
+        if (tid + GROUP < p.dc) {
+            ot1 += p.part.v[at + tid + GROUP] * w;
+        }
+    }
+    if (tid < p.dc) {
+        STORE(p.z, row * p.dc + tid, ACC(lt > 0 ? ot0 / lt : 0.0));
+    }
+    if (tid + GROUP < p.dc) {
+        STORE(p.z, row * p.dc + tid + GROUP, ACC(lt > 0 ? ot1 / lt : 0.0));
+    }
+    if (tid == 0) {
+        p.counters.v[row] = 0u;   // ready for the next attention
+    }
+#else
     if (tid < p.dc) {
         STORE(p.z, row * p.dc + tid, ACC(l > 0 ? o0 / l : 0.0));
     }
     if (tid + GROUP < p.dc) {
         STORE(p.z, row * p.dc + tid + GROUP, ACC(l > 0 ? o1 / l : 0.0));
     }
+#endif
 }

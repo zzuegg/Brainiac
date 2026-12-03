@@ -1830,6 +1830,11 @@ public final class VulkanBackend implements Backend {
         if (rows == 0) {
             return;
         }
+        if (shape[3] == 0) {
+            eager(z);
+            fillNow(z, 0);
+            return;
+        }
         eager(vs(qc), vs(qr), vs(c), vs(r), vs(bias), z);
         z.invalidate();
         VkStorage xqc = as(vs(qc), z.dtype);
@@ -1837,13 +1842,30 @@ public final class VulkanBackend implements Backend {
         VkStorage xc = as(vs(c), z.dtype);
         VkStorage xr = as(vs(r), z.dtype);
         VkStorage xb = as(vs(bias), z.dtype);
-        vk.push().putLong(xqc.address()).putLong(xqr.address()).putLong(xc.address()).putLong(xr.address())
-                .putLong(z.address()).putLong(xb.address()).putInt(shape[1]).putInt(shape[2]).putInt(shape[3])
+        // flash decoding: split long latent caches across work groups when rows alone underfill the GPU
+        int parts = (int) Math.max(1, Math.min(ceil(shape[3], ATTENTION_PIECE), ATTENTION_GROUPS / rows));
+        int chunk = Math.max(1, ceil(shape[3], parts));
+        parts = ceil(shape[3], chunk);
+        VkStorage pieces = parts > 1 ? raw(rows * parts * (shape[4] + 2), null) : null;
+        var push = vk.push().putLong(xqc.address()).putLong(xqr.address()).putLong(xc.address()).putLong(xr.address())
+                .putLong(z.address()).putLong(xb.address());
+        if (pieces != null) {
+            push.putLong(pieces.address()).putLong(counters(rows));
+        }
+        push.putInt(shape[1]).putInt(shape[2]).putInt(shape[3])
                 .putInt(shape[4]).putInt(shape[5]).putFloat(scale).putInt(Math.toIntExact(rows))
                 .putInt(Math.toIntExact(strides[0])).putInt(Math.toIntExact(strides[1]))
                 .putInt(Math.toIntExact(strides[2])).putInt(Math.toIntExact(strides[3]));
-        vk.dispatch(shader("latent_attention", z.dtype), rows, new VkContext.Slot[] {z.slot()}, xqc.slot(),
-                xqr.slot(), xc.slot(), xr.slot(), xb.slot());
+        if (pieces == null) {
+            vk.dispatch(shader("latent_attention", z.dtype), rows, new VkContext.Slot[] {z.slot()}, xqc.slot(),
+                    xqr.slot(), xc.slot(), xr.slot(), xb.slot());
+        } else {
+            push.putInt(parts).putInt(chunk);
+            vk.dispatch(shader("latent_attention_split", z.dtype), rows * parts,
+                    new VkContext.Slot[] {z.slot(), pieces.slot()}, xqc.slot(), xqr.slot(), xc.slot(), xr.slot(),
+                    xb.slot());
+            pieces.release();
+        }
         done(xb, vs(bias));
         done(xqc, vs(qc));
         done(xqr, vs(qr));
@@ -1962,19 +1984,22 @@ public final class VulkanBackend implements Backend {
         VkStorage xq = as(vs(q), z.dtype);
         VkStorage xb = bias == null ? xq : as(vs(bias), z.dtype);   // no bias: an address never read
         int group = shape[1] / shape[2];
+        int headDim = shape[5];
         if (bias == null && COOP_ATTENTION && vk.coopMatrix && vk.subgroupShuffle && vk.maxSharedMemory >= 32768
-                && z.dtype == DType.FLOAT32 && shape[5] == 256 && shape[6] == 256
+                && z.dtype == DType.FLOAT32 && headDim == shape[6]
+                && (headDim == 256 || headDim == 128 || headDim == 64)
                 && (long) group * shape[3] >= COOP_ATTENTION_ROWS) {
             // prompts: flash attention on float16 cooperative matrices
             int tiles = ceil((long) group * shape[3], 64);
             long groups = (long) shape[0] * shape[2] * tiles;
             int prefix = prefixMode(shape, null);
+            String coopName = headDim == 256 ? "attention_coop_q8" : "attention_coop_q8_" + headDim;
             vk.push().putLong(xq.address()).putLong(qk.levels().address()).putLong(qk.scales().address())
                     .putLong(qv.levels().address()).putLong(qv.scales().address()).putLong(z.address())
                     .putLong(l.address()).putInt(shape[1]).putInt(shape[2]).putInt(shape[3]).putInt(shape[4])
                     .putInt(prefix > 0 ? prefix : shape[4]).putFloat(scale).putInt(causal ? 1 : 0).putInt(tiles)
                     .putInt(Math.toIntExact(groups));
-            vk.dispatch(shader("attention_coop_q8", DType.FLOAT32), groups, new VkContext.Slot[] {z.slot(), l.slot()},
+            vk.dispatch(shader(coopName, DType.FLOAT32), groups, new VkContext.Slot[] {z.slot(), l.slot()},
                     xq.slot(), qk.levels().slot(), qk.scales().slot(), qv.levels().slot(), qv.scales().slot());
             done(xq, vs(q));
             return;
@@ -2019,8 +2044,8 @@ public final class VulkanBackend implements Backend {
      * {@code -Dbrainiac.vulkan.tiledAttention=false}: one work group per query row.
      */
     private static final boolean TILED_ATTENTION = !"false".equals(System.getProperty("brainiac.vulkan.tiledAttention"));
-    /** Shared memory required by attention_tile.comp (qs + kv + ss + row arrays). */
-    private static final int TILE_ATTENTION_SHARED = 37_380;
+    /** Shared memory required by attention_tile.comp (qs + kv + ss + red + qScales + row arrays). */
+    private static final int TILE_ATTENTION_SHARED = 38_660;
     /** Query rows and keys per tile of attention_tile.comp (its ROWS and KEYS). */
     private static final int TILE_ROWS = 16;
     private static final int TILE_KEYS = 64;

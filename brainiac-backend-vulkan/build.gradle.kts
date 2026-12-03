@@ -120,8 +120,14 @@ abstract class CompileShaders @Inject constructor(private val exec: ExecOperatio
             "attention_dkv" to listOf("attention_dkv" to emptyList(), "attention_dkv32" to listOf("-DATT_D=32")),
             // flash decoding: the keys of a row shared out among work groups (the last piece of a row joins them)
             "attention" to listOf("attention" to emptyList(), "attention_split" to listOf("-DSPLIT")),
+            "latent_attention" to listOf("latent_attention" to emptyList(),
+                    "latent_attention_split" to listOf("-DSPLIT")),
             // tiled for long caches: plain, and keys and values in 8-bit rows
             "attention_tile" to listOf("attention_tile" to emptyList(), "attention_tile_q8" to listOf("-DQ8")),
+            // cooperative-matrix Q8 flash attention for 256-, 128- and 64-component heads
+            "attention_coop_q8" to listOf("attention_coop_q8" to emptyList(),
+                    "attention_coop_q8_128" to listOf("-DD=128"),
+                    "attention_coop_q8_64" to listOf("-DD=64")),
         )
         val dir = sources.get().asFile
         output.get().asFile.listFiles { f -> f.name.endsWith(".spv") }?.forEach { it.delete() }

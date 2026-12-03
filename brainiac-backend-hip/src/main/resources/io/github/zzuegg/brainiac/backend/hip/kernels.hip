@@ -1470,6 +1470,7 @@ struct AttShape {
     int dv;
     float scale;
     int causal;
+    int kvStride;
 };
 
 // the last key query i sees, plus one
@@ -1507,16 +1508,30 @@ template <class D> __device__ void attention_row(const float* pr, typename D::T*
         }
     }
     l = warp_sum(l);
-    for (int d = lane; d < dv; d += 32) {
-        float acc = 0.0f;
-        for (int p = 0; p < parts; p++) {
-            const float* pp = pr + p * stride;
-            float lp = pp[1];
-            if (lp > 0) {
-                acc += pp[2 + d] * expf(pp[0] - m);
+    float acc[ATT_LANES];
+#pragma unroll
+    for (int t = 0; t < ATT_LANES; t++) {
+        acc[t] = 0.0f;
+    }
+    for (int p = 0; p < parts; p++) {
+        const float* pp = pr + p * stride;
+        if (pp[1] > 0) {
+            float w = expf(pp[0] - m);
+#pragma unroll
+            for (int t = 0; t < ATT_LANES; t++) {
+                int d = lane + 32 * t;
+                if (d < dv) {
+                    acc[t] += pp[2 + d] * w;
+                }
             }
         }
-        D::st(out, r * dv + d, l > 0 ? acc / l : 0.0f);
+    }
+#pragma unroll
+    for (int t = 0; t < ATT_LANES; t++) {
+        int d = lane + 32 * t;
+        if (d < dv) {
+            D::st(out, r * dv + d, l > 0 ? acc[t] / l : 0.0f);
+        }
     }
     if (lane == 0) {
         D::st(lse, r, l > 0 ? m + logf(l) : neg_inf());
@@ -1540,7 +1555,7 @@ template <class D> __device__ void attention_k(const typename D::T* q, const typ
     i64 bh = r / s.tq;
     int h = (int) (bh % s.heads);
     i64 b = bh / s.heads;
-    i64 kvRow = (b * s.kvHeads + h / (s.heads / s.kvHeads)) * s.tk;
+    i64 kvRow = (b * s.kvHeads + h / (s.heads / s.kvHeads)) * s.kvStride;
     float qv[ATT_LANES];
     float acc[ATT_LANES];
 #pragma unroll

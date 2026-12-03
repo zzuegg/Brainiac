@@ -122,5 +122,13 @@ class CudaHostTest {
             "ATTENTION_F16", "ATTENTION_BF16", "FFT"}) {
             assertTrue(source.contains("#ifdef BRAINIAC_" + part + "\n"), part);
         }
+        assertTrue(source.contains("int kvStride;"), "AttShape.kvStride missing in kernels.cu");
+        assertTrue(source.contains("#define ATT_KEYS 4"), "ATT_KEYS missing in kernels.cu");
+        assertTrue(source.contains("warp_max("), "warp_max missing in kernels.cu");
+        CudaBackend b = new CudaBackend();
+        int[] prefixShape = {1, 8, 2, 1, 64, 128, 128, 256};
+        assertFalse(b.hasAttentionPrefix(prefixShape, io.github.zzuegg.brainiac.tensor.DType.FLOAT32, true));
+        assertEquals(b.hasAttention(prefixShape, io.github.zzuegg.brainiac.tensor.DType.FLOAT32, false),
+                b.hasAttentionPrefix(prefixShape, io.github.zzuegg.brainiac.tensor.DType.FLOAT32, false));
     }
 }

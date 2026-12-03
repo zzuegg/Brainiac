@@ -216,6 +216,7 @@ public final class Rope {
         double[] updated = frequencies(s, base);
         inv = updated;
         cachedAngles = null;
+        cachedTable = null;
         return updated;
     }
 
@@ -240,6 +241,15 @@ public final class Rope {
         if (cached != null && cached.key == positions && cached.inv == inv && cached.dtype == type
                 && cached.device.equals(device) && cached.shape.equals(shape)) {
             return rotate(x, cached.cos, cached.sin, half, interleaved);   // every block of one step: the same angles
+        }
+        int start = contiguousStart(positions, batch, steps);
+        if (start >= 0 && start + steps <= MAX_TABLE) {
+            AngleTable tbl = angleTable(inv, device, type, d, half, start + steps);
+            Tensor c = tbl.cos.slice(2, start, start + steps);
+            Tensor sn = tbl.sin.slice(2, start, start + steps);
+            Tensor.evaluate(List.of(c, sn));
+            cachedAngles = new Cached(positions, inv, device, type, shape, c, sn);
+            return rotate(x, c, sn, half, interleaved);
         }
         // per position, both halves: cos and cos, and -sin and sin
         float[] cos = new float[batch * steps * d];
@@ -340,7 +350,70 @@ public final class Rope {
     private record Cached(Object key, double[] inv, Device device, DType dtype, Shape shape, Tensor cos, Tensor sin) {
     }
 
+    /** Growing on-device table of cos/sin for positions {@code [0, capacity)} so decode skips host trig and uploads. */
+    private record AngleTable(double[] inv, Device device, DType dtype, int d, int capacity, Tensor cos, Tensor sin) {
+    }
+
+    private static final int TABLE_CHUNK = 1024;
+    private static final int MAX_TABLE = 131_072;
+
     private volatile Cached cachedAngles;
+    private volatile AngleTable cachedTable;
+
+    /** Returns {@code positions[0][0]} when {@code batch == 1} and steps are contiguous non-negative positions, else -1. */
+    private static int contiguousStart(int[][] positions, int batch, int steps) {
+        if (batch != 1 || steps <= 0) {
+            return -1;
+        }
+        int[] row = positions[0];
+        int p0 = row[0];
+        if (p0 < 0) {
+            return -1;
+        }
+        for (int t = 1; t < steps; t++) {
+            if (row[t] != p0 + t) {
+                return -1;
+            }
+        }
+        return p0;
+    }
+
+    /** Returns an on-device cos/sin table covering at least {@code needed} positions, growing on demand. */
+    private AngleTable angleTable(double[] inv, Device device, DType type, int d, int half, int needed) {
+        AngleTable t = cachedTable;
+        if (t != null && t.inv == inv && t.dtype == type && t.device.equals(device) && t.d == d
+                && t.capacity >= needed) {
+            return t;
+        }
+        synchronized (this) {
+            t = cachedTable;
+            if (t != null && t.inv == inv && t.dtype == type && t.device.equals(device) && t.d == d
+                    && t.capacity >= needed) {
+                return t;
+            }
+            int cap = Math.min(MAX_TABLE, Math.max(TABLE_CHUNK, ((needed + TABLE_CHUNK - 1) / TABLE_CHUNK) * TABLE_CHUNK));
+            if (t != null && t.inv == inv && t.dtype == type && t.device.equals(device) && t.d == d) {
+                cap = Math.min(MAX_TABLE, Math.max(cap, t.capacity * 2));
+            }
+            Shape tableShape = angles(1, cap, half);
+            float[] cos = new float[cap * d];
+            float[] sin = new float[cap * d];
+            for (int p = 0; p < cap; p++) {
+                int row = p * d;
+                for (int i = 0; i < half; i++) {
+                    double angle = p * inv[i];
+                    put(cos, sin, row, i, half, table((float) (Math.cos(angle) * magnitude)),
+                            table((float) (Math.sin(angle) * magnitude)));
+                }
+            }
+            Tensor c = Tensor.of(tableShape, cos, device).to(type);
+            Tensor sn = Tensor.of(tableShape, sin, device).to(type);
+            Tensor.evaluate(List.of(c, sn));
+            AngleTable built = new AngleTable(inv, device, type, d, cap, c, sn);
+            cachedTable = built;
+            return built;
+        }
+    }
 
     /**
      * {@code [x1, x2] -> [x1 cos - x2 sin, x2 cos + x1 sin]} as {@code x * c + flip(x) * s} over
