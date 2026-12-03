@@ -9,6 +9,7 @@ dependencies {
     // found through ServiceLoader, so that --device cuda works where there is an NVIDIA GPU and --device hip on an AMD one
     runtimeOnly(project(":brainiac-backend-cuda"))
     runtimeOnly(project(":brainiac-backend-hip"))
+    implementation(project(":brainiac-race"))
 }
 
 application {

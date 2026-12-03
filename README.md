@@ -38,10 +38,11 @@ suite behind a small, easy public API. Every calculation goes through a pluggabl
 | `brainiac-data` | Datasets, batching, splitting, CSV loading, preprocessing |
 | `brainiac-io` | File formats: JSON, memory-mapped safetensors (single or sharded) and GGUF weights, weight-name mapping, pretrained tokenizers |
 | `brainiac-llm` | Pretrained language models (Llama, Llama 3, Qwen2 from Hugging Face or GGUF files), a KV cache, sampling, streaming, batched generation and beam search |
-| `brainiac-audio` | Speech: WAV files, Whisper speech-to-text (any length, timestamps, language detection, translation) and text-to-speech with VITS / MMS-TTS, Kokoro (voices and blends), F5-TTS (voice cloning) and Orpheus (emotion tags), from published weights, behind `SpeechToText` and `TextToSpeech` |
+| `brainiac-audio` | Speech: WAV files, Whisper speech-to-text (any length, timestamps, language detection, translation) and text-to-speech with VITS / MMS-TTS, Kokoro (voices and blends), F5-TTS (voice cloning), Orpheus (emotion tags), Qwen3-TTS (cloning, style instructions, 10 languages), Chatterbox (cloning, emotion exaggeration) and Fish Audio S2-Pro (cloning, many languages), from published weights, behind `SpeechToText` and `TextToSpeech` |
 | `brainiac-diffusion` | Image generation with pretrained Stable Diffusion 1.x, 2.x and XL (diffusers folders or single `.safetensors` checkpoints): CLIP tokenizer and text encoders, UNet, VAE, Euler / Euler ancestral / DPM++ 2M (Karras) samplers, classifier-free guidance; FLUX.1 dev and schnell (T5-XXL, MMDiT transformer, flow matching, 8- or 4-bit weights); text- and image-to-video with Wan 2.1 and 2.2 (umT5, CLIP vision, video DiT, causal 3D VAE, UniPC) |
 | `brainiac-rl` | Reinforcement learning: environments, replay buffers, Q-learning, SARSA, REINFORCE, A2C, PPO, DQN |
 | `brainiac-evolve` | Neuroevolution: a genetic algorithm that searches wiring, neuron counts, per-neuron activations and hyperparameters |
+| `brainiac-race` | Multi-car racing environment with tyre grip, slipstream and collisions, and a window to watch it |
 | `brainiac` | Facade: depend on this one module to get the whole API |
 | `brainiac-examples` | Runnable examples |
 | `brainiac-benchmarks` | Benchmark harness for kernels and training speed |
@@ -513,7 +514,7 @@ attends to the last `n` positions, and `model.prefillChunk(n)` reads long prompt
 ## Speech: speech-to-text and text-to-speech
 
 `brainiac-audio` reads WAV files and runs published speech models: OpenAI's Whisper
-(`openai/whisper-tiny` up to `large-v3`) for speech-to-text, and four text-to-speech models:
+(`openai/whisper-tiny` up to `large-v3`) for speech-to-text, and seven text-to-speech models:
 
 | Model | Folder | What it adds |
 |---|---|---|
@@ -521,6 +522,9 @@ attends to the last `n` positions, and `model.prefillChunk(n)` reads long prompt
 | Kokoro | `hexgrad/Kokoro-82M` | 28 English voices, blends such as `"af_heart*0.7+bm_george*0.3"`, custom style packs (`addVoice`), a built-in English phonemizer |
 | F5-TTS | `SWivid/F5-TTS` (`F5TTS_v1_Base`) with `charactr/vocos-mel-24khz` next to it | clones a voice from a few seconds of audio and its transcript |
 | Orpheus | `canopylabs/orpheus-3b-0.1-ft` with `hubertsiuzdak/snac_24khz` next to it | eight voices and emotion tags in the text: `<laugh>`, `<sigh>`, `<gasp>`... |
+| Qwen3-TTS | `Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice`, `-1.7B-VoiceDesign`, `-1.7B-Base` (and the 0.6B ones) | 10 languages including German; CustomVoice has nine voices and takes instructions such as "whisper, slowly"; VoiceDesign makes a voice from a description; Base clones a voice from about 3 seconds |
+| Chatterbox | `ResembleAI/chatterbox` (`ve`, `t3_cfg`, `s3gen` `.safetensors`, `tokenizer.json`, `conds.pt`) | English; clones a voice from 5 to 10 seconds of audio, no transcript needed; an emotion exaggeration setting |
+| Fish Audio S2-Pro | `fishaudio/s2-pro` (with its `codec.pth`) | 44.1 kHz; many languages including German; clones a voice from a few seconds of audio and its transcript; tags such as `[whisper]` in the text. Its weights are under the Fish Audio Research License, which limits commercial use |
 
 Each matches its reference implementation on tiny random models.
 
@@ -541,9 +545,12 @@ temperatures when a window repeats itself, skips silence, and can translate to E
 (`Task.TRANSLATE`). `SpeechModels.kind(folder)` tells which kind of model a folder holds
 without loading it. Both take a cancellation check.
 
-`TextToSpeech` says what a model can do: `voices()`, `canMixVoices()`, `canClone()` and
-`tags()`. Cloning takes the reference in the options; F5-TTS also lists `name.wav` /
-`name.txt` pairs in a `voices` folder next to its checkpoint as voices.
+`TextToSpeech` says what a model can do: `voices()`, `canMixVoices()`, `canClone()`,
+`tags()`, `followsInstructions()` and `languages()`. Cloning takes the reference in the
+options; F5-TTS also lists `name.wav` / `name.txt` pairs in a `voices` folder next to its
+checkpoint as voices, and F5-TTS, a Qwen3-TTS Base model, Chatterbox and Fish Audio keep voices given to
+`addVoice`. `SpeechOptions.instruction("...")` says how to speak and `language("german")` sets
+the language (else the model detects it).
 
 ```java
 try (TextToSpeech f5 = SpeechModels.textToSpeech(Path.of("models/f5-tts"), Device.cpu(), DType.FLOAT32);
@@ -553,7 +560,30 @@ try (TextToSpeech f5 = SpeechModels.textToSpeech(Path.of("models/f5-tts"), Devic
             SpeechOptions.defaults().reference(me, "What I said in me.wav."), null);
     Audio fun = orpheus.synthesize("That is hilarious <laugh> really.", SpeechOptions.defaults().voice("leo"), null);
 }
+
+try (TextToSpeech qwen = SpeechModels.textToSpeech(Path.of("models/Qwen3-TTS-12Hz-1.7B-CustomVoice"), gpu,
+        DType.BFLOAT16)) {
+    Audio a = qwen.synthesize("Guten Morgen! Heute wird es sonnig.", SpeechOptions.defaults().voice("vivian")
+            .language("german").instruction("cheerful and a little fast"), null);
+}
 ```
+
+A Qwen3-TTS folder holds the model and its `speech_tokenizer` folder, as published. Its talker
+writes 12.5 frames of 16 codes a second, which the speech tokenizer turns into 24 kHz audio;
+`Qwen3Speech.sampling(...)` changes the sampling settings read from `generation_config.json`.
+
+Chatterbox's T3 (a 0.5B Llama) writes 25 speech tokens a second, conditioned on the voice; S3Gen
+turns them into a mel spectrogram (a conformer and 10 flow-matching steps) and its HiFT vocoder
+into 24 kHz audio. Cloning reads the reference with three encoders: Resemble's voice encoder, the
+S3 speech tokenizer and CAM++. `ChatterboxSpeech.settings(temperature, cfgWeight, exaggeration)`
+changes the defaults of 0.8, 0.5 and 0.5; a higher exaggeration speaks more expressively.
+
+Fish Audio S2-Pro is a 4B dual autoregressive model: a Qwen3 transformer writes one semantic
+token per frame from a chat-style prompt (the reference voice's transcript and codec frames,
+then the text), a small transformer writes each frame's nine other codes, and its DAC codec
+decodes about 21.5 frames a second to 44.1 kHz audio. Longer text is spoken in pieces, each
+seeing the ones before. `FishSpeech.sampling(...)` changes the defaults (temperature 0.7,
+top-p 0.7, top-k 30).
 
 The building blocks are ordinary layers, so self-built models can use them too:
 `MelSpectrogram` (raw audio to log-mel, including `MelSpectrogram.whisper(80)`),
@@ -817,6 +847,78 @@ they can be saved, moved to the GPU, or built from any layers. `ReplayBuffer` an
 - On cart-pole, REINFORCE and A2C reach the maximum of 500, PPO about 490 and DQN about 440. A random agent gets 23.
 - On the pendulum, PPO goes from -1786 to about -186, holding it within about 6 degrees of upright.
 
+## Racing: cars learn to overtake
+
+`brainiac-race` puts several cars on one track. `Race` is a `VectorEnvironment` (one
+entry per car, all stepped at once), so `Ppo.fit(race, steps, listener)` trains one
+policy that drives every car: self-play with shared weights.
+
+- **Physics**: each car is a bicycle model with a front and a rear axle. An axle's
+  sideways grip grows with its slip angle, peaks, and drops once it slides. The driven
+  rear axle shares its grip between accelerating and cornering, so braking late
+  understeers and too much throttle in a bend oversteers, drifts or spins.
+- **Slipstream**: air drag sets the top speed; close behind another car, in its path,
+  up to half the drag goes away, so the car behind gains and can pull out and pass.
+- **Collisions**: cars are two circles each and bounce off each other with
+  restitution and spin. Both cars are penalised by the impact speed. Leaving the road,
+  stalling or turning back is a crash: that car's episode ends and it respawns as a
+  ghost for a moment.
+- **Observations** (60 by default): own speed, drift, yaw rate, wheel angle, place
+  across the road, heading to the road, slipstream; 9 wall rays; the road's direction
+  80, 180 and 320 ahead; and for the 5 nearest cars their position, velocity, heading
+  and yaw rate relative to this car.
+- **Steerable wall sensors**: 5 on the left wall and 5 on the right. Each reports where
+  the wall is at a distance ahead that the car picks itself, from 20 to 500, so it can look
+  far down a straight and close into a bend. That adds 30 observations (90 in total).
+- **Actions**: steer and pedal (throttle above 0, brake below), plus one value per wall
+  sensor for how far ahead it looks; each -1..1.
+- **Rewards**: winning is the goal. The final standing earns +10 for the winner down to
+  -10 for last (and optionally every step, `positionReward`). Passing a car earns 1 and
+  being passed costs 1, a crash costs 5, and hitting another car costs both cars in
+  proportion to the impact speed. Progress along the track earns a little.
+
+Everything is set on `RaceConfig`: number of cars, track (`kidney`, `oval`,
+`serpent`, or your own `Track.of(...)`), road width, engine, brakes, steering,
+front and rear grip, slip angle, drag, slipstream length, width and strength,
+collisions and restitution, reward weights, ray count and spread, probe distances,
+how many cars are seen and how far.
+
+```java
+RaceConfig config = new RaceConfig().cars(12).track("serpent").rearGrip(520).nearestCars(4);
+Race race = new Race(config);
+Ppo ppo = Ppo.of(Nets.mlp(config.observationSize(), config.actionSize(), 1, 64, 64),
+        Nets.mlp(config.observationSize(), 1, 2, 64, 64), race.actionSpace()).initialLogStd(-0.5f);
+RaceWindow.open(race, "training", false);          // optional: watch while it trains
+ppo.fit(race, 3_000_000, RlListener.NONE);
+race.withOpponents(1, Driver.bot());               // or: one learner against hand-written bots
+```
+
+On a desktop:
+
+```
+./gradlew :brainiac-examples:run --args="race train"                 # opens a window, saves race.model
+./gradlew :brainiac-examples:run --args="race watch"                 # watch race.model drive in real time
+./gradlew :brainiac-examples:run --args="race watch --bots --cars 12 --track serpent"
+./gradlew :brainiac-examples:run --args="race train --cars 12 --set rearGrip=500 --set draftStrength=0.6"
+```
+
+In the window, `r` switches between real time and full speed, space pauses, and tab or a
+click picks the car whose rays and neighbours are drawn. Training at full speed shows the
+cars exploring; switch to real time to watch them drive.
+
+Training keeps the best policy in `race.model`: after every round the new policy races the
+best one so far (the bots at first), 4 cars each, and replaces it only if it finishes
+ahead. `--hidden 256,256` trains a bigger network, `--opponents past` races half the cars
+against the best policy so far instead of copies of itself.
+
+The numbers below are from the first version (fixed sensors, progress-heavy rewards).
+`race train` with those settings (8 cars on the kidney track, 3 million steps) takes about
+5 minutes on a 4-core CPU. In a 60-second race with every car driven by the trained
+policy, the cars average 17,600 units each (about 6.6 laps, close to top speed in the
+straights) with 8 crashes between them, against 12,100 and 33 crashes for the
+hand-written bots, which know the whole track. The PPO cars learn to run nose to tail in
+each other's slipstream and pass 50 to 150 times per race.
+
 ## A growing brain
 
 `Brain` is a layer made of named regions of neurons joined by sparse projections. While it
@@ -974,6 +1076,13 @@ server, no dependencies) and the page is plain HTML, CSS and JavaScript.
 ./gradlew :brainiac-studio:run --args="--port 0"   # any free port
 ./gradlew :brainiac-studio:run --args="--data D:/BrainiacData"   # keep everything there
 ```
+
+On Windows, `studio.bat` updates the checkout to the newest `main` and starts the studio,
+opening the page once it answers. It never touches local work: with uncommitted changes, another
+branch checked out or commits not on GitHub it warns and starts the version that is there. Copied
+anywhere outside a checkout, it keeps its own clone in `Brainiac-main` next to itself.
+`BRAINIAC_HEAP` sets the Java heap (default half the PC's memory, through
+`-PstudioJvmArgs`, which also takes any other JVM options).
 
 Everything the studio keeps goes to one **data folder**: `--data <folder>`, or else
 `$BRAINIAC_STUDIO_DATA`, or else `~/.brainiac/studio`. The layout menu shows which one is in use.
@@ -1266,7 +1375,10 @@ name, and **Blend with** mixes a second voice in at the share you pick (sent as
 its 8 voices and offers its expression tags, such as `<laugh>`, as buttons that put them in the
 text. An F5-TTS folder (with the Vocos vocoder next to it) speaks in voices made from recordings:
 under **New voice**, name it, choose or **Record** 3 to 12 seconds of speech and say what is said
-(left empty, a Whisper model writes it down). Such voices are kept in `voices` in the data folder. A Whisper model (such as
+(left empty, a Whisper model writes it down); a Qwen3-TTS Base folder does the same, a Fish Audio S2-Pro folder
+too, and a Chatterbox folder needs only the recording. A Qwen3-TTS
+CustomVoice folder speaks with its voices, and it and a VoiceDesign folder take instructions on how
+to speak (a VoiceDesign model makes the voice from them). Such voices are kept in `voices` in the data folder. A Whisper model (such as
 `openai/whisper-base`, with its `tokenizer.json`) writes down what is said: switch the Voice screen
 to **Transcribe**, then drop a recording (any audio or video the browser plays; it is turned into
 16 kHz mono in the browser) or **Record** one with the microphone. The text appears piece by piece,

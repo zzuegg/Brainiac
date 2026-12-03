@@ -53,6 +53,11 @@ public final class Ppo implements Learner {
     private float entropy;
     private float maxGradNorm = 0.5f;
     private float targetKl;
+    private float adaptiveKl;
+    private static final int ADAPTIVE_WARMUP = 5;
+    private double rateScale = 1;
+    private double smoothedKl = -1;
+    private int adaptiveUpdates;
     private boolean normalize = true;
     private SplittableRandom random = new SplittableRandom(0);
     private final Map<String, Double> diagnostics = new LinkedHashMap<>();
@@ -212,6 +217,33 @@ public final class Ppo implements Learner {
     }
 
     /**
+     * Adapts the learning rate to how far each update moves the policy. The approximate KL
+     * divergence is smoothed over updates; after the first five updates, while it is above
+     * twice the target the rate drops by a factor of 1.25 per update, and while it is below
+     * half the target it rises by 1.25 (to at most 10 times, and at least a tenth of, the
+     * set rate). The factor carries over between calls to
+     * {@code fit} and combines with {@link #annealLearningRate(boolean)}.
+     *
+     * @param kl the target KL per update, for example 0.01; 0 turns adaptation off
+     * @return this learner
+     */
+    public Ppo adaptiveLearningRate(float kl) {
+        if (!(kl >= 0)) {
+            throw new IllegalArgumentException("the target KL must not be negative, got " + kl);
+        }
+        this.adaptiveKl = kl;
+        return this;
+    }
+
+    /**
+     * @return the factor the adaptive learning rate currently applies to the set rate (1
+     *     without {@link #adaptiveLearningRate(float)})
+     */
+    public double learningRateScale() {
+        return rateScale;
+    }
+
+    /**
      * @param on whether to scale advantages to mean 0 and standard deviation 1 per
      *     minibatch
      * @return this learner
@@ -301,7 +333,21 @@ public final class Ppo implements Learner {
 
     @Override
     public RlResult fit(Environment env, long steps, RlListener listener) {
-        return run(List.of(env), steps, listener);
+        return run(VectorEnvironment.of(List.of(env)), steps, listener);
+    }
+
+    /**
+     * Trains one policy on every entry of a vector environment. For a shared world with
+     * several actors, such as cars on one track, this is self-play: every actor is driven
+     * by the same policy and all of their experience trains it.
+     *
+     * @param envs the entries, stepped together
+     * @param steps the total environment steps, over all entries
+     * @param listener told about every finished episode
+     * @return every finished episode
+     */
+    public RlResult fit(VectorEnvironment envs, long steps, RlListener listener) {
+        return run(envs, steps, listener);
     }
 
     /**
@@ -319,7 +365,7 @@ public final class Ppo implements Learner {
         for (int i = 0; i < positive(count, "count"); i++) {
             envs.add(factory.get());
         }
-        return run(envs, steps, listener);
+        return run(VectorEnvironment.of(envs), steps, listener);
     }
 
     private List<Var> parameters() {
@@ -331,20 +377,17 @@ public final class Ppo implements Learner {
         return p;
     }
 
-    private RlResult run(List<Environment> envs, long steps, RlListener listener) {
+    private RlResult run(VectorEnvironment envs, long steps, RlListener listener) {
         if (optimizer == null) {
             optimizer = Optimizer.adam(learningRate);
         }
         float startRate = optimizer.learningRate();
-        int e = envs.size();
-        int obsSize = envs.get(0).observationSpace().size();
+        int e = envs.count();
+        int obsSize = envs.observationSpace().size();
         int actSize = head.actionSize();
         Device device = policy.device();
         Tracker tracker = new Tracker(listener);
-        float[][] obs = new float[e][];
-        for (int i = 0; i < e; i++) {
-            obs[i] = envs.get(i).reset(random.split());
-        }
+        float[][] obs = envs.reset(random.split());
         int n = rolloutSteps * e;
         float[] bObs = new float[n * obsSize];
         float[] bAct = new float[n * actSize];
@@ -353,9 +396,9 @@ public final class Ppo implements Learner {
         float[] bRew = new float[n];
         float[] bDone = new float[n];
         while (tracker.steps() < steps) {
-            if (anneal) {
-                optimizer.learningRate((float) Math.max(1e-8,
-                        startRate * (1 - (double) tracker.steps() / steps)));
+            if (anneal || adaptiveKl > 0) {
+                double annealed = anneal ? 1 - (double) tracker.steps() / steps : 1;
+                optimizer.learningRate((float) Math.max(1e-8, startRate * annealed * rateScale));
             }
             for (int t = 0; t < rolloutSteps; t++) {
                 Tensor x = Nets.rows(obs, obsSize, device);
@@ -370,21 +413,26 @@ public final class Ppo implements Learner {
                 }
                 float[] logp = head.logProb(out, Nets.rows(actions, actSize, device)).value()
                         .to(DType.FLOAT32).toArray();
+                float[][] envActions = new float[e][];
+                for (int i = 0; i < e; i++) {
+                    envActions[i] = head.toEnvironment(actions[i]);
+                }
+                Environment.Step[] stepped = envs.step(envActions);
                 for (int i = 0; i < e; i++) {
                     int k = t * e + i;
                     System.arraycopy(obs[i], 0, bObs, k * obsSize, obsSize);
                     System.arraycopy(actions[i], 0, bAct, k * actSize, actSize);
                     bLogp[k] = logp[i];
                     bVal[k] = values[i];
-                    Environment.Step s = envs.get(i).step(head.toEnvironment(actions[i]));
+                    Environment.Step s = stepped[i];
                     float r = s.reward();
                     if (s.truncated() && !s.terminated()) {
                         r += gamma * Nets.row(value, s.observation())[0];
                     }
                     bRew[k] = r;
                     bDone[k] = s.done() ? 1 : 0;
-                    tracker.step(s);
-                    obs[i] = s.done() ? envs.get(i).reset(random.split()) : s.observation();
+                    tracker.step(i, s);
+                    obs[i] = s.done() ? envs.reset(i, random.split()) : s.observation();
                 }
             }
             float[] last = value.forward(Var.of(Nets.rows(obs, obsSize, device)), false).value()
@@ -405,7 +453,7 @@ public final class Ppo implements Learner {
             }
             update(n, obsSize, actSize, bObs, bAct, bLogp, bVal, adv, ret, device);
         }
-        if (anneal) {
+        if (anneal || adaptiveKl > 0) {
             optimizer.learningRate(startRate);
         }
         return tracker.result;
@@ -529,6 +577,19 @@ public final class Ppo implements Learner {
         diagnostics.put("explainedVariance", varRet == 0 ? 0 : 1 - variance(residual) / varRet);
         diagnostics.put("epochs", (double) epochsRun);
         diagnostics.put("learningRate", (double) optimizer.learningRate());
+        if (adaptiveKl > 0 && batches > 0) {
+            // smooth the KL over updates and leave the first few alone: an untrained policy's
+            // first updates move it far, which says little about the rate later on
+            double meanKl = kl / batches;
+            smoothedKl = smoothedKl < 0 ? meanKl : 0.7 * smoothedKl + 0.3 * meanKl;
+            if (++adaptiveUpdates > ADAPTIVE_WARMUP) {
+                if (smoothedKl > 2 * adaptiveKl) {
+                    rateScale = Math.max(0.1, rateScale / 1.25);
+                } else if (smoothedKl < adaptiveKl / 2) {
+                    rateScale = Math.min(10, rateScale * 1.25);
+                }
+            }
+        }
     }
 
     private static double variance(float[] x) {
