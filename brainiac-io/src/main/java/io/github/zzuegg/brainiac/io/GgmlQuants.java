@@ -222,6 +222,19 @@ final class GgmlQuants {
                     }
                 }
             }
+            case TRELLIS2, TRELLIS3 -> {
+                int bytes = Math.toIntExact((long) blocks * format.bytes);
+                byte[] b = BLOCK_BYTES.get();
+                if (b.length < bytes) {
+                    b = new byte[bytes];
+                    BLOCK_BYTES.set(b);
+                }
+                MemorySegment.copy(m, ValueLayout.JAVA_BYTE, 0, b, 0, bytes);
+                int k = format == Gguf.Format.TRELLIS2 ? 2 : 3;
+                for (int j = 0; j < blocks; j++) {
+                    Trellis.decode(b, j * format.bytes, k, y, at + j * format.block);
+                }
+            }
             default -> levels(format, m, count, new Floats(y, at));
         }
     }
@@ -510,6 +523,13 @@ final class GgmlQuants {
                 case Q5_K -> q5k(m, at, y, o);
                 case Q6_K -> q6k(m, at, y, o);
                 case IQ4_NL -> nonLinear(m, at + 2, y, o, IQ4, f16(m, at));
+                case TRELLIS2, TRELLIS3 -> {
+                    float[] v = new float[Trellis.BLOCK];
+                    Trellis.decode(m, at, format == Gguf.Format.TRELLIS2 ? 2 : 3, format.bytes, v, 0);
+                    for (int j = 0; j < Trellis.BLOCK; j++) {
+                        y.put(o + j, 1, v[j], 0);
+                    }
+                }
                 case IQ4_XS -> iq4xs(m, at, y, o);
                 case IQ2_XXS -> iq2xxs(m, at, y, o);
                 case IQ2_XS -> iq2xs(m, at, y, o);

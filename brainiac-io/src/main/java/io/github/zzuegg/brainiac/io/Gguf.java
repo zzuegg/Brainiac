@@ -82,7 +82,9 @@ public final class Gguf implements WeightSource {
         IQ3_S(21, 256, 110), IQ2_S(22, 256, 82), IQ1_M(29, 256, 56),
         // ternary and 1-bit: llama.cpp's TQ1_0, TQ2_0, Q1_0 and Q2_0, and PrismML's PQ2_0 and PTQ1_0
         TQ1_0(34, 256, 54), TQ2_0(35, 256, 66), Q1_0(41, 128, 18), Q2_0(42, 64, 18), PQ2_0(142, 128, 34),
-        PTQ1_0(143, 128, 28);
+        PTQ1_0(143, 128, 28),
+        // Brainiac's own trellis-coded formats (see Trellis), not llama.cpp's
+        TRELLIS2(250, 256, 68), TRELLIS3(251, 256, 100);
 
         final int id;
         final int block;
