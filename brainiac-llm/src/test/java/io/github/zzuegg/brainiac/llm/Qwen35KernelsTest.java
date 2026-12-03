@@ -109,6 +109,63 @@ class Qwen35KernelsTest {
                 baStride, nv, Tensor.of(Shape.of(nv), dtBias, DEVICE), Tensor.of(Shape.of(nv), a, DEVICE),
                 n, nk, nv, dk, dv, 1e-6f).to(DType.FLOAT32).toArray();
         assertArrayEquals(want, got, 1e-4f);
+        // DELTA4_SHARED compiles and matches without clustered subgroup operations
+        if (dk % 4 == 0 && 256 % (dk / 4) == 0) {
+            int statesOut = (each ? n : 1) * states + n * nv * dv;
+            float[] shared = Tensor.custom(Qwen35Kernels.DELTA4_SHARED, Shape.of(statesOut), DType.FLOAT32,
+                    new int[] {n, nk, nv, dk},
+                    new float[] {1e-6f, (float) (1 / Math.sqrt(dv)), dv, baStride, nv, xsAt, stateAt, each ? 1 : 0},
+                    Tensor.of(Shape.of(xs.length), xs, DEVICE), Tensor.of(Shape.of(state.length), state, DEVICE),
+                    Tensor.of(Shape.of(beta.length), beta, DEVICE), Tensor.of(Shape.of(alpha.length), alpha, DEVICE),
+                    Tensor.of(Shape.of(nv), dtBias, DEVICE), Tensor.of(Shape.of(nv), a, DEVICE))
+                    .to(DType.FLOAT32).toArray();
+            assertArrayEquals(want, shared, 1e-4f);
+        }
+    }
+
+    /** Shared-memory GATED_NORM (and non-divisor fallback) matches its Java reference. */
+    @ParameterizedTest
+    @CsvSource({"1, 4, 128", "3, 2, 64", "2, 2, 256", "3, 3, 12"})
+    void gatedNormAsTheJavaVersion(int n, int heads, int dv) {
+        Random r = new Random(n * 97 + dv);
+        int width = heads * dv;
+        int at = 7;
+        int zAt = 5;
+        int stride = zAt + width + 3;
+        float[] delta = gaussian(r, at + n * width, 1);
+        float[] norm = gaussian(r, dv, 1);
+        float[] z = gaussian(r, n * stride, 1);
+        float[] want = Qwen35Kernels.gatedNorm(Tensor.of(Shape.of(delta.length), delta, Device.cpu()), at,
+                Tensor.of(Shape.of(dv), norm, Device.cpu()), Tensor.of(Shape.of(z.length), z, Device.cpu()),
+                stride, zAt, n, width, dv, 1e-6f).toArray();
+        float[] got = Qwen35Kernels.gatedNorm(Tensor.of(Shape.of(delta.length), delta, DEVICE), at,
+                Tensor.of(Shape.of(dv), norm, DEVICE), Tensor.of(Shape.of(z.length), z, DEVICE),
+                stride, zAt, n, width, dv, 1e-6f).to(DType.FLOAT32).toArray();
+        assertArrayEquals(want, got, 1e-4f);
+    }
+
+    /** Shared-memory HEADS RMSNorm+RoPE (and copy/non-divisor fallback) matches its Java reference. */
+    @ParameterizedTest
+    @CsvSource({"1, 4, 128, 32, false", "5, 2, 64, 16, false", "2, 2, 256, 64, false", "3, 3, 12, 4, false",
+        "4, 2, 128, 32, true"})
+    void headsAsTheJavaVersion(int n, int heads, int hd, int half, boolean plain) {
+        Random r = new Random(n * 131 + hd);
+        int at = 4;
+        int headStride = 2 * hd;
+        int rowStride = at + heads * headStride + 3;
+        float[] proj = gaussian(r, n * rowStride, 1);
+        float[] norm = gaussian(r, hd, 1);
+        float[] cos = gaussian(r, n * half, 1);
+        float[] sin = gaussian(r, n * half, 1);
+        float[] want = Qwen35Kernels.heads(Tensor.of(Shape.of(proj.length), proj, Device.cpu()), rowStride, at,
+                headStride, Tensor.of(Shape.of(hd), norm, Device.cpu()),
+                Tensor.of(Shape.of(cos.length), cos, Device.cpu()), Tensor.of(Shape.of(sin.length), sin, Device.cpu()),
+                n, heads, hd, half, 1e-6f, plain).toArray();
+        float[] got = Qwen35Kernels.heads(Tensor.of(Shape.of(proj.length), proj, DEVICE), rowStride, at,
+                headStride, Tensor.of(Shape.of(hd), norm, DEVICE),
+                Tensor.of(Shape.of(cos.length), cos, DEVICE), Tensor.of(Shape.of(sin.length), sin, DEVICE),
+                n, heads, hd, half, 1e-6f, plain).to(DType.FLOAT32).toArray();
+        assertArrayEquals(want, got, 1e-4f);
     }
 
     private static float[] gaussian(Random r, int size, double sigma) {

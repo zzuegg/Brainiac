@@ -670,7 +670,10 @@ final class HipContext {
             throw cu.error(r, "launching " + name + " (" + gridX + " x " + gridY + " x " + gridZ + " blocks)");
         }
         if (PROFILE) {
-            cu.synchronize(stream);
+            int s = cu.synchronize(stream);
+            if (s != HipRuntime.HIP_SUCCESS) {
+                throw cu.error(s, "profiling " + name);
+            }
             record(name, System.nanoTime() - t0);
         }
         if (DEBUG) {
@@ -742,7 +745,10 @@ final class HipContext {
             debugWait("upload of " + bytes + " bytes");
         }
         if (PROFILE) {
-            cu.synchronize(stream);
+            int s = cu.synchronize(stream);
+            if (s != HipRuntime.HIP_SUCCESS) {
+                throw cu.error(s, "profiling upload of " + bytes + " bytes");
+            }
             record(src.isNative() ? "upload" : "upload from the heap", System.nanoTime() - t0);
         }
     }
@@ -750,10 +756,19 @@ final class HipContext {
     /** Copies device memory into {@code dst}, waiting for it. */
     void download(MemorySegment dst, long src) {
         long bytes = dst.byteSize();
+        if (bytes == 0) {
+            finish();
+            return;
+        }
         downloadedBytes += bytes;
         long t0 = PROFILE ? System.nanoTime() : 0;
         long chunk = Math.min(bytes, 64L << 20);
         if (staging == null || staging.byteSize() < chunk) {
+            if (staging != null) {
+                finish();
+                cu.freeHost(staging);
+                staging = null;
+            }
             staging = cu.allocateHost(Math.max(chunk, 1L << 20));
         }
         for (long done = 0; done < bytes; done += chunk) {
@@ -1123,10 +1138,23 @@ final class HipContext {
         }
     }
 
-    /** Gives every pooled block back to the driver, after the device has finished with them. */
+    /** Gives every non-slab pooled block back to the driver, after the device has finished with them. */
     void trim() {
         drainCollected();
-        if (pool.values().stream().allMatch(ArrayDeque::isEmpty)) {
+        boolean hasLarge = !pool.values().stream().allMatch(ArrayDeque::isEmpty);
+        boolean hasSmallFreeable = false;
+        for (ArrayDeque<Long> list : smallPool.values()) {
+            for (Long ptr : list) {
+                if (!inSlab(ptr)) {
+                    hasSmallFreeable = true;
+                    break;
+                }
+            }
+            if (hasSmallFreeable) {
+                break;
+            }
+        }
+        if (!hasLarge && !hasSmallFreeable) {
             return;
         }
         finish();
@@ -1137,6 +1165,22 @@ final class HipContext {
                 reserved -= e.getKey();
             }
             e.getValue().clear();
+        }
+        if (hasSmallFreeable) {
+            for (Map.Entry<Long, ArrayDeque<Long>> e : smallPool.entrySet()) {
+                ArrayDeque<Long> keep = new ArrayDeque<>();
+                for (Long ptr : e.getValue()) {
+                    if (inSlab(ptr)) {
+                        keep.add(ptr);
+                    } else {
+                        trace("hipFree");
+                        cu.free(ptr);
+                        reserved -= e.getKey();
+                    }
+                }
+                e.getValue().clear();
+                e.getValue().addAll(keep);
+            }
         }
     }
 

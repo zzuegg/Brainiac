@@ -55,8 +55,12 @@ void main() {
     uint kvh = bh % p.kvHeads;
     uint count = group * p.tq;   // the key head's query rows, position by position
     uint f0 = tile * ROWS;
+#ifdef Q8
+    uint rowBase = bh * p.rowsPerHead;
+#else
     uint kBase = bh * p.rowsPerHead * p.dk;
     uint vBase = bh * p.rowsPerHead * p.dv;
+#endif
 
     // the tile's queries, scaled; rows past the end are zero and see no keys
     for (uint e = tid; e < ROWS * p.dk; e += GROUP) {
@@ -107,8 +111,8 @@ void main() {
                 uint w4 = (e % (DC / 4)) * 4;
                 uint j = c + kk;
                 if (j < last && d0 + w4 < p.dk) {
-                    int w = int(p.k.v[(kBase + j * p.dk + d0 + w4) >> 2]);
-                    float sc = p.ks.v[kBase / p.dk + j];
+                    int w = int(p.k.v[(rowBase + j) * (p.dk >> 2) + ((d0 + w4) >> 2)]);
+                    float sc = p.ks.v[rowBase + j];
                     kv[kk * (DC + 1) + w4] = float(bitfieldExtract(w, 0, 8)) * sc;
                     kv[kk * (DC + 1) + w4 + 1] = float(bitfieldExtract(w, 8, 8)) * sc;
                     kv[kk * (DC + 1) + w4 + 2] = float(bitfieldExtract(w, 16, 8)) * sc;
@@ -181,8 +185,8 @@ void main() {
                 uint kk = e / (p.dv / 4);
                 uint w4 = (e % (p.dv / 4)) * 4;
                 uint j = c + v0 + kk;
-                float sc = j < last ? p.vs.v[vBase / p.dv + j] : 0.0;
-                int w = j < last ? int(p.v.v[(vBase + j * p.dv + w4) >> 2]) : 0;
+                float sc = j < last ? p.vs.v[rowBase + j] : 0.0;
+                int w = j < last ? int(p.v.v[(rowBase + j) * (p.dv >> 2) + (w4 >> 2)]) : 0;
                 kv[kk * GROUP + w4] = float(bitfieldExtract(w, 0, 8)) * sc;
                 kv[kk * GROUP + w4 + 1] = float(bitfieldExtract(w, 8, 8)) * sc;
                 kv[kk * GROUP + w4 + 2] = float(bitfieldExtract(w, 16, 8)) * sc;

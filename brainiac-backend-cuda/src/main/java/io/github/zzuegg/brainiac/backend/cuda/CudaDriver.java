@@ -59,6 +59,7 @@ final class CudaDriver {
     private final MethodHandle cuMemFree;
     private final MethodHandle cuMemGetInfo;
     private final MethodHandle cuMemAllocHost;
+    private final MethodHandle cuMemFreeHost;
     private final MethodHandle cuMemcpyHtoDAsync;
     private final MethodHandle cuMemcpyDtoHAsync;
     private final MethodHandle cuMemcpyDtoDAsync;
@@ -98,6 +99,7 @@ final class CudaDriver {
         cuMemFree = b.bind("cuMemFree_v2", FunctionDescriptor.of(JAVA_INT, JAVA_LONG), false);
         cuMemGetInfo = b.bind("cuMemGetInfo_v2", FunctionDescriptor.of(JAVA_INT, PTR, PTR), false);
         cuMemAllocHost = b.bind("cuMemAllocHost_v2", FunctionDescriptor.of(JAVA_INT, PTR, JAVA_LONG), false);
+        cuMemFreeHost = b.bind("cuMemFreeHost", FunctionDescriptor.of(JAVA_INT, PTR), false);
         cuMemcpyHtoDAsync = b.bind("cuMemcpyHtoDAsync_v2",
                 FunctionDescriptor.of(JAVA_INT, JAVA_LONG, PTR, JAVA_LONG, JAVA_LONG), false);
         cuMemcpyDtoHAsync = b.bind("cuMemcpyDtoHAsync_v2",
@@ -318,7 +320,7 @@ final class CudaDriver {
         }
     }
 
-    /** Page-locked host memory, which the device copies to and from at full speed; never freed. */
+    /** Page-locked host memory, which the device copies to and from at full speed. */
     MemorySegment allocateHost(long bytes) {
         try (Arena a = Arena.ofConfined()) {
             MemorySegment v = a.allocate(ADDRESS);
@@ -327,6 +329,16 @@ final class CudaDriver {
         } catch (Throwable t) {
             throw Binder.fail("cuMemAllocHost", t);
         }
+    }
+
+    void freeHost(MemorySegment host) {
+        int r;
+        try {
+            r = (int) cuMemFreeHost.invokeExact(host);
+        } catch (Throwable t) {
+            throw Binder.fail("cuMemFreeHost", t);
+        }
+        check(r, "cuMemFreeHost");
     }
 
     void copyToDevice(long dst, MemorySegment src, long bytes, long stream) {
@@ -410,6 +422,7 @@ final class CudaDriver {
             values.setAtIndex(ADDRESS, 1, MemorySegment.ofAddress(logSize));
             int r = (int) cuModuleLoadDataEx.invokeExact(module, image, 2, options, values);
             if (r != CUDA_SUCCESS) {
+                log.set(JAVA_BYTE, logSize - 1, (byte) 0);
                 String text = log.getString(0);
                 throw new CudaException("cuModuleLoadDataEx: " + errorName(r) + " (" + r + ")"
                         + (text.isBlank() ? "" : ": " + text.strip()), r);

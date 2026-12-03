@@ -413,7 +413,9 @@ final class CudaContext {
         }
         uploadedBytes += bytes;
         if (src.isNative()) {
+            // Backend.upload does not retain src past return, so wait for async DMA to finish reading src
             cu.copyToDevice(dst, src, bytes, stream);
+            finish();
         } else {
             // a Java array: copied off the heap first. The driver has taken the values when
             // the call returns (pageable memory), so the copy can go right away.
@@ -421,6 +423,7 @@ final class CudaContext {
                 MemorySegment off = a.allocate(bytes, 8);
                 MemorySegment.copy(src, 0, off, 0, bytes);
                 cu.copyToDevice(dst, off, bytes, stream);
+                finish();
             }
         }
         if (DEBUG) {
@@ -431,9 +434,18 @@ final class CudaContext {
     /** Copies device memory into {@code dst}, waiting for it. */
     void download(MemorySegment dst, long src) {
         long bytes = dst.byteSize();
+        if (bytes == 0) {
+            finish();
+            return;
+        }
         downloadedBytes += bytes;
         long chunk = Math.min(bytes, 64L << 20);
         if (staging == null || staging.byteSize() < chunk) {
+            if (staging != null) {
+                finish();
+                cu.freeHost(staging);
+                staging = null;
+            }
             staging = cu.allocateHost(Math.max(chunk, 1L << 20));
         }
         for (long done = 0; done < bytes; done += chunk) {
@@ -481,6 +493,7 @@ final class CudaContext {
     private long peak;
     private long reserved;
     long collections;
+    private long lastCollection;
 
     /** Allocation sizes: multiples of 256 bytes up to 4 KB, then four steps per power of two. */
     static long sizeClass(long bytes) {
@@ -503,7 +516,13 @@ final class CudaContext {
             ptr = free.pop();
         } else {
             if (reserved + size > budget) {
-                trim();
+                ptr = reclaim(size);
+                if (ptr != 0) {
+                    live.add(ptr);
+                    inUse += size;
+                    peak = Math.max(peak, inUse);
+                    return ptr;
+                }
             }
             ptr = allocateFromDriver(size);
             reserved += size;
@@ -512,6 +531,36 @@ final class CudaContext {
         inUse += size;
         peak = Math.max(peak, inUse);
         return ptr;
+    }
+
+    /**
+     * Makes room within the VRAM budget by trimming pooled blocks and reclaiming unreachable
+     * storages via GC so CUDA does not silently spill to system memory over PCIe on WDDM/HMM.
+     */
+    private long reclaim(long size) {
+        trim();
+        for (int attempt = 0; reserved + size > budget && attempt < 3; attempt++) {
+            long now = System.nanoTime();
+            if (attempt == 0 && now - lastCollection < 50_000_000L) {
+                break;
+            }
+            lastCollection = now;
+            collections++;
+            System.gc();
+            try {
+                Thread.sleep(5L << attempt);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                break;
+            }
+            drainCollected();
+            ArrayDeque<Long> free = pool.get(size);
+            if (free != null && !free.isEmpty()) {
+                return free.pop();
+            }
+            trim();
+        }
+        return 0;
     }
 
     private long allocateFromDriver(long size) {

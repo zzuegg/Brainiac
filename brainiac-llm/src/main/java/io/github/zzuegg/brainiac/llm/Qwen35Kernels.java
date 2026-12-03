@@ -519,8 +519,10 @@ final class Qwen35Kernels {
      * of 4 with {@code dk / 4} dividing the work group.
      */
     static final Kernel DELTA4 = Kernel.of("qwen35_delta4", 6, """
+            #define CLUSTERED 1
+            #if CLUSTERED
             #extension GL_KHR_shader_subgroup_clustered : require
-            #define CLUSTERED true
+            #endif
             shared float part[2][5][GROUP];
             void main() {
                 uint g = gid();
@@ -551,7 +553,9 @@ final class Qwen35Kernels {
                 uint base = l - l % lanes;
                 // rows of 32 (dk = 128) within subgroups of at least 32: their sums by subgroup
                 // operations (in DELTA4_SHARED: the sums through shared memory)
-                bool clustered = CLUSTERED && lanes == 32u && gl_SubgroupSize >= 32u;
+                #if CLUSTERED
+                bool clustered = lanes == 32u && gl_SubgroupSize >= 32u;
+                #endif
                 uint kh = head % nk;   // llama.cpp's tiled order of the value heads
                 uint cd = 2u * nk * dk + nv * dv;
                 uint at = uint(p.floats[6]) + s0;
@@ -570,6 +574,7 @@ final class Qwen35Kernels {
                     float decay = exp((x > 20.0 ? x : log(1.0 + exp(x))) * a);
                     st *= decay;
                     float kk = 0.0, qq = 0.0, kq = 0.0, sk = 0.0, sq = 0.0;
+                    #if CLUSTERED
                     if (clustered) {
                         // a row's 32 invocations in one subgroup: added up there, with no
                         // barrier and no shared memory
@@ -579,7 +584,9 @@ final class Qwen35Kernels {
                         kq = sums.z;
                         sk = sums.w;
                         sq = subgroupClusteredAdd(dot(st, q), 32);
-                    } else {
+                    } else
+                    #endif
+                    {
                         uint b = uint(t) & 1u;
                         part[b][0][l] = dot(k, k);
                         part[b][1][l] = dot(q, q);
@@ -620,7 +627,7 @@ final class Qwen35Kernels {
 
     /** {@link #DELTA4} with its sums always through shared memory, as before subgroup operations. */
     static final Kernel DELTA4_SHARED = Kernel.of("qwen35_delta4s", 6,
-            DELTA4.glsl().replace("#define CLUSTERED true", "#define CLUSTERED false"), DELTA.reference());
+            DELTA4.glsl().replace("#define CLUSTERED 1", "#define CLUSTERED 0"), DELTA.reference());
 
     /** Whether {@link #DELTA4} adds up rows of 32 by subgroup operations ({@code -Dbrainiac.llm.deltaClustered=false}: not). */
     private static final boolean DELTA_CLUSTERED =
@@ -646,15 +653,48 @@ final class Qwen35Kernels {
      * floats[1]}).
      */
     static final Kernel GATED_NORM = Kernel.of("qwen35_gated_norm", 3, """
+            shared float sh[GROUP];
             void main() {
                 uint g = gid();
-                if (g >= p.n) {
-                    return;
-                }
+                uint l = gl_LocalInvocationID.x;
                 uint at = uint(p.ints[0]);
                 uint width = uint(p.ints[1]);
                 uint dv = uint(p.ints[2]);
                 uint stride = uint(p.ints[3]);
+                if (dv <= GROUP && (GROUP % dv) == 0u && (width % dv) == 0u) {
+                    bool live = g < p.n;
+                    float val = live ? float(LOAD(p.x0, at + g)) : 0.0;
+                    sh[l] = val * val;
+                    barrier();
+                    uint l0 = l - (l % dv);
+                    float ss = 0.0;
+                    if ((dv & (dv - 1u)) == 0u) {
+                        uint lane = l - l0;
+                        for (uint s = dv >> 1u; s > 0u; s >>= 1u) {
+                            if (lane < s) {
+                                sh[l] += sh[l + s];
+                            }
+                            barrier();
+                        }
+                        ss = sh[l0];
+                    } else {
+                        for (uint e = 0u; e < dv; e++) {
+                            ss += sh[l0 + e];
+                        }
+                    }
+                    if (live) {
+                        uint t = g / width;
+                        uint c = g % width;
+                        uint j = c % dv;
+                        float r = inversesqrt(ss / float(dv) + p.floats[0]);
+                        float z = float(LOAD(p.x2, t * stride + uint(p.floats[1]) + c));
+                        STORE(p.y, g, ACC(val * r * float(LOAD(p.x1, j)) * (z / (1.0 + exp(-z)))));
+                    }
+                    return;
+                }
+                if (g >= p.n) {
+                    return;
+                }
                 uint t = g / width;
                 uint c = g % width;
                 uint j = c % dv;
@@ -703,17 +743,61 @@ final class Qwen35Kernels {
      * {@code [hd]}, the cosines and sines {@code [n, half]}.
      */
     static final Kernel HEADS = Kernel.of("qwen35_heads", 4, """
+            shared float sh[GROUP];
             float normed(uint base, uint i, float r) {
                 return float(LOAD(p.x0, base + i)) * r * float(LOAD(p.x1, i));
             }
             void main() {
                 uint g = gid();
-                if (g >= p.n) {
-                    return;
-                }
+                uint l = gl_LocalInvocationID.x;
                 uint n = uint(p.ints[0]);
                 uint hd = uint(p.ints[2]);
                 uint half_ = uint(p.ints[3]);
+                if (p.floats[4] == 0.0 && hd <= GROUP && (GROUP % hd) == 0u) {
+                    bool live = g < p.n;
+                    uint h = live ? g / (n * hd) : 0u;
+                    uint t = live ? (g / hd) % n : 0u;
+                    uint i = live ? g % hd : 0u;
+                    uint base = t * uint(p.floats[1]) + uint(p.floats[2]) + h * uint(p.floats[3]);
+                    float xval = live ? float(LOAD(p.x0, base + i)) : 0.0;
+                    sh[l] = xval * xval;
+                    barrier();
+                    uint l0 = l - (l % hd);
+                    float ss = 0.0;
+                    if ((hd & (hd - 1u)) == 0u) {
+                        uint lane = l - l0;
+                        for (uint s = hd >> 1u; s > 0u; s >>= 1u) {
+                            if (lane < s) {
+                                sh[l] += sh[l + s];
+                            }
+                            barrier();
+                        }
+                        ss = sh[l0];
+                    } else {
+                        for (uint e = 0u; e < hd; e++) {
+                            ss += sh[l0 + e];
+                        }
+                    }
+                    float r = inversesqrt(ss / float(hd) + p.floats[0]);
+                    float v = live ? xval * r * float(LOAD(p.x1, i)) : 0.0;
+                    barrier();
+                    sh[l] = v;
+                    barrier();
+                    if (live) {
+                        if (i < half_) {
+                            uint c = t * half_ + i;
+                            v = v * float(LOAD(p.x2, c)) - sh[l + half_] * float(LOAD(p.x3, c));
+                        } else if (i < 2u * half_) {
+                            uint c = t * half_ + i - half_;
+                            v = sh[l - half_] * float(LOAD(p.x3, c)) + v * float(LOAD(p.x2, c));
+                        }
+                        STORE(p.y, g, ACC(v));
+                    }
+                    return;
+                }
+                if (g >= p.n) {
+                    return;
+                }
                 uint h = g / (n * hd);
                 uint t = (g / hd) % n;
                 uint i = g % hd;

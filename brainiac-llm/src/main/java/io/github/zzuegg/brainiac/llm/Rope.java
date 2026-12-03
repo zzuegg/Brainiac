@@ -85,7 +85,7 @@ public final class Rope {
     private final Settings settings;
     /** Whether rotated pairs are neighbours ({@code x0, x1}) rather than halves. */
     private final boolean interleaved;
-    private double[] inv;
+    private volatile double[] inv;
     /** The factor on cos and sin: yarn's attention scaling, otherwise 1. */
     private final float magnitude;
     /** The context length the current dynamic frequencies were made for. */
@@ -199,7 +199,7 @@ public final class Rope {
      * {@code theta (factor L / original - (factor - 1))^(dim / (dim - 2))} for length {@code L},
      * as transformers does. Keys already cached keep the angles they were read with.
      */
-    private void grow(int[][] positions) {
+    private synchronized double[] grow(int[][] positions) {
         int longest = 0;
         for (int[] row : positions) {
             for (int p : row) {
@@ -207,14 +207,16 @@ public final class Rope {
             }
         }
         if (longest <= dynamicLength) {
-            return;
+            return inv;
         }
         dynamicLength = longest;
         Settings s = settings;
         double base = s.theta() * Math.pow(s.factor() * longest / s.originalMaxPositions() - (s.factor() - 1),
                 s.dim() / (s.dim() - 2.0));
-        inv = frequencies(s, base);
-        last = null;
+        double[] updated = frequencies(s, base);
+        inv = updated;
+        cachedAngles = null;
+        return updated;
     }
 
     /**
@@ -230,16 +232,14 @@ public final class Rope {
         int steps = s.dim(2);
         int d = s.dim(3);
         int half = d / 2;
-        if (settings.type().equals("dynamic")) {
-            grow(positions);
-        }
-        double[] inv = this.inv;
+        double[] inv = settings.type().equals("dynamic") ? grow(positions) : this.inv;
         Device device = x.value().device();
         DType type = x.value().dtype();
-        Tensor[] cached = last;
-        if (cached != null && lastPositions == positions && cached[0].dtype() == type
-                && cached[0].device().equals(device) && cached[0].shape().equals(angles(batch, steps, half))) {
-            return rotate(x, cached[0], cached[1], half, interleaved);   // every block of one step: the same angles
+        Shape shape = angles(batch, steps, half);
+        Cached cached = cachedAngles;
+        if (cached != null && cached.key == positions && cached.inv == inv && cached.dtype == type
+                && cached.device.equals(device) && cached.shape.equals(shape)) {
+            return rotate(x, cached.cos, cached.sin, half, interleaved);   // every block of one step: the same angles
         }
         // per position, both halves: cos and cos, and -sin and sin
         float[] cos = new float[batch * steps * d];
@@ -248,18 +248,16 @@ public final class Rope {
             for (int t = 0; t < steps; t++) {
                 int row = (b * steps + t) * d;
                 for (int i = 0; i < half; i++) {
-                    float angle = (float) positions[b][t] * (float) inv[i];
-                    put(cos, sin, row, i, half, table((float) Math.cos(angle) * magnitude),
-                            table((float) Math.sin(angle) * magnitude));
+                    double angle = positions[b][t] * inv[i];
+                    put(cos, sin, row, i, half, table((float) (Math.cos(angle) * magnitude)),
+                            table((float) (Math.sin(angle) * magnitude)));
                 }
             }
         }
-        Tensor c = Tensor.of(angles(batch, steps, half), cos, device).to(type);
-        Tensor sn = Tensor.of(angles(batch, steps, half), sin, device).to(type);
+        Tensor c = Tensor.of(shape, cos, device).to(type);
+        Tensor sn = Tensor.of(shape, sin, device).to(type);
         Tensor.evaluate(List.of(c, sn));
-        last = new Tensor[] {c, sn};
-        lastPositions = positions;
-        lastMulti = null;
+        cachedAngles = new Cached(positions, inv, device, type, shape, c, sn);
         return rotate(x, c, sn, half, interleaved);
     }
 
@@ -278,12 +276,14 @@ public final class Rope {
         int steps = s.dim(2);
         int d = s.dim(3);
         int half = d / 2;
+        double[] inv = this.inv;
         Device device = x.value().device();
         DType type = x.value().dtype();
-        Tensor[] cached = last;
-        if (cached != null && lastMulti == positions && cached[0].dtype() == type
-                && cached[0].device().equals(device) && cached[0].shape().equals(angles(batch, steps, half))) {
-            return rotate(x, cached[0], cached[1], half, interleaved);
+        Shape shape = angles(batch, steps, half);
+        Cached cached = cachedAngles;
+        if (cached != null && cached.key == positions && cached.inv == inv && cached.dtype == type
+                && cached.device.equals(device) && cached.shape.equals(shape)) {
+            return rotate(x, cached.cos, cached.sin, half, interleaved);
         }
         int[] sectionOf = new int[half];
         for (int i = 0, sec = 0, upto = sections[0]; i < half; i++) {
@@ -298,22 +298,18 @@ public final class Rope {
             for (int t = 0; t < steps; t++) {
                 int row = (b * steps + t) * d;
                 for (int i = 0; i < half; i++) {
-                    float angle = (float) positions[sectionOf[i]][b][t] * (float) inv[i];
-                    put(cos, sin, row, i, half, table((float) Math.cos(angle) * magnitude),
-                            table((float) Math.sin(angle) * magnitude));
+                    double angle = positions[sectionOf[i]][b][t] * inv[i];
+                    put(cos, sin, row, i, half, table((float) (Math.cos(angle) * magnitude)),
+                            table((float) (Math.sin(angle) * magnitude)));
                 }
             }
         }
-        Tensor c = Tensor.of(angles(batch, steps, half), cos, device).to(type);
-        Tensor sn = Tensor.of(angles(batch, steps, half), sin, device).to(type);
+        Tensor c = Tensor.of(shape, cos, device).to(type);
+        Tensor sn = Tensor.of(shape, sin, device).to(type);
         Tensor.evaluate(List.of(c, sn));
-        last = new Tensor[] {c, sn};
-        lastPositions = null;
-        lastMulti = positions;
+        cachedAngles = new Cached(positions, inv, device, type, shape, c, sn);
         return rotate(x, c, sn, half, interleaved);
     }
-
-    private int[][][] lastMulti;
 
     /** The shape of the angle tables: per step, the two halves or the pairs. */
     private Shape angles(int batch, int steps, int half) {
@@ -340,9 +336,11 @@ public final class Rope {
         sin[b] = sn;
     }
 
-    /** The angles of the last call, which the next call with the same positions array reuses. */
-    private Tensor[] last;
-    private int[][] lastPositions;
+    /** The angles of the last call, published atomically so concurrent callers reuse safely. */
+    private record Cached(Object key, double[] inv, Device device, DType dtype, Shape shape, Tensor cos, Tensor sin) {
+    }
+
+    private volatile Cached cachedAngles;
 
     /**
      * {@code [x1, x2] -> [x1 cos - x2 sin, x2 cos + x1 sin]} as {@code x * c + flip(x) * s} over

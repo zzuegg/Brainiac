@@ -155,4 +155,66 @@ class CoreAdditionsTest {
             return a.grad();
         }, 1e-4f);
     }
+
+    @Test
+    void gpuRegressionsSoftsignF64AddRmsNormAndSinkAttention() {
+        // FLOAT64 SOFTSIGN requires activation_f64_15.spv (16 variants, not 15)
+        Tensor x64 = Tensor.of(Shape.of(4), new double[] {-2.5, -0.5, 0.5, 3.0}, DType.FLOAT64, CPU);
+        double[] wantSoftsign = x64.activation(io.github.zzuegg.brainiac.tensor.spi.ActivationOp.SOFTSIGN, 0)
+                .toDoubleArray();
+        double[] gotSoftsign = x64.to(gpu).activation(io.github.zzuegg.brainiac.tensor.spi.ActivationOp.SOFTSIGN, 0)
+                .toDoubleArray();
+        assertArrayEquals(wantSoftsign, gotSoftsign, 1e-12);
+
+        // Multi-write addRmsNorm followed immediately by GPU reads of BOTH outputs (tests hazard tracking)
+        same(d -> {
+            Tensor a = random(d, 60, 4, 32);
+            Tensor b = random(d, 61, 4, 32);
+            Tensor w = random(d, 62, 32);
+            if (a.hasRmsNorm()) {
+                Tensor[] both = a.addRmsNorm(b, w, 1e-5f);
+                return both[0].mul(0.5f).add(both[1]);
+            }
+            Tensor sum = a.add(b);
+            Tensor norm = sum.div(sum.square().mean(-1, true).add(1e-5f).sqrt()).mul(w);
+            return sum.mul(0.5f).add(norm);
+        }, 1e-4f);
+
+        // Fused inference sinkAttention on Vulkan matches CPU reference (with and without bias, GQA)
+        same(d -> {
+            Tensor q = random(d, 70, 2, 4, 7, 16);
+            Tensor k = random(d, 71, 2, 2, 9, 16);
+            Tensor v = random(d, 72, 2, 2, 9, 16);
+            Tensor sinks = random(d, 73, 4);
+            Tensor mask = io.github.zzuegg.brainiac.nn.Functional.causalMask(7, 9, d);
+            return io.github.zzuegg.brainiac.nn.Functional.sinkAttention(
+                    Var.of(q), Var.of(k), Var.of(v), mask, 0.25f, Var.of(sinks)).value();
+        }, 1e-4f);
+        same(d -> {
+            Tensor q = random(d, 74, 1, 4, 5, 16);
+            Tensor k = random(d, 75, 1, 2, 5, 16);
+            Tensor v = random(d, 76, 1, 2, 5, 16);
+            Tensor sinks = random(d, 77, 4);
+            return io.github.zzuegg.brainiac.nn.Functional.sinkAttention(
+                    Var.of(q), Var.of(k), Var.of(v), null, 0.25f, Var.of(sinks)).value();
+        }, 1e-4f);
+
+        // Zero-dimension guards do not divide by zero on VulkanBackend
+        VulkanBackend vk = VulkanBackend.loaded().orElseThrow();
+        VkStorage buf = (VkStorage) vk.allocate(16, DType.FLOAT32);
+        VkStorage w = (VkStorage) vk.upload(new double[16], DType.FLOAT32);
+        vk.rmsNorm(buf, w, 0, 16, 1e-5f, buf);
+        vk.addRmsNorm(buf, buf, w, 0, 16, 1e-5f, buf, buf);
+        // Host cache on an uploaded index storage is invalidated after GPU write
+        VkStorage idx = (VkStorage) vk.upload(new double[] {0, 1}, DType.FLOAT32);
+        VkStorage delta = (VkStorage) vk.upload(new double[] {1, 1}, DType.FLOAT32);
+        vk.binary(io.github.zzuegg.brainiac.tensor.spi.BinaryOp.ADD, idx, new long[] {1}, delta, new long[] {1},
+                new int[] {2}, idx);
+        assertArrayEquals(new float[] {1, 2}, vk.download(idx), 1e-6f);
+        assertEquals(null, idx.host);
+        buf.release();
+        w.release();
+        idx.release();
+        delta.release();
+    }
 }

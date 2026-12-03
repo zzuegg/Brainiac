@@ -206,4 +206,30 @@ class PrefixCacheTest {
         cache.clear();
         assertEquals(0, cache.bytes());
     }
+
+    @Test
+    void evictedLeavesArePrunedAndLlamaReportsCacheBytes() {
+        Llama llama = GeneratorTest.letters(10);
+        // Llama.Cache reports non-zero KV bytes once allocated
+        LanguageModel.State s = llama.newState(1);
+        llama.next(s, new int[][] {{1, 2, 3}}, null).release();
+        assertTrue(s.bytes() > 0, "expected Llama cache bytes > 0");
+        s.close();
+
+        // A state larger than maxBytes is skipped cleanly without bloating cache
+        PrefixCache tiny = new PrefixCache(new Sized(llama), 4, 250);
+        tiny.prefill(new int[] {1, 2, 3}).state().close();
+        assertEquals(0, tiny.size());
+        assertEquals(0, tiny.bytes());
+
+        // Evicting a longer descendant prunes its dead leaf so the live ancestor is still reused
+        PrefixCache cache = new PrefixCache(llama, 2);
+        cache.prefill(new int[] {1, 2, 3, 4, 5, 6}).state().close(); // oldest -> will be evicted
+        cache.prefill(new int[] {1, 2, 3}).state().close();          // live ancestor (newer)
+        cache.prefill(new int[] {9, 8, 7}).state().close();          // evicts {1,2,3,4,5,6}
+        assertEquals(2, cache.size());
+        PrefixCache.Prefill p = cache.prefill(new int[] {1, 2, 3, 4, 9});
+        assertEquals(3, p.reused());
+        p.state().close();
+    }
 }

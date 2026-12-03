@@ -128,4 +128,19 @@ class LongContextTest {
         }
         return t;
     }
+
+    @Test
+    void ropeKeepsDoublePrecisionAtLongContextPositions() {
+        Rope.Settings s = new Rope.Settings(8, 10000, "default", 1, 1, 4, 4096, null);
+        Rope rope = new Rope(s);
+        int pos = 131_072;
+        Tensor x = Tensor.of(Shape.of(1, 1, 1, 8), new float[] {1, 1, 1, 1, 0, 0, 0, 0}, DEVICE);
+        float[] out = rope.apply(Var.of(x), new int[][] {{pos}}).value().toArray();
+        double[] inv = rope.frequencies();
+        for (int i = 0; i < 4; i++) {
+            double angle = pos * inv[i];
+            assertEquals((float) Math.cos(angle), out[i], 1e-5f, "cos[" + i + "]");
+            assertEquals((float) Math.sin(angle), out[4 + i], 1e-5f, "sin[" + i + "]");
+        }
+    }
 }

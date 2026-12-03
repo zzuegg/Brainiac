@@ -106,7 +106,10 @@ void main() {
     uint bBase = batch * p.strideB;
 #endif
     // vector loads where every run of 4 starts at a multiple of 4
-    bool aligned = (p.k & 3u) == 0 && (p.n & 3u) == 0 && (from & 3u) == 0;
+    bool alignedA = (p.k & 3u) == 0 && (from & 3u) == 0 && (aBase & 3u) == 0;
+#ifndef PACKED
+    bool alignedB = (p.n & 3u) == 0 && (bBase & 3u) == 0;
+#endif
     uint sg = gl_SubgroupID;
     uint sr = sg / SGC;   // rows sr * TM * 16 .. + TM * 16
     uint sc = sg % SGC;   // columns sc * TN * 16 .. + TN * 16
@@ -134,7 +137,7 @@ void main() {
             uint gc = t + c;
             f16vec4 x = f16vec4(0);
 #ifdef A_HALF
-            if (aligned && gr < p.m && gc + 3 < to) {
+            if (alignedA && gr < p.m && gc + 3 < to) {
                 x = InH4(uint64_t(p.a)).v[(aBase + gr * p.k + gc) >> 2];
             } else {
                 for (uint e = 0; e < 4; e++) {
@@ -142,7 +145,7 @@ void main() {
                 }
             }
 #else
-            if (aligned && gr < p.m && gc + 3 < to) {
+            if (alignedA && gr < p.m && gc + 3 < to) {
                 x = HALF4(In4(p.a).v[(aBase + gr * p.k + gc) >> 2]);
             } else {
                 for (uint e = 0; e < 4; e++) {
@@ -177,7 +180,7 @@ void main() {
             }
 #else
             f16vec4 y = f16vec4(0);
-            if (aligned && gbr < to && gbc + 3 < p.n) {
+            if (alignedB && gbr < to && gbc + 3 < p.n) {
                 y = HALF4(In4(p.b).v[(bBase + gbr * p.n + gbc) >> 2]);
             } else {
                 for (uint e = 0; e < 4; e++) {
@@ -215,12 +218,14 @@ void main() {
         barrier();
     }
     uint zBase = piece * p.strideZ;
-    bool whole = rowBase + BM <= p.m && colBase + BN <= p.n;
     for (uint i = 0; i < TM; i++) {
         for (uint j = 0; j < TN; j++) {
             uint row0 = rowBase + sr * TM * 16 + i * 16;
             uint col0 = colBase + sc * TN * 16 + j * 16;
-            if (whole) {
+            if (row0 >= p.m || col0 >= p.n) {
+                continue;
+            }
+            if (row0 + 16 <= p.m && col0 + 16 <= p.n) {
 #ifdef TYPE_F32
                 coopMatStore(acc[i][j], p.z.v, zBase + row0 * p.n + col0, p.n, gl_CooperativeMatrixLayoutRowMajor);
 #else

@@ -408,6 +408,14 @@ public final class HipBackend implements Backend {
     }
 
     @Override
+    public synchronized void trim() {
+        if (hip != null) {
+            hip.bind();
+            hip.trim();
+        }
+    }
+
+    @Override
     public synchronized void resetPeakMemory() {
         if (hip != null) {
             hip.resetPeak();
@@ -455,7 +463,7 @@ public final class HipBackend implements Backend {
         flushReaders(c);
         ready(c);
         generation++;
-        c.indexBound = 0;   // overwritten: whatever bounded its values before no longer does
+        c.invalidate();   // overwritten: cached host values and index bounds no longer apply
         return c;
     }
 
@@ -775,6 +783,7 @@ public final class HipBackend implements Backend {
     private void record(HipStorage out, HipFusion.Expr e) {
         // pending results reading out's current value compute it before it changes
         flushReaders(out);
+        out.invalidate();
         // in place: the output's value so far is computed first and read from memory, and the
         // result is computed now, as the output cannot both stay pending and be read by it
         boolean inPlace = HipFusion.reads(e, out);
@@ -1130,6 +1139,7 @@ public final class HipBackend implements Backend {
         if (rows == 0) {
             return;
         }
+        y.invalidate();
         HipContext c = ctx();
         HipStorage x = as(cs(in), y.dtype);
         if (op == ReduceOp.ARGMAX) {
@@ -1192,6 +1202,7 @@ public final class HipBackend implements Backend {
         if ((long) batch * m * n == 0) {
             return;
         }
+        z.invalidate();
         HipContext c = ctx();
         if (k == 0) {
             fill(z, 0);
@@ -1248,6 +1259,7 @@ public final class HipBackend implements Backend {
         } else if (FEW_ROWS && batch == 1 && m >= 1 && m <= FEW && (t == DType.FLOAT16 || t == DType.BFLOAT16)) {
             // a handful of rows: a BLAS library runs these 16-bit products slower than float32 ones
             few(c, "few_dense", x, y.address(), m, k, n, z);
+            java.lang.ref.Reference.reachabilityFence(y);
         } else if (blas) {
             HipContext.trace("rocBLAS " + t + " " + batch + " x [" + m + ", " + k + "] x [" + k + ", " + n + "]");
             long t0 = HipContext.PROFILE ? System.nanoTime() : 0;
@@ -1265,12 +1277,18 @@ public final class HipBackend implements Backend {
             }
         } else {
             int tiles = 16;
-            for (int done = 0; done < batch; done += 65535) {
-                int part = Math.min(65535, batch - done);
-                c.args().ptr(x.address((long) done * m * k)).ptr(y.address((long) done * k * n))
-                        .ptr(z.address((long) done * m * n)).i32(m).i32(k).i32(n).i64((long) m * k).i64((long) k * n)
-                        .i64((long) m * n);
-                c.launch(kernel("matmul", t), (n + tiles - 1) / tiles, (m + tiles - 1) / tiles, part);
+            int maxRows = 65535 * tiles;
+            for (int row0 = 0; row0 < m; row0 += maxRows) {
+                int partM = Math.min(maxRows, m - row0);
+                for (int done = 0; done < batch; done += 65535) {
+                    int part = Math.min(65535, batch - done);
+                    c.args().ptr(x.address((long) done * m * k + (long) row0 * k))
+                            .ptr(y.address((long) done * k * n))
+                            .ptr(z.address((long) done * m * n + (long) row0 * n))
+                            .i32(partM).i32(k).i32(n).i64((long) m * k).i64((long) k * n)
+                            .i64((long) m * n);
+                    c.launch(kernel("matmul", t), (n + tiles - 1) / tiles, (partM + tiles - 1) / tiles, part);
+                }
             }
         }
         done(x, cs(a));
@@ -1392,6 +1410,10 @@ public final class HipBackend implements Backend {
     /** The columns a block of the few-row kernels covers: a thread each. */
     private static final int FEW_COLUMNS = HipContext.GROUP;
 
+    private static int fewVariant(int m) {
+        return m == 1 ? 1 : m == 2 ? 2 : m <= 4 ? 4 : m <= 8 ? 8 : 16;
+    }
+
     /**
      * {@code out[m, n] = a[m, k] x w[k, n]} for at most {@link #FEW} rows: a thread per column of
      * {@code w}, the {@code k} rows split into pieces until the device is busy, the pieces' float
@@ -1414,7 +1436,9 @@ public final class HipBackend implements Backend {
         }
         c.args().ptr(a.address()).ptr(w);
         c.ptr(partAddress).ptr(out.address()).i32(m).i32(k).i32(n).i32(chunk).ptr(counted ? fewCounters.address() : 0);
-        c.launch(kernel(kernel, out.dtype), columnBlocks, pieces, 1);
+        c.launch(kernel(kernel + fewVariant(m), out.dtype), columnBlocks, pieces, 1);
+        java.lang.ref.Reference.reachabilityFence(a);
+        java.lang.ref.Reference.reachabilityFence(out);
         if (counted) {
             part.release();
         } else if (part != null) {
@@ -1504,7 +1528,7 @@ public final class HipBackend implements Backend {
     }
 
     private HipStorage uploadBytes(byte[] data) {
-        HipStorage s = raw(Math.max(1, (data.length + 3) / 4), DType.FLOAT32, null);
+        HipStorage s = raw(Math.max(1, ((long) data.length + 3) / 4), DType.FLOAT32, null);
         hip.upload(s.address(), MemorySegment.ofArray(data));
         return s;
     }
@@ -1687,6 +1711,7 @@ public final class HipBackend implements Backend {
         } else {
             c.launch(kernel("unpack_packed", z.dtype), p.size());
         }
+        java.lang.ref.Reference.reachabilityFence(p);
     }
 
     /** Rows up to which a product reads packed levels directly ({@code packed_mv}); more unpack first. */
@@ -1698,6 +1723,9 @@ public final class HipBackend implements Backend {
 
     @Override
     public synchronized void matmulPacked(Storage a, PackedStorage b, int m, int k, int n, Storage out) {
+        if (n == 0) {
+            return;
+        }
         if (b instanceof QuantizedRows || m == 0 || k == 0) {
             Backend.super.matmulPacked(a, b, m, k, n, out);
             return;
@@ -1816,6 +1844,8 @@ public final class HipBackend implements Backend {
         if (rows == 0) {
             return;
         }
+        z.invalidate();
+        l.invalidate();
         HipContext c = ctx();
         HipStorage xq = as(cs(q), t);
         HipStorage xk = as(cs(k), t);
@@ -1878,6 +1908,7 @@ public final class HipBackend implements Backend {
         if (rows == 0) {
             return;
         }
+        z.invalidate();
         HipContext cx = ctx();
         HipStorage xqc = as(cs(qc), t);
         HipStorage xqr = as(cs(qr), t);
@@ -1915,6 +1946,9 @@ public final class HipBackend implements Backend {
             fill(gv, 0);
             return;
         }
+        gq.invalidate();
+        gk.invalidate();
+        gv.invalidate();
         HipStorage xq = as(cs(q), t);
         HipStorage xk = as(cs(k), t);
         HipStorage xv = as(cs(v), t);
@@ -1969,6 +2003,9 @@ public final class HipBackend implements Backend {
 
     @Override
     public synchronized void rmsNorm(Storage x, Storage weight, long rows, int cols, float eps, Storage out) {
+        if (rows == 0) {
+            return;
+        }
         HipStorage y = wr(out);
         HipContext c = ctx();
         HipStorage xs = as(cs(x), y.dtype);
@@ -1991,6 +2028,9 @@ public final class HipBackend implements Backend {
         HipStorage s = wr(sum);
         if (!hasAddRmsNorm(y.dtype) || s.dtype != y.dtype) {
             throw new UnsupportedOperationException("fused add and RMSNorm: " + y.dtype);
+        }
+        if (rows == 0) {
+            return;
         }
         HipContext c = ctx();
         HipStorage xs = as(cs(x), y.dtype);

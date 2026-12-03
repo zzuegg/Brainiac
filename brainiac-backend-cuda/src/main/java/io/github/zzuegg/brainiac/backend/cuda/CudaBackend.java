@@ -240,6 +240,14 @@ public final class CudaBackend implements Backend {
     }
 
     @Override
+    public synchronized void trim() {
+        if (cuda != null) {
+            cuda.bind();
+            cuda.trim();
+        }
+    }
+
+    @Override
     public synchronized void resetPeakMemory() {
         if (cuda != null) {
             cuda.resetPeak();
@@ -432,6 +440,7 @@ public final class CudaBackend implements Backend {
     public synchronized void convert(Storage in, Storage out) {
         CudaStorage x = cs(in);
         CudaStorage y = cs(out);
+        y.invalidate();
         CudaContext c = ctx();
         if (x.dtype == y.dtype) {
             c.copy(y.address(), x.address(), Math.min(x.bytes(), y.bytes()));
@@ -453,6 +462,7 @@ public final class CudaBackend implements Backend {
     @Override
     public synchronized void fill(Storage dst, float value) {
         CudaStorage s = cs(dst);
+        s.invalidate();
         CudaContext c = ctx();
         switch (s.dtype) {
             case FLOAT32 -> c.fill32(s.address(), Float.floatToRawIntBits(value), s.size);
@@ -482,6 +492,7 @@ public final class CudaBackend implements Backend {
     @Override
     public synchronized void unary(UnaryOp op, Storage in, Storage out) {
         CudaStorage y = cs(out);
+        y.invalidate();
         CudaContext c = ctx();
         CudaStorage x = as(cs(in), y.dtype);
         c.args().ptr(x.address()).ptr(y.address()).i64(y.size).i32(op.ordinal());
@@ -492,6 +503,7 @@ public final class CudaBackend implements Backend {
     @Override
     public synchronized void activation(ActivationOp op, float param, Storage in, Storage out) {
         CudaStorage y = cs(out);
+        y.invalidate();
         CudaContext c = ctx();
         CudaStorage x = as(cs(in), y.dtype);
         c.args().ptr(x.address()).ptr(y.address()).i64(y.size).i32(op.ordinal()).f32(param);
@@ -502,6 +514,7 @@ public final class CudaBackend implements Backend {
     @Override
     public synchronized void activationBackward(ActivationOp op, float param, Storage in, Storage grad, Storage out) {
         CudaStorage y = cs(out);
+        y.invalidate();
         CudaContext c = ctx();
         CudaStorage x = as(cs(in), y.dtype);
         CudaStorage g = as(cs(grad), y.dtype);
@@ -522,6 +535,7 @@ public final class CudaBackend implements Backend {
         if (n == 0) {
             return;
         }
+        z.invalidate();
         CudaContext c = ctx();
         CudaStorage x = as(cs(a), z.dtype);
         CudaStorage y = as(cs(b), z.dtype);
@@ -557,6 +571,7 @@ public final class CudaBackend implements Backend {
         if (n == 0) {
             return;
         }
+        z.invalidate();
         CudaContext c = ctx();
         CudaStorage x = as(cs(in), z.dtype);
         int bytes = z.dtype.bytes();
@@ -582,11 +597,17 @@ public final class CudaBackend implements Backend {
         if (rows == 0) {
             return;
         }
+        y.invalidate();
         CudaContext c = ctx();
         CudaStorage x = as(cs(in), y.dtype);
         if (op == ReduceOp.ARGMAX) {
             c.args().ptr(x.address()).ptr(y.address()).i64(rows).i64(length).i64(inner);
-            c.launch(kernel("argmax", y.dtype), rows);
+            if (rows < 2L * c.multiprocessors && length > 1024) {
+                // few long rows (a vocabulary's logits): a block each, not a single thread
+                c.launch(kernel("argmax_block", y.dtype), (int) rows, 1, 1);
+            } else {
+                c.launch(kernel("argmax", y.dtype), rows);
+            }
         } else {
             reduce(c, op.ordinal(), x, y, rows, length, inner);
         }
@@ -622,6 +643,7 @@ public final class CudaBackend implements Backend {
         if ((long) batch * m * n == 0) {
             return;
         }
+        z.invalidate();
         CudaContext c = ctx();
         if (k == 0) {
             fill(z, 0);
@@ -636,7 +658,7 @@ public final class CudaBackend implements Backend {
                         || (t == DType.BFLOAT16 && c.computeCapability >= 80));
         if (FEW_ROWS && batch == 1 && m >= 2 && m <= FEW && (t == DType.FLOAT16 || t == DType.BFLOAT16)) {
             // a handful of rows: cuBLAS runs these 16-bit products slower than float32 ones
-            few(c, "few_dense", x, y.address(), 0, 0, 0, 0, m, k, n, z);
+            few(c, "few_dense", x, y, y.address(), 0, 0, 0, 0, m, k, n, z);
         } else if (blas) {
             c.cublas.gemm(t, false, false, m, n, k, x.address(), k, (long) m * k, y.address(), n, (long) k * n,
                     z.address(), (long) m * n, batch);
@@ -656,12 +678,18 @@ public final class CudaBackend implements Backend {
             zf.release();
         } else {
             int tiles = 16;
-            for (int done = 0; done < batch; done += 65535) {
-                int part = Math.min(65535, batch - done);
-                c.args().ptr(x.address((long) done * m * k)).ptr(y.address((long) done * k * n))
-                        .ptr(z.address((long) done * m * n)).i32(m).i32(k).i32(n).i64((long) m * k).i64((long) k * n)
-                        .i64((long) m * n);
-                c.launch(kernel("matmul", t), (n + tiles - 1) / tiles, (m + tiles - 1) / tiles, part);
+            int maxRows = 65535 * tiles;
+            for (int row0 = 0; row0 < m; row0 += maxRows) {
+                int partM = Math.min(maxRows, m - row0);
+                for (int done = 0; done < batch; done += 65535) {
+                    int part = Math.min(65535, batch - done);
+                    c.args().ptr(x.address((long) done * m * k + (long) row0 * k))
+                            .ptr(y.address((long) done * k * n))
+                            .ptr(z.address((long) done * m * n + (long) row0 * n))
+                            .i32(partM).i32(k).i32(n).i64((long) m * k).i64((long) k * n)
+                            .i64((long) m * n);
+                    c.launch(kernel("matmul", t), (n + tiles - 1) / tiles, (partM + tiles - 1) / tiles, part);
+                }
             }
         }
         done(x, cs(a));
@@ -675,14 +703,18 @@ public final class CudaBackend implements Backend {
     /** The columns a block of the few-row kernels covers: a thread each. */
     private static final int FEW_COLUMNS = CudaContext.GROUP;
 
+    private static int fewVariant(int m) {
+        return m == 1 ? 1 : m == 2 ? 2 : m <= 4 ? 4 : m <= 8 ? 8 : 16;
+    }
+
     /**
      * {@code out[m, n] = a[m, k] x w[k, n]} for at most {@link #FEW} rows: a thread per column of
      * {@code w}, the {@code k} rows split into pieces until the device is busy, the pieces' float
      * sums then added by {@code few_sum}. {@code w} is dense ({@code few_dense}: its address) or
      * packed ({@code few_packed}: levels, scales, offsets, group, nibbles).
      */
-    private void few(CudaContext c, String kernel, CudaStorage a, long w, long scales, long offsets, int group,
-            int nibbles, int m, int k, int n, CudaStorage out) {
+    private void few(CudaContext c, String kernel, CudaStorage a, Object keepAlive, long w, long scales, long offsets,
+            int group, int nibbles, int m, int k, int n, CudaStorage out) {
         int columnBlocks = (n + FEW_COLUMNS - 1) / FEW_COLUMNS;
         int target = 4 * c.multiprocessors;
         int pieces = Math.max(1, Math.min((k + 127) / 128, target / columnBlocks));
@@ -695,7 +727,10 @@ public final class CudaBackend implements Backend {
             c.ptr(scales).ptr(offsets).i32(group).i32(nibbles);
         }
         c.ptr(partAddress).ptr(out.address()).i32(m).i32(k).i32(n).i32(chunk);
-        c.launch(kernel(kernel, out.dtype), columnBlocks, pieces, 1);
+        c.launch(kernel(kernel + fewVariant(m), out.dtype), columnBlocks, pieces, 1);
+        java.lang.ref.Reference.reachabilityFence(keepAlive);
+        java.lang.ref.Reference.reachabilityFence(a);
+        java.lang.ref.Reference.reachabilityFence(out);
         if (part != null) {
             long mn = (long) m * n;
             c.args().ptr(part.address()).ptr(out.address()).i64(mn).i32(pieces);
@@ -733,7 +768,7 @@ public final class CudaBackend implements Backend {
     }
 
     private CudaStorage uploadBytes(byte[] data) {
-        CudaStorage s = raw(Math.max(1, (data.length + 3) / 4), DType.FLOAT32, null);
+        CudaStorage s = raw(Math.max(1, ((long) data.length + 3) / 4), DType.FLOAT32, null);
         cuda.upload(s.address(), MemorySegment.ofArray(data));
         return s;
     }
@@ -771,20 +806,26 @@ public final class CudaBackend implements Backend {
         }
         Packed p = packed(packed);
         CudaStorage z = cs(out);
+        z.invalidate();
         CudaContext c = ctx();
         c.args().ptr(p.levels().address()).ptr(p.scales().address())
                 .ptr(p.offsets() == null ? 0 : p.offsets().address()).i32(p.group()).i32(p.nibbles())
                 .ptr(z.address()).i32(p.rows()).i32(p.cols());
         c.launch(kernel("unpack_packed", z.dtype), p.size());
+        java.lang.ref.Reference.reachabilityFence(p);
     }
 
     @Override
     public synchronized void matmulPacked(Storage a, PackedStorage b, int m, int k, int n, Storage out) {
+        if (n == 0) {
+            return;
+        }
         if (b instanceof QuantizedRows || m == 0 || k == 0) {
             Backend.super.matmulPacked(a, b, m, k, n, out);
             return;
         }
         CudaStorage z = cs(out);
+        z.invalidate();
         CudaContext c = ctx();
         if (m > FEW) {
             // many rows: unpacked into a temporary for cuBLAS, which is then free for the next
@@ -796,7 +837,7 @@ public final class CudaBackend implements Backend {
         }
         Packed p = packed(b);
         CudaStorage x = as(cs(a), z.dtype);
-        few(c, "few_packed", x, p.levels().address(), p.scales().address(),
+        few(c, "few_packed", x, p, p.levels().address(), p.scales().address(),
                 p.offsets() == null ? 0 : p.offsets().address(), p.group(), p.nibbles(), m, k, n, z);
         done(x, cs(a));
     }
@@ -855,6 +896,8 @@ public final class CudaBackend implements Backend {
         if (rows == 0) {
             return;
         }
+        z.invalidate();
+        l.invalidate();
         CudaContext c = ctx();
         CudaStorage xq = as(cs(q), t);
         CudaStorage xk = as(cs(k), t);
@@ -907,6 +950,7 @@ public final class CudaBackend implements Backend {
         if (rows == 0) {
             return;
         }
+        z.invalidate();
         CudaContext cx = ctx();
         CudaStorage xqc = as(cs(qc), t);
         CudaStorage xqr = as(cs(qr), t);
@@ -944,6 +988,9 @@ public final class CudaBackend implements Backend {
             fill(gv, 0);
             return;
         }
+        gq.invalidate();
+        gk.invalidate();
+        gv.invalidate();
         CudaStorage xq = as(cs(q), t);
         CudaStorage xk = as(cs(k), t);
         CudaStorage xv = as(cs(v), t);
@@ -1030,12 +1077,22 @@ public final class CudaBackend implements Backend {
      */
     @Override
     public java.util.List<Storage> allReduceSum(java.util.List<Backend> group, java.util.List<Storage> storages) {
+        if (group.isEmpty() || group.size() != storages.size()) {
+            return null;
+        }
         java.util.List<CudaBackend> backends = new java.util.ArrayList<>();
         for (Backend b : group) {
             if (!(b instanceof CudaBackend c) || !c.isAvailable()) {
                 return null;
             }
             backends.add(c);
+        }
+        DType type = storages.get(0).dtype();
+        long expectedSize = storages.get(0).size();
+        for (Storage s : storages) {
+            if (s.dtype() != type || s.size() != expectedSize) {
+                return null;
+            }
         }
         Nccl n = nccl();
         if (n == null) {
@@ -1060,7 +1117,6 @@ public final class CudaBackend implements Backend {
             synchronized (CudaBackend.class) {
                 comms = COMMUNICATORS.computeIfAbsent(Arrays.toString(ordinals), k -> n.communicators(ordinals));
             }
-            DType type = storages.get(0).dtype();
             java.util.List<CudaStorage> ins = new java.util.ArrayList<>();
             java.util.List<CudaStorage> outs = new java.util.ArrayList<>();
             for (int i = 0; i < backends.size(); i++) {
@@ -1110,7 +1166,11 @@ public final class CudaBackend implements Backend {
 
     @Override
     public synchronized void rmsNorm(Storage x, Storage weight, long rows, int cols, float eps, Storage out) {
+        if (rows == 0) {
+            return;
+        }
         CudaStorage y = cs(out);
+        y.invalidate();
         CudaContext c = ctx();
         CudaStorage xs = as(cs(x), y.dtype);
         CudaStorage ws = as(cs(weight), y.dtype);
@@ -1120,11 +1180,42 @@ public final class CudaBackend implements Backend {
         done(ws, cs(weight));
     }
 
+    @Override
+    public boolean hasAddRmsNorm(DType type) {
+        return hasRmsNorm(type);
+    }
+
+    @Override
+    public synchronized void addRmsNorm(Storage x, Storage r, Storage weight, long rows, int cols, float eps,
+            Storage sum, Storage out) {
+        CudaStorage y = cs(out);
+        CudaStorage s = cs(sum);
+        if (!hasAddRmsNorm(y.dtype) || s.dtype != y.dtype) {
+            throw new UnsupportedOperationException("fused add and RMSNorm: " + y.dtype);
+        }
+        if (rows == 0) {
+            return;
+        }
+        y.invalidate();
+        s.invalidate();
+        CudaContext c = ctx();
+        CudaStorage xs = as(cs(x), y.dtype);
+        CudaStorage rs = as(cs(r), y.dtype);
+        CudaStorage ws = as(cs(weight), y.dtype);
+        c.args().ptr(xs.address()).ptr(rs.address()).ptr(ws.address()).ptr(s.address()).ptr(y.address()).i64(rows)
+                .i32(cols).f32(eps);
+        c.launch(kernel("add_rms_norm", y.dtype), (int) Math.min(rows, 1 << 20), 1, 1);
+        done(xs, cs(x));
+        done(rs, cs(r));
+        done(ws, cs(weight));
+    }
+
     // ------------------------------------------------------------------ windows and indices
 
     @Override
     public synchronized void im2col(Storage in, ConvGeometry geometry, float padValue, Storage out) {
         CudaStorage z = cs(out);
+        z.invalidate();
         CudaContext c = ctx();
         CudaStorage x = as(cs(in), z.dtype);
         Tables t = tables(geometry);
@@ -1139,6 +1230,7 @@ public final class CudaBackend implements Backend {
     @Override
     public synchronized void col2im(Storage cols, ConvGeometry geometry, Storage out) {
         CudaStorage z = cs(out);
+        z.invalidate();
         CudaContext c = ctx();
         CudaStorage x = as(cs(cols), z.dtype);
         Tables t = tables(geometry);
@@ -1245,6 +1337,7 @@ public final class CudaBackend implements Backend {
     public synchronized void gather(Storage in, long outer, long length, long inner, Storage indices, int count,
             Storage out) {
         CudaStorage z = cs(out);
+        z.invalidate();
         CudaContext c = ctx();
         indices(cs(indices), count, length);
         CudaStorage x = as(cs(in), z.dtype);
@@ -1260,6 +1353,7 @@ public final class CudaBackend implements Backend {
     public synchronized void scatterAdd(Storage src, long outer, int count, long inner, Storage indices, long length,
             Storage out) {
         CudaStorage z = cs(out);
+        z.invalidate();
         CudaContext c = ctx();
         int[] idx = indices(cs(indices), count, length);
         CudaStorage s = as(cs(src), z.dtype);

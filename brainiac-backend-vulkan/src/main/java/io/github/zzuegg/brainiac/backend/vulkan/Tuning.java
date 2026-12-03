@@ -19,15 +19,28 @@ import java.util.Properties;
  */
 final class Tuning {
 
-    /** A tile shape of the cooperative-matrix product: the shader's suffix and its output tile. */
-    record CoopShape(String suffix, int rows, int cols) {
+    /** A tile shape of the cooperative-matrix product: the shader's suffix, tile size, and shared memory use. */
+    record CoopShape(String suffix, int rows, int cols, int bk, int subgroups) {
+        int sharedBytes(boolean packed, boolean directA) {
+            int tileA = directA ? 0 : 2 * rows * (bk + 8);
+            int tileB = 2 * bk * (cols + 8);
+            int scratch = 4 * subgroups * 256;
+            int factors = packed ? 8 * (bk / 16) * cols : 0;
+            return tileA + tileB + scratch + factors;
+        }
     }
 
     /** The compiled shapes (see matmul_coop.comp and the build's variants). */
-    static final List<CoopShape> COOP_SHAPES = List.of(new CoopShape("", 128, 128), new CoopShape("k64", 128, 128),
-            new CoopShape("m64", 64, 128), new CoopShape("n256", 128, 256), new CoopShape("m256", 256, 128),
-            new CoopShape("t44", 128, 128), new CoopShape("v", 128, 128), new CoopShape("t44v", 128, 128),
-            new CoopShape("k64v", 128, 128));
+    static final List<CoopShape> COOP_SHAPES = List.of(
+            new CoopShape("", 128, 128, 32, 8),
+            new CoopShape("k64", 128, 128, 64, 8),
+            new CoopShape("m64", 64, 128, 32, 4),
+            new CoopShape("n256", 128, 256, 32, 8),
+            new CoopShape("m256", 256, 128, 32, 8),
+            new CoopShape("t44", 128, 128, 32, 8),
+            new CoopShape("v", 128, 128, 32, 8),
+            new CoopShape("t44v", 128, 128, 32, 8),
+            new CoopShape("k64v", 128, 128, 64, 8));
 
     /** The values used without a tuning: those measured on an RX 9070 XT. */
     static final Map<String, Long> DEFAULTS = Map.of(

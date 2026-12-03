@@ -12,10 +12,10 @@ final class Axes {
     /** Axes one strided launch handles (the kernels' {@code MAX_AXES}). */
     static final int MAX_AXES = 8;
 
-    final int[] shape;
+    final long[] shape;
     final long[][] strides;
 
-    private Axes(int[] shape, long[][] strides) {
+    private Axes(long[] shape, long[][] strides) {
         this.shape = shape;
         this.strides = strides;
     }
@@ -23,7 +23,7 @@ final class Axes {
     /** Merges axes for the operands' strides, all over {@code shape}. */
     static Axes merge(int[] shape, long[]... in) {
         int ops = in.length;
-        int[] dims = new int[shape.length];
+        long[] dims = new long[shape.length];
         long[][] st = new long[ops][shape.length];
         int r = 0;
         for (int d = 0; d < shape.length; d++) {
@@ -48,7 +48,7 @@ final class Axes {
             }
         }
         if (r == 0) {
-            dims = new int[] {1};
+            dims = new long[] {1};
             for (int o = 0; o < ops; o++) {
                 st[o] = new long[] {1};
             }

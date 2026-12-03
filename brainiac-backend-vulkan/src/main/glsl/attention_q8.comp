@@ -58,8 +58,9 @@ void main() {
     uint kvh = h / (p.heads / p.kvHeads);
     // hasBias 2: no bias, and each head's keys and values are the first tk of sb rows (a cache)
     uint rowsPerHead = p.hasBias == 2u ? p.sb : p.tk;
-    uint kBase = (b * p.kvHeads + kvh) * rowsPerHead * p.dk;
-    uint vBase = (b * p.kvHeads + kvh) * rowsPerHead * p.dv;
+    uint rowBase = (b * p.kvHeads + kvh) * rowsPerHead;
+    uint dkWords = p.dk >> 2;
+    uint dvWords = p.dv >> 2;
     if (tid < p.dk) {
         qs[tid] = float(LOAD(p.q, row * p.dk + tid));
     }
@@ -74,30 +75,32 @@ void main() {
         float s = uintBitsToFloat(0xff800000u);
         if (j < last) {
             float dot = 0;
-            uint kr = kBase + j * p.dk;
+            uint kw = (rowBase + j) * dkWords;
             for (uint d = 0; d < p.dk; d += 4) {
-                int w = int(p.k.v[(kr + d) >> 2]);
+                int w = int(p.k.v[kw + (d >> 2)]);
                 dot = fma(qs[d], float(bitfieldExtract(w, 0, 8)), dot);
                 dot = fma(qs[d + 1], float(bitfieldExtract(w, 8, 8)), dot);
                 dot = fma(qs[d + 2], float(bitfieldExtract(w, 16, 8)), dot);
                 dot = fma(qs[d + 3], float(bitfieldExtract(w, 24, 8)), dot);
             }
-            s = dot * p.ks.v[kr / p.dk] * p.scale;
+            s = dot * p.ks.v[rowBase + j] * p.scale;
             if (p.hasBias == 1u) {
                 s += float(LOAD(p.bias, b * p.sb + h * p.sh + i * p.si + j * p.sj));
             }
         }
         float mNew = max(m, reduceMax(s, tid));
         float w = j < last && !isinf(s) ? exp(s - mNew) : 0.0;   // as attention.comp
-        weights[tid] = j < last ? w * p.vs.v[vBase / p.dv + j] : 0.0;
+        weights[tid] = j < last ? w * p.vs.v[rowBase + j] : 0.0;
         float alpha = m == mNew ? 1.0 : exp(m - mNew);
         l = l * alpha + reduceSum(w, tid);   // its barriers also publish weights (scaled by the values')
         if (tid < p.dv) {
             float acc = o * alpha;
             uint n = min(uint(GROUP), last - c);
-            uint vr = vBase + c * p.dv + tid;
+            uint vw = (rowBase + c) * dvWords + (tid >> 2);
+            int shift = int((tid & 3u) << 3);
             for (uint jj = 0; jj < n; jj++) {
-                acc = fma(weights[jj], float(packed_byte(p.v, vr + jj * p.dv)), acc);
+                int byteVal = bitfieldExtract(int(p.v.v[vw + jj * dvWords]), shift, 8);
+                acc = fma(weights[jj], float(byteVal), acc);
             }
             o = acc;
         }
