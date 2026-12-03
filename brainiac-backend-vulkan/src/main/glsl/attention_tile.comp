@@ -1,22 +1,19 @@
 #version 460
 #extension GL_GOOGLE_include_directive : require
 #include "common.glsl"
-#ifdef Q8
+#if defined(Q8) || defined(Q4)
 #include "packed.glsl"
 #endif
-// Fused scaled dot-product attention without a bias (Backend.attention, and with Q8
+// Fused scaled dot-product attention without a bias (Backend.attention, and with Q8 / Q4
 // Backend.attentionQuantized), forward only, tiled for long caches. A work group takes ROWS
 // query rows that share a key head (the heads of a group, position by position: generating,
 // all of a key head's queries at once) and walks their keys KEYS at a time, staging each
-// block of keys and then of values in shared memory once for all its rows: the keys are read
-// in whole rows, side by side, and each is read once per ROWS queries rather than once per
-// query. Invocation (key, rows) scores four rows against one key, a slice of DC components at
-// a time; invocation d keeps output component d of every row, rescaled online as the running
-// maxima grow (as flash attention does). Computed in float32 whatever the format.
-// With parts > 1 (flash decoding), the keys of a tile are shared out in pieces of `chunk`
-// among work groups, which write their unnormalized output, maximum and sum to `part`; the
-// last piece of a tile to finish (a counter per tile) joins them and resets the counter.
-// Heads of up to GROUP components; with Q8, multiples of 4.
+// block of keys and then of values in shared memory once for all its rows. Computed in
+// float32 using base-2 exponentials (exp2), skipping accumulator rescaling when a row's
+// running maximum does not grow, and skipping entire 64-key blocks whose exact dot-product
+// upper bound (from per-block min/max key bounds) lies more than pruneMargin below every
+// active row's running maximum.
+// Heads of up to GROUP components; with Q8, multiples of 4; with Q4, multiples of 8.
 #define ROWS 16
 #define KEYS 64
 #define DC 64
@@ -25,48 +22,79 @@ layout(local_size_x = GROUP) in;
 layout(buffer_reference, std430, buffer_reference_align = 4) coherent buffer Parts { float v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 4) coherent buffer Counters { uint v[]; };
 layout(push_constant) uniform P {
-#ifdef Q8
+#if defined(Q8) || defined(Q4)
     In q; InWords k; InFloats ks; InWords v; InFloats vs; Buf z; Buf lse;
 #else
     In q; In k; In v; Buf z; Buf lse;
 #endif
-    Parts part; Counters counters;
-    uint heads; uint kvHeads; uint tq; uint tk; uint dk; uint dv; float scale; uint causal;
+    Parts part; Counters counters; InFloats bounds;
+    uint headsKv; uint tq; uint tk; uint dkDvCausal; float scale; float pruneMargin;
     uint rowsPerHead; uint tiles; uint parts; uint chunk; uint groups;
 } p;
 shared float qs[ROWS * GROUP];
 shared float kv[KEYS * (DC + 1) > VK * GROUP ? KEYS * (DC + 1) : VK * GROUP];
 shared float ss[KEYS * ROWS];   // [key][row]: a key's weights side by side
+shared float red[GROUP];        // 16 rows x 16 lanes for conflict-free softmax & bound reductions
+#if defined(Q8) || defined(Q4)
+shared float qScales[KEYS];     // staged per-key / per-value quantization scales
+#endif
 shared float mRow[ROWS];
 shared float lRow[ROWS];
 shared float aRow[ROWS];
 shared int seenRow[ROWS];
 shared bool lastPiece;
+shared bool skipBlock;
+
+#ifdef Q4
+// Decodes four signed 4-bit nibbles at bit offset h (0 or 4) of each byte in w using IEEE-754
+// float16 magic-constant bit packing (0x6400 == 1024.0; u in [0,15] -> 1024+u - 1032 == signed [-8,7]).
+vec4 q4Magic(uint w, uint h) {
+    uint u = (w >> h) ^ 0x08080808u;
+    uint lo = ((u & 0x0000000Fu) | ((u & 0x00000F00u) << 8)) | 0x64006400u;
+    uint hi = (((u >> 16) & 0x0000000Fu) | (((u >> 16) & 0x00000F00u) << 8)) | 0x64006400u;
+    return vec4(unpackHalf2x16(lo), unpackHalf2x16(hi)) - vec4(1032.0);
+}
+#endif
 
 void main() {
     uint id = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
     if (id >= p.groups) return;   // whole work groups: barriers stay uniform
+    uint heads = p.headsKv & 0xFFFFu;
+    uint kvHeads = p.headsKv >> 16;
+    uint dk = p.dkDvCausal & 0x7FFFu;
+    uint dv = (p.dkDvCausal >> 15) & 0x7FFFu;
+    uint causal = p.dkDvCausal >> 30;
+
     uint piece = id % p.parts;
     uint tile = (id / p.parts) % p.tiles;
     uint bh = id / (p.parts * p.tiles);   // batch * kvHeads + key head
     uint tid = gl_LocalInvocationID.x;
-    uint group = p.heads / p.kvHeads;
-    uint b = bh / p.kvHeads;
-    uint kvh = bh % p.kvHeads;
+    uint group = heads / kvHeads;
+    uint b = bh / kvHeads;
+    uint kvh = bh % kvHeads;
     uint count = group * p.tq;   // the key head's query rows, position by position
     uint f0 = tile * ROWS;
-    uint kBase = bh * p.rowsPerHead * p.dk;
-    uint vBase = bh * p.rowsPerHead * p.dv;
+    uint activeRows = min(uint(ROWS), count - f0);
+#if defined(Q8) || defined(Q4)
+    uint rowBase = bh * p.rowsPerHead;
+#else
+    uint kBase = bh * p.rowsPerHead * dk;
+    uint vBase = bh * p.rowsPerHead * dv;
+#endif
 
-    // the tile's queries, scaled; rows past the end are zero and see no keys
-    for (uint e = tid; e < ROWS * p.dk; e += GROUP) {
-        uint r = e / p.dk;
-        uint d = e % p.dk;
+    const float LOG2E = 1.4426950408889634;
+    const float LN2 = 0.6931471805599453;
+    float qScale = p.scale * LOG2E;
+
+    // the tile's queries, scaled into base-2 log units; rows past the end are zero and see no keys
+    for (uint e = tid; e < ROWS * dk; e += GROUP) {
+        uint r = e / dk;
+        uint d = e % dk;
         uint f = f0 + r;
         float x = 0;
         if (f < count) {
             uint h = kvh * group + f % group;
-            x = float(LOAD(p.q, ((b * p.heads + h) * p.tq + f / group) * p.dk + d)) * p.scale;
+            x = float(LOAD(p.q, ((b * heads + h) * p.tq + f / group) * dk + d)) * qScale;
         }
         qs[r * GROUP + d] = x;
     }
@@ -75,7 +103,7 @@ void main() {
         int seen = 0;
         if (f < count) {
             uint i = f / group;
-            seen = p.causal != 0 ? clamp(int(i + p.tk) - int(p.tq) + 1, 0, int(p.tk)) : int(p.tk);
+            seen = causal != 0 ? clamp(int(i + p.tk) - int(p.tq) + 1, 0, int(p.tk)) : int(p.tk);
         }
         seenRow[tid] = seen;
         mRow[tid] = uintBitsToFloat(0xff800000u);
@@ -84,7 +112,7 @@ void main() {
     barrier();
     // the most keys a row of the tile sees: its last row's
     uint last = 0;
-    for (uint r = 0; r < ROWS; r++) {
+    for (uint r = 0; r < activeRows; r++) {
         last = max(last, uint(seenRow[r]));
     }
     uint first = min(piece * p.chunk, last);
@@ -92,23 +120,104 @@ void main() {
 
     uint key = tid % KEYS;
     uint rg = tid / KEYS;   // rows rg, rg + 4, rg + 8, rg + 12
+    uint rRed = tid & 15u;
+    uint lane = tid >> 4;
     float o[ROWS];
     for (uint r = 0; r < ROWS; r++) {
         o[r] = 0;
     }
     for (uint c = first; c < last; c += KEYS) {
-        // scores of four rows against one key, DC components at a time
+        // Exact upper-bound block-sparse pruning: skip loading the entire 64-key K and V tile
+        // when max_{j in block} (q . k_j) <= sum_d max(q_d * min_k, q_d * max_k) < mRow - margin
+        if (p.pruneMargin > 0.0 && c > first) {
+            uint totalBlocks = (p.rowsPerHead + uint(KEYS) - 1u) / uint(KEYS);
+            uint blk = c / uint(KEYS);
+            uint bOff = (bh * totalBlocks + blk) * 2u * dk;
+            if (tid < dk) {
+                kv[tid] = p.bounds.v[bOff + tid];
+                kv[GROUP + tid] = p.bounds.v[bOff + dk + tid];
+            }
+            barrier();
+            if (rRed < activeRows) {
+                float ub = 0.0;
+                for (uint d = lane; d < dk; d += 16u) {
+                    float qv = qs[rRed * GROUP + d];
+                    ub += max(qv * kv[d], qv * kv[GROUP + d]);
+                }
+                red[lane * ROWS + rRed] = ub;
+            }
+            barrier();
+            if (tid == 0) {
+                bool canSkip = true;
+                for (uint r = 0; r < activeRows; r++) {
+                    if (int(c) >= seenRow[r]) {
+                        continue;
+                    }
+                    float mr = mRow[r];
+                    if (isinf(mr)) {
+                        canSkip = false;
+                        break;
+                    }
+                    float ub = 0.0;
+                    for (uint u = 0; u < 16u; u++) {
+                        ub += red[u * ROWS + r];
+                    }
+                    if (ub >= mr - p.pruneMargin) {
+                        canSkip = false;
+                        break;
+                    }
+                }
+                skipBlock = canSkip;
+            }
+            barrier();
+            if (skipBlock) {
+                continue;
+            }
+        }
+#if defined(Q8) || defined(Q4)
+        if (tid < KEYS) {
+            uint j = c + tid;
+            qScales[tid] = j < last ? p.ks.v[rowBase + j] : 0.0;
+        }
+        barrier();
+#endif
+        // scores of up to four rows against one key, DC components at a time
         float s0 = 0, s1 = 0, s2 = 0, s3 = 0;
-        for (uint d0 = 0; d0 < p.dk; d0 += DC) {
-#ifdef Q8
-            // KEYS keys of DC levels: DC / 4 words each, scaled by the key's scale
+        for (uint d0 = 0; d0 < dk; d0 += DC) {
+#ifdef Q4
+            // KEYS keys of DC 4-bit levels: DC / 8 words each, scaled by the staged key scale
+            for (uint e = tid; e < KEYS * DC / 8; e += GROUP) {
+                uint kk = e / (DC / 8);
+                uint w8 = (e % (DC / 8)) * 8;
+                uint j = c + kk;
+                uint dst = kk * (DC + 1) + w8;
+                if (j < last && d0 + w8 < dk) {
+                    uint w = p.k.v[(rowBase + j) * (dk >> 3) + ((d0 + w8) >> 3)];
+                    float sc = qScales[kk];
+                    vec4 ev = q4Magic(w, 0u) * sc;
+                    vec4 od = q4Magic(w, 4u) * sc;
+                    kv[dst] = ev.x;
+                    kv[dst + 1] = od.x;
+                    kv[dst + 2] = ev.y;
+                    kv[dst + 3] = od.y;
+                    kv[dst + 4] = ev.z;
+                    kv[dst + 5] = od.z;
+                    kv[dst + 6] = ev.w;
+                    kv[dst + 7] = od.w;
+                } else {
+                    kv[dst] = 0.0; kv[dst + 1] = 0.0; kv[dst + 2] = 0.0; kv[dst + 3] = 0.0;
+                    kv[dst + 4] = 0.0; kv[dst + 5] = 0.0; kv[dst + 6] = 0.0; kv[dst + 7] = 0.0;
+                }
+            }
+#elif defined(Q8)
+            // KEYS keys of DC levels: DC / 4 words each, scaled by the staged key scale
             for (uint e = tid; e < KEYS * DC / 4; e += GROUP) {
                 uint kk = e / (DC / 4);
                 uint w4 = (e % (DC / 4)) * 4;
                 uint j = c + kk;
-                if (j < last && d0 + w4 < p.dk) {
-                    int w = int(p.k.v[(kBase + j * p.dk + d0 + w4) >> 2]);
-                    float sc = p.ks.v[kBase / p.dk + j];
+                if (j < last && d0 + w4 < dk) {
+                    int w = int(p.k.v[(rowBase + j) * (dk >> 2) + ((d0 + w4) >> 2)]);
+                    float sc = qScales[kk];
                     kv[kk * (DC + 1) + w4] = float(bitfieldExtract(w, 0, 8)) * sc;
                     kv[kk * (DC + 1) + w4 + 1] = float(bitfieldExtract(w, 8, 8)) * sc;
                     kv[kk * (DC + 1) + w4 + 2] = float(bitfieldExtract(w, 16, 8)) * sc;
@@ -125,83 +234,146 @@ void main() {
                 uint kk = e / DC;
                 uint d = e % DC;
                 uint j = c + kk;
-                kv[kk * (DC + 1) + d] = j < last && d0 + d < p.dk ? float(LOAD(p.k, kBase + j * p.dk + d0 + d)) : 0.0;
+                kv[kk * (DC + 1) + d] = j < last && d0 + d < dk ? float(LOAD(p.k, kBase + j * dk + d0 + d)) : 0.0;
             }
 #endif
             barrier();
-            uint n = min(uint(DC), p.dk - d0);
-            for (uint d = 0; d < n; d++) {
-                float x = kv[key * (DC + 1) + d];
-                s0 = fma(qs[rg * GROUP + d0 + d], x, s0);
-                s1 = fma(qs[(rg + 4) * GROUP + d0 + d], x, s1);
-                s2 = fma(qs[(rg + 8) * GROUP + d0 + d], x, s2);
-                s3 = fma(qs[(rg + 12) * GROUP + d0 + d], x, s3);
+            uint n = min(uint(DC), dk - d0);
+            if (activeRows <= 4u) {
+                for (uint d = 0; d < n; d++) {
+                    float x = kv[key * (DC + 1) + d];
+                    s0 = fma(qs[rg * GROUP + d0 + d], x, s0);
+                }
+            } else if (activeRows <= 8u) {
+                for (uint d = 0; d < n; d++) {
+                    float x = kv[key * (DC + 1) + d];
+                    s0 = fma(qs[rg * GROUP + d0 + d], x, s0);
+                    s1 = fma(qs[(rg + 4) * GROUP + d0 + d], x, s1);
+                }
+            } else {
+                for (uint d = 0; d < n; d++) {
+                    float x = kv[key * (DC + 1) + d];
+                    s0 = fma(qs[rg * GROUP + d0 + d], x, s0);
+                    s1 = fma(qs[(rg + 4) * GROUP + d0 + d], x, s1);
+                    s2 = fma(qs[(rg + 8) * GROUP + d0 + d], x, s2);
+                    s3 = fma(qs[(rg + 12) * GROUP + d0 + d], x, s3);
+                }
             }
             barrier();   // kv is restaged
         }
         uint j = c + key;
         float ninf = uintBitsToFloat(0xff800000u);
         ss[(key) * ROWS + rg] = j < uint(seenRow[rg]) ? s0 : ninf;
-        ss[(key) * ROWS + (rg + 4)] = j < uint(seenRow[rg + 4]) ? s1 : ninf;
-        ss[(key) * ROWS + (rg + 8)] = j < uint(seenRow[rg + 8]) ? s2 : ninf;
-        ss[(key) * ROWS + (rg + 12)] = j < uint(seenRow[rg + 12]) ? s3 : ninf;
+        if (activeRows > 4u) {
+            ss[(key) * ROWS + (rg + 4)] = j < uint(seenRow[rg + 4]) ? s1 : ninf;
+        }
+        if (activeRows > 8u) {
+            ss[(key) * ROWS + (rg + 8)] = j < uint(seenRow[rg + 8]) ? s2 : ninf;
+            ss[(key) * ROWS + (rg + 12)] = j < uint(seenRow[rg + 12]) ? s3 : ninf;
+        }
         barrier();
-        // each row's new maximum, and how far its sums so far shrink
-        if (tid < ROWS) {
-            float mx = mRow[tid];
-            for (uint jj = 0; jj < KEYS; jj++) {
-                mx = max(mx, ss[(jj) * ROWS + tid]);
-            }
+        // each row's new maximum, and how far its sums so far shrink (16 lanes/row, conflict-free)
+        if (rRed < activeRows) {
+            float mx = max(max(ss[lane * ROWS + rRed], ss[(lane + 16u) * ROWS + rRed]),
+                           max(ss[(lane + 32u) * ROWS + rRed], ss[(lane + 48u) * ROWS + rRed]));
+            red[lane * ROWS + rRed] = mx;
+        }
+        barrier();
+        if (tid < activeRows) {
             float m = mRow[tid];
-            aRow[tid] = m == mx ? 1.0 : exp(m - mx);
+            float mx = m;
+            for (uint u = 0; u < 16u; u++) {
+                mx = max(mx, red[u * ROWS + tid]);
+            }
+            aRow[tid] = m == mx ? 1.0 : exp2(m - mx);
             mRow[tid] = mx;
         }
         barrier();
-        // weights; a row masked to -inf throughout adds nothing (exp(-inf - -inf) would be NaN)
-        for (uint r = rg; r < ROWS; r += 4) {
+        // weights; a row masked to -inf throughout adds nothing (exp2(-inf - -inf) would be NaN)
+        for (uint r = rg; r < activeRows; r += 4) {
             float s = ss[(key) * ROWS + r];
-            ss[(key) * ROWS + r] = isinf(s) ? 0.0 : exp(s - mRow[r]);
+            ss[(key) * ROWS + r] = isinf(s) ? 0.0 : exp2(s - mRow[r]);
+        }
+#if defined(Q8) || defined(Q4)
+        if (tid < KEYS) {
+            uint jv = c + tid;
+            qScales[tid] = jv < last ? p.vs.v[rowBase + jv] : 0.0;
+        }
+#endif
+        barrier();
+        if (rRed < activeRows) {
+            float sum = ss[lane * ROWS + rRed] + ss[(lane + 16u) * ROWS + rRed]
+                      + ss[(lane + 32u) * ROWS + rRed] + ss[(lane + 48u) * ROWS + rRed];
+            red[lane * ROWS + rRed] = sum;
         }
         barrier();
-        if (tid < ROWS) {
+        if (tid < activeRows) {
             float sum = 0;
-            for (uint jj = 0; jj < KEYS; jj++) {
-                sum += ss[(jj) * ROWS + tid];
+            for (uint u = 0; u < 16u; u++) {
+                sum += red[u * ROWS + tid];
             }
-            lRow[tid] = lRow[tid] * aRow[tid] + sum;
+            float a = aRow[tid];
+            lRow[tid] = (a == 1.0 ? lRow[tid] : lRow[tid] * a) + sum;
         }
-        for (uint r = 0; r < ROWS; r++) {
-            o[r] *= aRow[r];
+        for (uint r = 0; r < activeRows; r++) {
+            float a = aRow[r];
+            if (a != 1.0) {
+                o[r] *= a;
+            }
         }
         // the block's values, VK keys at a time
         uint n = min(uint(KEYS), last - c);
         for (uint v0 = 0; v0 < n; v0 += VK) {
-#ifdef Q8
-            for (uint e = tid; e < VK * p.dv / 4; e += GROUP) {
-                uint kk = e / (p.dv / 4);
-                uint w4 = (e % (p.dv / 4)) * 4;
-                uint j = c + v0 + kk;
-                float sc = j < last ? p.vs.v[vBase / p.dv + j] : 0.0;
-                int w = j < last ? int(p.v.v[(vBase + j * p.dv + w4) >> 2]) : 0;
+#ifdef Q4
+            for (uint e = tid; e < VK * dv / 8; e += GROUP) {
+                uint kk = e / (dv / 8);
+                uint w8 = (e % (dv / 8)) * 8;
+                uint jv = c + v0 + kk;
+                uint dst = kk * GROUP + w8;
+                if (jv < last) {
+                    uint w = p.v.v[(rowBase + jv) * (dv >> 3) + (w8 >> 3)];
+                    float sc = qScales[v0 + kk];
+                    vec4 ev = q4Magic(w, 0u) * sc;
+                    vec4 od = q4Magic(w, 4u) * sc;
+                    kv[dst] = ev.x;
+                    kv[dst + 1] = od.x;
+                    kv[dst + 2] = ev.y;
+                    kv[dst + 3] = od.y;
+                    kv[dst + 4] = ev.z;
+                    kv[dst + 5] = od.z;
+                    kv[dst + 6] = ev.w;
+                    kv[dst + 7] = od.w;
+                } else {
+                    kv[dst] = 0.0; kv[dst + 1] = 0.0; kv[dst + 2] = 0.0; kv[dst + 3] = 0.0;
+                    kv[dst + 4] = 0.0; kv[dst + 5] = 0.0; kv[dst + 6] = 0.0; kv[dst + 7] = 0.0;
+                }
+            }
+#elif defined(Q8)
+            for (uint e = tid; e < VK * dv / 4; e += GROUP) {
+                uint kk = e / (dv / 4);
+                uint w4 = (e % (dv / 4)) * 4;
+                uint jv = c + v0 + kk;
+                float sc = qScales[v0 + kk];
+                int w = jv < last ? int(p.v.v[(rowBase + jv) * (dv >> 2) + (w4 >> 2)]) : 0;
                 kv[kk * GROUP + w4] = float(bitfieldExtract(w, 0, 8)) * sc;
                 kv[kk * GROUP + w4 + 1] = float(bitfieldExtract(w, 8, 8)) * sc;
                 kv[kk * GROUP + w4 + 2] = float(bitfieldExtract(w, 16, 8)) * sc;
                 kv[kk * GROUP + w4 + 3] = float(bitfieldExtract(w, 24, 8)) * sc;
             }
 #else
-            for (uint e = tid; e < VK * p.dv; e += GROUP) {
-                uint kk = e / p.dv;
-                uint d = e % p.dv;
-                uint j = c + v0 + kk;
-                kv[kk * GROUP + d] = j < last ? float(LOAD(p.v, vBase + j * p.dv + d)) : 0.0;
+            for (uint e = tid; e < VK * dv; e += GROUP) {
+                uint kk = e / dv;
+                uint d = e % dv;
+                uint jv = c + v0 + kk;
+                kv[kk * GROUP + d] = jv < last ? float(LOAD(p.v, vBase + jv * dv + d)) : 0.0;
             }
 #endif
             barrier();
-            if (tid < p.dv) {
+            if (tid < dv) {
                 uint m = min(uint(VK), n - v0);
                 for (uint jj = 0; jj < m; jj++) {
                     float x = kv[jj * GROUP + tid];
-                    for (uint r = 0; r < ROWS; r++) {
+                    for (uint r = 0; r < activeRows; r++) {
                         o[r] = fma(ss[(v0 + jj) * ROWS + r], x, o[r]);
                     }
                 }
@@ -211,16 +383,16 @@ void main() {
     }
 
     if (p.parts > 1) {
-        uint stride = p.dv + 2;
+        uint stride = dv + 2;
         uint base = id * ROWS * stride;   // this piece's rows
-        if (tid < p.dv) {
-            for (uint r = 0; r < ROWS; r++) {
+        if (tid < dv) {
+            for (uint r = 0; r < activeRows; r++) {
                 p.part.v[base + r * stride + tid] = o[r];
             }
         }
-        if (tid < ROWS) {
-            p.part.v[base + tid * stride + p.dv] = mRow[tid];
-            p.part.v[base + tid * stride + p.dv + 1] = lRow[tid];
+        if (tid < activeRows) {
+            p.part.v[base + tid * stride + dv] = mRow[tid];
+            p.part.v[base + tid * stride + dv + 1] = lRow[tid];
         }
         memoryBarrierBuffer();
         barrier();
@@ -235,19 +407,19 @@ void main() {
         }
         memoryBarrierBuffer();
         uint first0 = t * p.parts * ROWS * stride;
-        for (uint r = 0; r < ROWS; r++) {
+        for (uint r = 0; r < activeRows; r++) {
             float mx = uintBitsToFloat(0xff800000u);
             for (uint u = 0; u < p.parts; u++) {
-                mx = max(mx, p.part.v[first0 + (u * ROWS + r) * stride + p.dv]);
+                mx = max(mx, p.part.v[first0 + (u * ROWS + r) * stride + dv]);
             }
             float lt = 0;
             float ot = 0;
             for (uint u = 0; u < p.parts; u++) {
                 uint at = first0 + (u * ROWS + r) * stride;
-                float mi = p.part.v[at + p.dv];
-                float w = isinf(mi) && mi < 0 ? 0.0 : exp(mi - mx);
-                lt += p.part.v[at + p.dv + 1] * w;
-                if (tid < p.dv) {
+                float mi = p.part.v[at + dv];
+                float w = isinf(mi) && mi < 0 ? 0.0 : exp2(mi - mx);
+                lt += p.part.v[at + dv + 1] * w;
+                if (tid < dv) {
                     ot += p.part.v[at + tid] * w;
                 }
             }
@@ -262,18 +434,15 @@ void main() {
             p.counters.v[t] = 0u;   // ready for the next attention
         }
     }
-    for (uint r = 0; r < ROWS; r++) {
+    for (uint r = 0; r < activeRows; r++) {
         uint f = f0 + r;
-        if (f >= count) {
-            break;
-        }
-        uint row = (b * p.heads + kvh * group + f % group) * p.tq + f / group;
+        uint row = (b * heads + kvh * group + f % group) * p.tq + f / group;
         float l = lRow[r];
-        if (tid < p.dv) {
-            STORE(p.z, row * p.dv + tid, ACC(l > 0 ? o[r] / l : 0.0));
+        if (tid < dv) {
+            STORE(p.z, row * dv + tid, ACC(l > 0 ? o[r] / l : 0.0));
         }
         if (tid == 0) {
-            STORE(p.lse, row, ACC(l > 0 ? mRow[r] + log(l) : uintBitsToFloat(0xff800000u)));
+            STORE(p.lse, row, ACC(l > 0 ? mRow[r] * LN2 + log(l) : uintBitsToFloat(0xff800000u)));
         }
     }
 }

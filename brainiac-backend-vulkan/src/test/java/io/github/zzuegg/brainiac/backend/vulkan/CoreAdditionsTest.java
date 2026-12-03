@@ -155,4 +155,194 @@ class CoreAdditionsTest {
             return a.grad();
         }, 1e-4f);
     }
+
+    @Test
+    void gpuRegressionsSoftsignF64AddRmsNormAndSinkAttention() {
+        // FLOAT64 SOFTSIGN requires activation_f64_15.spv (16 variants, not 15)
+        Tensor x64 = Tensor.of(Shape.of(4), new double[] {-2.5, -0.5, 0.5, 3.0}, DType.FLOAT64, CPU);
+        double[] wantSoftsign = x64.activation(io.github.zzuegg.brainiac.tensor.spi.ActivationOp.SOFTSIGN, 0)
+                .toDoubleArray();
+        double[] gotSoftsign = x64.to(gpu).activation(io.github.zzuegg.brainiac.tensor.spi.ActivationOp.SOFTSIGN, 0)
+                .toDoubleArray();
+        assertArrayEquals(wantSoftsign, gotSoftsign, 1e-12);
+
+        // Multi-write addRmsNorm followed immediately by GPU reads of BOTH outputs (tests hazard tracking)
+        same(d -> {
+            Tensor a = random(d, 60, 4, 32);
+            Tensor b = random(d, 61, 4, 32);
+            Tensor w = random(d, 62, 32);
+            if (a.hasRmsNorm()) {
+                Tensor[] both = a.addRmsNorm(b, w, 1e-5f);
+                return both[0].mul(0.5f).add(both[1]);
+            }
+            Tensor sum = a.add(b);
+            Tensor norm = sum.div(sum.square().mean(-1, true).add(1e-5f).sqrt()).mul(w);
+            return sum.mul(0.5f).add(norm);
+        }, 1e-4f);
+
+        // Fused inference sinkAttention on Vulkan matches CPU reference (with and without bias, GQA)
+        same(d -> {
+            Tensor q = random(d, 70, 2, 4, 7, 16);
+            Tensor k = random(d, 71, 2, 2, 9, 16);
+            Tensor v = random(d, 72, 2, 2, 9, 16);
+            Tensor sinks = random(d, 73, 4);
+            Tensor mask = io.github.zzuegg.brainiac.nn.Functional.causalMask(7, 9, d);
+            return io.github.zzuegg.brainiac.nn.Functional.sinkAttention(
+                    Var.of(q), Var.of(k), Var.of(v), mask, 0.25f, Var.of(sinks)).value();
+        }, 1e-4f);
+        same(d -> {
+            Tensor q = random(d, 74, 1, 4, 5, 16);
+            Tensor k = random(d, 75, 1, 2, 5, 16);
+            Tensor v = random(d, 76, 1, 2, 5, 16);
+            Tensor sinks = random(d, 77, 4);
+            return io.github.zzuegg.brainiac.nn.Functional.sinkAttention(
+                    Var.of(q), Var.of(k), Var.of(v), null, 0.25f, Var.of(sinks)).value();
+        }, 1e-4f);
+
+        // Zero-dimension guards do not divide by zero on VulkanBackend
+        VulkanBackend vk = VulkanBackend.loaded().orElseThrow();
+        VkStorage buf = (VkStorage) vk.allocate(16, DType.FLOAT32);
+        VkStorage w = (VkStorage) vk.upload(new double[16], DType.FLOAT32);
+        vk.rmsNorm(buf, w, 0, 16, 1e-5f, buf);
+        vk.addRmsNorm(buf, buf, w, 0, 16, 1e-5f, buf, buf);
+        // Host cache on an uploaded index storage is invalidated after GPU write
+        VkStorage idx = (VkStorage) vk.upload(new double[] {0, 1}, DType.FLOAT32);
+        VkStorage delta = (VkStorage) vk.upload(new double[] {1, 1}, DType.FLOAT32);
+        vk.binary(io.github.zzuegg.brainiac.tensor.spi.BinaryOp.ADD, idx, new long[] {1}, delta, new long[] {1},
+                new int[] {2}, idx);
+        assertArrayEquals(new float[] {1, 2}, vk.download(idx), 1e-6f);
+        assertEquals(null, idx.host);
+        buf.release();
+        w.release();
+        idx.release();
+        delta.release();
+    }
+
+    @Test
+    void tiledAndSplitLatentAttentionMatchCpu() {
+        // Exercise attention_tile.comp activeRows branches (<=4, <=8, >8) and Q8 scale staging
+        for (int group : new int[] {4, 7, 8, 16}) {
+            int heads = group * 2;
+            int kvHeads = 2;
+            float scale = 1f / (float) Math.sqrt(64);
+            // Single-token decode (count == group) with long key cache -> flash decoding + activeRows
+            same(d -> Tensor.attention(random(d, 80 + group, 1, heads, 1, 64),
+                    random(d, 90 + group, 1, kvHeads, 300, 64),
+                    random(d, 100 + group, 1, kvHeads, 300, 64), scale, true)[0], 1e-3f);
+            // Causal prefill crossing multiple 16-row tiles
+            same(d -> Tensor.attention(random(d, 110 + group, 1, heads, 9, 64),
+                    random(d, 120 + group, 1, kvHeads, 140, 64),
+                    random(d, 130 + group, 1, kvHeads, 140, 64), scale, true)[0], 1e-3f);
+        }
+        // Exercise Q8 quantized tiled attention (attention_tile_q8) with activeRows <= 4 and > 8
+        for (int heads : new int[] {4, 12}) {
+            float scale = 1f / (float) Math.sqrt(64);
+            Tensor qCpu = random(CPU, 150 + heads, 1, heads, 1, 64);
+            Tensor kCpu = random(CPU, 160 + heads, 1, 1, 200, 64);
+            Tensor vCpu = random(CPU, 170 + heads, 1, 1, 200, 64);
+            Tensor kqGpu = Tensor.quantizedRows(Shape.of(1, 1, 256, 64), DType.FLOAT32, gpu);
+            Tensor vqGpu = Tensor.quantizedRows(Shape.of(1, 1, 256, 64), DType.FLOAT32, gpu);
+            kqGpu.write(2, 0, kCpu.to(gpu));
+            vqGpu.write(2, 0, vCpu.to(gpu));
+            Tensor want = Tensor.attention(qCpu, kCpu, vCpu, scale, true)[0];
+            Tensor got = Tensor.attention(qCpu.to(gpu), kqGpu, vqGpu, scale, true, 200)[0];
+            float[] w = want.toArray();
+            float[] g = got.to(CPU).toArray();
+            for (int i = 0; i < w.length; i++) {
+                assertEquals(w[i], g[i], 0.05f * Math.max(1, Math.abs(w[i])), "q8[" + i + "]");
+            }
+        }
+        // Exercise latent_attention_split (dc = 288 > GROUP=256 so both o0 and o1 are combined across parts)
+        int tk = 1024;
+        float scale = 1f / (float) Math.sqrt(288 + 64);
+        same(d -> Tensor.latentAttention(random(d, 201, 1, 4, 1, 288), random(d, 202, 1, 4, 1, 64),
+                random(d, 203, 1, 1, tk, 288), random(d, 204, 1, 1, tk, 64),
+                Tensor.zeros(Shape.of(1, 1, 1, tk), DType.FLOAT32, d), scale), 1e-3f);
+    }
+
+    @Test
+    void q4AttentionBlockPruningAndMagicPackedMatmul() {
+        // 1. 4-bit quantized rows (quantize_rows_q4, unpack_rows_q4, attention_tile_q4)
+        for (int heads : new int[] {4, 12}) {
+            float scale = 1f / (float) Math.sqrt(64);
+            Tensor qCpu = random(CPU, 210 + heads, 1, heads, 1, 64);
+            Tensor kCpu = random(CPU, 220 + heads, 1, 1, 192, 64);
+            Tensor vCpu = random(CPU, 230 + heads, 1, 1, 192, 64);
+            Tensor kqGpu = Tensor.quantizedRows(Shape.of(1, 1, 256, 64), DType.FLOAT32, gpu, 4);
+            Tensor vqGpu = Tensor.quantizedRows(Shape.of(1, 1, 256, 64), DType.FLOAT32, gpu, 4);
+            kqGpu.write(2, 0, kCpu.to(gpu));
+            vqGpu.write(2, 0, vCpu.to(gpu));
+            // Verify Q4 unpack on GPU matches CPU QuantizedRows(bits=4)
+            Tensor kqCpu = Tensor.quantizedRows(Shape.of(1, 1, 256, 64), DType.FLOAT32, CPU, 4);
+            kqCpu.write(2, 0, kCpu);
+            assertArrayEquals(kqCpu.slice(2, 0, 192).toArray(), kqGpu.slice(2, 0, 192).to(CPU).toArray(), 1e-4f);
+            // Verify attention_tile_q4 matches dequantized reference exactly
+            Tensor vqCpu = Tensor.quantizedRows(Shape.of(1, 1, 256, 64), DType.FLOAT32, CPU, 4);
+            vqCpu.write(2, 0, vCpu);
+            Tensor kRef = Tensor.of(Shape.of(1, 1, 192, 64), kqCpu.slice(2, 0, 192).toArray());
+            Tensor vRef = Tensor.of(Shape.of(1, 1, 192, 64), vqCpu.slice(2, 0, 192).toArray());
+            Tensor want = Tensor.attention(qCpu, kRef, vRef, scale, true)[0];
+            Tensor got = Tensor.attention(qCpu.to(gpu), kqGpu, vqGpu, scale, true, 192)[0];
+            assertArrayEquals(want.toArray(), got.to(CPU).toArray(), 1e-3f, "q4 attention heads=" + heads);
+            kqGpu.release();
+            vqGpu.release();
+        }
+
+        // 2. Exact upper-bound block pruning (tk = 640 >= PRUNE_MIN_KEYS = 512) with peaked keys & incremental append
+        int tk = 640;
+        int cap = 704;
+        int dk = 64;
+        float scale = 1f / (float) Math.sqrt(dk);
+        float[] qArr = new float[4 * dk];
+        float[] kArr = new float[tk * dk];
+        float[] vArr = new float[tk * dk];
+        java.util.Random rng = new java.util.Random(303);
+        for (int i = 0; i < qArr.length; i++) {
+            qArr[i] = 2.0f;
+        }
+        // Block 0 (keys 0..63): strongly aligned with q -> huge positive dot product (~+256 * scale = +32)
+        // Blocks 1..9 (keys 64..639): opposite sign -> huge negative upper bound -> pruned!
+        for (int j = 0; j < tk; j++) {
+            float sign = j < 64 ? 2.0f : -1.5f;
+            for (int d = 0; d < dk; d++) {
+                kArr[j * dk + d] = sign + (float) (rng.nextGaussian() * 0.1);
+                vArr[j * dk + d] = (float) rng.nextGaussian();
+            }
+        }
+        Tensor qT = Tensor.of(Shape.of(1, 4, 1, dk), qArr);
+        Tensor kT = Tensor.of(Shape.of(1, 1, tk, dk), kArr);
+        Tensor vT = Tensor.of(Shape.of(1, 1, tk, dk), vArr);
+        for (int bits : new int[] {8, 4}) {
+            Tensor kGpu = Tensor.quantizedRows(Shape.of(1, 1, cap, dk), DType.FLOAT32, gpu, bits);
+            Tensor vGpu = Tensor.quantizedRows(Shape.of(1, 1, cap, dk), DType.FLOAT32, gpu, bits);
+            // Write first 576 keys, run attention (builds bounds for blocks 0..8), then append last 64 (dirty block 9)
+            kGpu.write(2, 0, kT.slice(2, 0, 576).to(gpu));
+            vGpu.write(2, 0, vT.slice(2, 0, 576).to(gpu));
+            Tensor.attention(qT.to(gpu), kGpu, vGpu, scale, true, 576)[0].to(CPU);
+            kGpu.write(2, 576, kT.slice(2, 576, tk).to(gpu));
+            vGpu.write(2, 576, vT.slice(2, 576, tk).to(gpu));
+            Tensor got = Tensor.attention(qT.to(gpu), kGpu, vGpu, scale, true, tk)[0];
+
+            Tensor kCpu = Tensor.quantizedRows(Shape.of(1, 1, tk, dk), DType.FLOAT32, CPU, bits);
+            Tensor vCpu = Tensor.quantizedRows(Shape.of(1, 1, tk, dk), DType.FLOAT32, CPU, bits);
+            kCpu.write(2, 0, kT);
+            vCpu.write(2, 0, vT);
+            Tensor want = Tensor.attention(qT, Tensor.of(Shape.of(1, 1, tk, dk), kCpu.toArray()),
+                    Tensor.of(Shape.of(1, 1, tk, dk), vCpu.toArray()), scale, true)[0];
+            assertArrayEquals(want.toArray(), got.to(CPU).toArray(), 1e-3f, "pruned q" + bits);
+            kGpu.release();
+            vGpu.release();
+        }
+
+        // 3. Magic-float 4-bit packed matmul (matmul_packed.comp & matmul_packed_wide.comp)
+        Tensor wCpu = random(CPU, 401, 128, 96).quantized(4, 32);
+        Tensor wGpu = wCpu.to(gpu);
+        for (int m : new int[] {1, 8, 24}) {
+            Tensor xCpu = random(CPU, 410 + m, m, 128);
+            Tensor want = xCpu.matmul(wCpu);
+            Tensor got = xCpu.to(gpu).matmul(wGpu);
+            assertArrayEquals(want.toArray(), got.to(CPU).toArray(), 1e-3f, "q4 packed matmul m=" + m);
+        }
+        wGpu.release();
+    }
 }

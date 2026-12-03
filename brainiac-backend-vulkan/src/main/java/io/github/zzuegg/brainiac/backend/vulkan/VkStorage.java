@@ -21,7 +21,7 @@ final class VkStorage implements Storage {
     final long size;
     final DType dtype;
     /** The values as uploaded, kept for small uploads so indices can be checked without a download. */
-    final float[] host;
+    float[] host;
     /** The element-wise expression not yet computed into the slot, or null once it is. */
     Fusion.Expr pending;
     /** The size of {@link #pending} in nodes, inlined inputs included. */
@@ -45,6 +45,12 @@ final class VkStorage implements Storage {
         this.host = host;
         this.context = context;
         this.cleanable = cleaner.register(this, new Free(context, holder));
+    }
+
+    /** Clears cached host values and index bounds when the device contents are overwritten. */
+    void invalidate() {
+        host = null;
+        indexBound = 0;
     }
 
     /** The cleaner action; must not reference the storage itself. */

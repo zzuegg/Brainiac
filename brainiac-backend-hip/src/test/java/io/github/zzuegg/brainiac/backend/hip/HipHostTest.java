@@ -49,15 +49,23 @@ class HipHostTest {
         int[] shape = {2, 3, 4};
         long[] c = Axes.contiguous(shape);
         Axes one = Axes.merge(shape, c, c);
-        assertArrayEquals(new int[] {24}, one.shape);
+        assertArrayEquals(new long[] {24}, one.shape);
         assertArrayEquals(new long[] {1}, one.strides[0]);
         // a row broadcast: the broadcast axis stays apart
         Axes rows = Axes.merge(shape, c, new long[] {0, 4, 1});
-        assertArrayEquals(new int[] {2, 12}, rows.shape);
+        assertArrayEquals(new long[] {2, 12}, rows.shape);
         assertArrayEquals(new long[] {0, 1}, rows.strides[1]);
         // size-1 axes drop out, and a shape of ones keeps one axis
         Axes ones = Axes.merge(new int[] {1, 1}, new long[] {1, 1}, new long[] {1, 1});
-        assertArrayEquals(new int[] {1}, ones.shape);
+        assertArrayEquals(new long[] {1}, ones.shape);
+        // contiguous dimensions whose product exceeds 2^31 do not overflow 32-bit ints
+        int[] large = {65536, 65536};
+        long[] lc = Axes.contiguous(large);
+        Axes big = Axes.merge(large, lc, lc);
+        assertArrayEquals(new long[] {4_294_967_296L}, big.shape);
+        long[] bigTotal = new long[1];
+        big.forEachBlock((offsets, inner, strides, count) -> bigTotal[0] += count);
+        assertEquals(4_294_967_296L, bigTotal[0]);
     }
 
     @Test
@@ -115,7 +123,11 @@ class HipHostTest {
     void kernelsCompileInParts() throws java.io.IOException {
         assertEquals("CORE", HipContext.part("binary_contiguous_f16"));
         assertEquals("CORE", HipContext.part("random_values"));
+        assertEquals("CORE", HipContext.part("add_rms_norm_f16"));
+        assertEquals("CORE", HipContext.part("argmax_block_f16"));
         assertEquals("FEW_BF16", HipContext.part("few_dense_bf16"));
+        assertEquals("FEW_BF16", HipContext.part("few_dense1_bf16"));
+        assertEquals("FEW_F16", HipContext.part("few_packed16_f16"));
         assertEquals("FEW_F32", HipContext.part("unpack_packed_f32"));
         assertEquals("FEW_F16", HipContext.part("few_sum_f16"));
         assertEquals("ATTENTION_F16", HipContext.part("attention_combine_f16"));
@@ -128,5 +140,11 @@ class HipHostTest {
             "ATTENTION_F16", "ATTENTION_BF16", "FFT"}) {
             assertTrue(source.contains("#ifdef BRAINIAC_" + part + "\n"), part);
         }
+        assertTrue(source.contains("int kvStride;"), "AttShape.kvStride missing in kernels.hip");
+        HipBackend b = new HipBackend();
+        int[] prefixShape = {1, 8, 2, 1, 64, 128, 128, 256};
+        assertFalse(b.hasAttentionPrefix(prefixShape, io.github.zzuegg.brainiac.tensor.DType.FLOAT32, true));
+        assertEquals(b.hasAttention(prefixShape, io.github.zzuegg.brainiac.tensor.DType.FLOAT32, false),
+                b.hasAttentionPrefix(prefixShape, io.github.zzuegg.brainiac.tensor.DType.FLOAT32, false));
     }
 }

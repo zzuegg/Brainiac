@@ -639,11 +639,25 @@ public final class Tensor {
      * @return the tensor
      */
     public static Tensor quantizedRows(Shape shape, DType dtype, Device device) {
+        return quantizedRows(shape, dtype, device, 8);
+    }
+
+    /**
+     * Creates zeros kept as 8-bit or 4-bit levels with a scale for every row (the last axis), as
+     * {@link io.github.zzuegg.brainiac.tensor.spi.QuantizedRows} describes.
+     *
+     * @param shape the shape, of rank 2 or more
+     * @param dtype the type the values are read as
+     * @param device where to keep it
+     * @param bits the bit width, 8 or 4
+     * @return the tensor
+     */
+    public static Tensor quantizedRows(Shape shape, DType dtype, Device device, int bits) {
         if (shape.rank() < 2) {
             throw new IllegalArgumentException("quantized rows need at least two axes, got " + shape);
         }
         int cols = shape.dim(shape.rank() - 1);
-        return new Tensor(shape, device, device.backend().allocateQuantizedRows(shape.size() / cols, cols, dtype));
+        return new Tensor(shape, device, device.backend().allocateQuantizedRows(shape.size() / cols, cols, bits, dtype));
     }
 
     /** @return whether this tensor is kept as {@linkplain #quantizedRows quantized rows} */
@@ -692,8 +706,8 @@ public final class Tensor {
         if (target.equals(device)) {
             return this;
         }
-        if (storage instanceof RowQuantizedStorage) {
-            Tensor t = quantizedRows(shape, dtype(), target);
+        if (storage instanceof RowQuantizedStorage r) {
+            Tensor t = quantizedRows(shape, dtype(), target, r.bits());
             t.write(-2, 0, unpacked().to(target));
             return t;
         }

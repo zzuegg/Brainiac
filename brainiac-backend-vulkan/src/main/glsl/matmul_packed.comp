@@ -106,6 +106,21 @@ ACC4 crumbs4(uint w, int s) {
     return ACC4(b & 0xFFu, (b >> 8) & 0xFFu, (b >> 16) & 0xFFu, b >> 24);
 }
 
+// the four signed 4-bit nibbles at bit h (0 or 4) of each byte in w; for 32-bit floats, packed
+// directly into IEEE-754 float16 1024 + (v + 8) - 1032 with zero int-to-float conversions
+ACC4 nibbles4(uint w, uint h) {
+#if !defined(TYPE_F64)
+    uint u = (w >> h) ^ 0x08080808u;
+    uint lo = ((u & 0x0000000Fu) | ((u & 0x00000F00u) << 8)) | 0x64006400u;
+    uint hi = (((u >> 16) & 0x0000000Fu) | (((u >> 16) & 0x00000F00u) << 8)) | 0x64006400u;
+    return vec4(unpackHalf2x16(lo), unpackHalf2x16(hi)) - vec4(1032.0);
+#else
+    int s = int(w);
+    return ACC4(bitfieldExtract(s, int(h), 4), bitfieldExtract(s, int(8u + h), 4),
+                bitfieldExtract(s, int(16u + h), 4), bitfieldExtract(s, int(24u + h), 4));
+#endif
+}
+
 // as ACCUMULATE for rows r .. r + 3 (reading a's four values at once was slower on an RX 9070 XT)
 #define ACCUMULATE4(r, l0, l1, l2, l3) { ACCUMULATE(r, l0); ACCUMULATE((r) + 1, l1); ACCUMULATE((r) + 2, l2); \
     ACCUMULATE((r) + 3, l3); }
@@ -156,23 +171,17 @@ void main() {
                 // two words of levels read before either is used, so more loads are in flight
                 for (; r + 4 <= stop; r += 4) {
                     uint at = ((r >> 1) * p.n + c) >> 2;
-                    int w = int(p.q.v[at]);
-                    int v = int(p.q.v[at + stride]);
-                    ACCUMULATE(r, ACC4(bitfieldExtract(w, 0, 4), bitfieldExtract(w, 8, 4),
-                                       bitfieldExtract(w, 16, 4), bitfieldExtract(w, 24, 4)));
-                    ACCUMULATE(r + 1, ACC4(bitfieldExtract(w, 4, 4), bitfieldExtract(w, 12, 4),
-                                           bitfieldExtract(w, 20, 4), bitfieldExtract(w, 28, 4)));
-                    ACCUMULATE(r + 2, ACC4(bitfieldExtract(v, 0, 4), bitfieldExtract(v, 8, 4),
-                                           bitfieldExtract(v, 16, 4), bitfieldExtract(v, 24, 4)));
-                    ACCUMULATE(r + 3, ACC4(bitfieldExtract(v, 4, 4), bitfieldExtract(v, 12, 4),
-                                           bitfieldExtract(v, 20, 4), bitfieldExtract(v, 28, 4)));
+                    uint w = p.q.v[at];
+                    uint v = p.q.v[at + stride];
+                    ACCUMULATE(r, nibbles4(w, 0u));
+                    ACCUMULATE(r + 1, nibbles4(w, 4u));
+                    ACCUMULATE(r + 2, nibbles4(v, 0u));
+                    ACCUMULATE(r + 3, nibbles4(v, 4u));
                 }
                 for (; r < stop; r += 2) {
-                    int w = int(p.q.v[((r >> 1) * p.n + c) >> 2]);
-                    ACCUMULATE(r, ACC4(bitfieldExtract(w, 0, 4), bitfieldExtract(w, 8, 4),
-                                       bitfieldExtract(w, 16, 4), bitfieldExtract(w, 24, 4)));
-                    ACCUMULATE(r + 1, ACC4(bitfieldExtract(w, 4, 4), bitfieldExtract(w, 12, 4),
-                                           bitfieldExtract(w, 20, 4), bitfieldExtract(w, 28, 4)));
+                    uint w = p.q.v[((r >> 1) * p.n + c) >> 2];
+                    ACCUMULATE(r, nibbles4(w, 0u));
+                    ACCUMULATE(r + 1, nibbles4(w, 4u));
                 }
             } else if (words && mode == 2u) {
                 uint perByte = 8u / planeBits;

@@ -16,7 +16,9 @@
 // shrink by the change of the maximum, and the block's values (again staged as float16) add
 // the weighted values. Heads of D = 256 components (keys and values). Scores and sums in
 // float32; queries, weights, keys and values rounded to float16.
+#ifndef D
 #define D 256
+#endif
 #define BR 64          // query rows per work group
 #define BC 32          // keys per block
 #define SG 4           // subgroups
@@ -94,8 +96,11 @@ void main() {
         mRow[tid] = uintBitsToFloat(0xff800000u);
         lRow[tid] = 0.0;
     }
-    // the tile's queries, scaled, as float16, half of them at a time (all at once took more than
-    // 32 KB of shared memory); rows past the end 0, seeing no keys
+    const float LOG2E = 1.4426950408889634;
+    const float LN2 = 0.6931471805599453;
+    float qScale = p.scale * LOG2E;
+    // the tile's queries, scaled in base-2 log units, as float16, half of them at a time (all at
+    // once took more than 32 KB of shared memory); rows past the end 0, seeing no keys
     MA qa[DT];
     for (uint half_ = 0; half_ < 2; half_++) {
         for (uint e = tid; e < (BR / 2) * D / 4; e += LOCAL) {
@@ -106,7 +111,7 @@ void main() {
             if (f < count) {
                 uint h = kvh * group + f % group;
                 uint at = ((b * p.heads + h) * p.tq + f / group) * D + d;
-                x = vec4(LOAD(p.q, at), LOAD(p.q, at + 1u), LOAD(p.q, at + 2u), LOAD(p.q, at + 3u)) * p.scale;
+                x = vec4(LOAD(p.q, at), LOAD(p.q, at + 1u), LOAD(p.q, at + 2u), LOAD(p.q, at + 3u)) * qScale;
             }
             x = clamp(x, vec4(-65504.0), vec4(65504.0));
             buf[r * (D / 2) + d / 2] = packHalf2x16(x.xy);
@@ -160,6 +165,7 @@ void main() {
         subgroupMemoryBarrierShared();
         subgroupBarrier();
         // per row of this subgroup: the new maximum, the weights and their sum (two invocations a row)
+        bool rowRescaled = false;
         {
             uint r = sg * 16 + lane / 2;
             uint half_ = lane % 2;
@@ -176,29 +182,40 @@ void main() {
             for (uint jj = half_ * (BC / 2); jj < (half_ + 1) * (BC / 2); jj += 2) {
                 float x0 = uintBitsToFloat(buf[S_AT + r * BC + jj]);
                 float x1 = uintBitsToFloat(buf[S_AT + r * BC + jj + 1]);
-                float w0 = c + jj < uint(seen) ? exp(x0 - mNew) : 0.0;
-                float w1 = c + jj + 1 < uint(seen) ? exp(x1 - mNew) : 0.0;
+                float w0 = c + jj < uint(seen) ? exp2(x0 - mNew) : 0.0;
+                float w1 = c + jj + 1 < uint(seen) ? exp2(x1 - mNew) : 0.0;
                 sum += w0 + w1;
                 buf[P_AT + (r * BC + jj) / 2] = packHalf2x16(vec2(w0, w1));
             }
             sum += subgroupShuffleXor(sum, 1u);
+            float a = (isinf(mNew) || m == mNew) ? 1.0 : exp2(m - mNew);   // exp2(-inf) = 0 when the row had nothing yet
+            rowRescaled = a != 1.0;
             if (half_ == 0u) {
-                float a = isinf(mNew) ? 1.0 : exp(m - mNew);   // exp(-inf) = 0 when the row had nothing yet
                 aRow[r] = a;
                 mRow[r] = mNew;
                 lRow[r] = lRow[r] * a + sum;
             }
         }
+        // check across this subgroup whether any of its 16 rows changed maximum (usually false after early blocks)
+        uint rmask = rowRescaled ? 1u : 0u;
+        rmask |= subgroupShuffleXor(rmask, 16u);
+        rmask |= subgroupShuffleXor(rmask, 8u);
+        rmask |= subgroupShuffleXor(rmask, 4u);
+        rmask |= subgroupShuffleXor(rmask, 2u);
+        rmask |= subgroupShuffleXor(rmask, 1u);
+        bool anyRescale = rmask != 0u;
         barrier();   // every subgroup is done with the keys
         stage(p.v, p.vs, base, c, last);
-        // the outputs shrink by the change of each row's maximum
-        float a[16];
-        for (uint i = 0; i < rows.length(); i++) {
-            a[i] = aRow[sg * 16 + uint(rows[i])];
-        }
-        for (uint t = 0; t < DT; t++) {
-            for (uint i = 0; i < o[t].length(); i++) {
-                o[t][i] *= a[i];
+        // the outputs shrink only when at least one row of this subgroup grew its maximum
+        if (anyRescale) {
+            float a[16];
+            for (uint i = 0; i < rows.length(); i++) {
+                a[i] = aRow[sg * 16 + uint(rows[i])];
+            }
+            for (uint t = 0; t < DT; t++) {
+                for (uint i = 0; i < o[t].length(); i++) {
+                    o[t][i] *= a[i];
+                }
             }
         }
         barrier();
@@ -237,7 +254,7 @@ void main() {
         if (f < count) {
             uint row = (b * p.heads + kvh * group + f % group) * p.tq + f / group;
             float l = lRow[tid];
-            STORE(p.lse, row, ACC(l > 0.0 ? mRow[tid] + log(l) : uintBitsToFloat(0xff800000u)));
+            STORE(p.lse, row, ACC(l > 0.0 ? mRow[tid] * LN2 + log(l) : uintBitsToFloat(0xff800000u)));
         }
     }
 }

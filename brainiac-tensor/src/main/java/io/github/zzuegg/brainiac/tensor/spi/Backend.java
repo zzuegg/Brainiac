@@ -560,6 +560,20 @@ public interface Backend {
     }
 
     /**
+     * Allocates rows kept as 8-bit or 4-bit levels with a scale per row (see {@link QuantizedRows}),
+     * all zero.
+     *
+     * @param rows the rows
+     * @param cols the values per row
+     * @param bits the bit width, 8 or 4
+     * @param dtype the type the values are read as
+     * @return the storage
+     */
+    default RowQuantizedStorage allocateQuantizedRows(long rows, int cols, int bits, DType dtype) {
+        return bits == 8 ? allocateQuantizedRows(rows, cols, dtype) : new QuantizedRows(rows, cols, bits, dtype);
+    }
+
+    /**
      * Copies the first {@code rows} rows of each of {@code outer} blocks from one row-quantized
      * storage to another of the same columns, as they are: no unpacking and quantizing again.
      *

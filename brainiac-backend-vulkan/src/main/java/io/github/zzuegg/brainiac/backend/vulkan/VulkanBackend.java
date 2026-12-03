@@ -369,6 +369,11 @@ public final class VulkanBackend implements Backend {
     }
 
 
+    /** @return maximum workgroup shared memory in bytes for the active device */
+    int maxSharedMemory() {
+        return vk.maxSharedMemory;
+    }
+
     // ------------------------------------------------------------------ fusion
 
     /** Whether element-wise chains are fused ({@code -Dbrainiac.vulkan.fusion=false} runs every step on its own). */
@@ -432,6 +437,7 @@ public final class VulkanBackend implements Backend {
                 ready(in.storage());
             }
         }
+        out.invalidate();
         out.pending = e;
         out.pendingNodes = Math.min(Fusion.nodes(e), 1 << 20);
         out.pendingGeneration = generation;
@@ -479,15 +485,19 @@ public final class VulkanBackend implements Backend {
         for (int i = 0; i < reads.length; i++) {
             reads[i] = k.loads().get(i).slot();
         }
+        // Allocate the output slot before writing metadata into staging, in case allocation
+        // triggers finish() and recycles the current batch's staging block.
+        VkContext.Slot outSlot = s.slot();
+        long outAddr = outSlot.address();
         if (k.inPush()) {
-            ByteBuffer p = vk.push().putLong(s.address()).putInt((int) s.size).putInt(0);
+            ByteBuffer p = vk.push().putLong(outAddr).putInt((int) s.size).putInt(0);
             k.writeMeta(p, Fusion.Kernel.PUSH_TABLE);
             p.position(Fusion.Kernel.PUSH_TABLE + k.metaBytes());
         } else {
             long meta = vk.hostData(k.metaBytes(), k::writeMeta);
-            vk.push().putLong(meta).putLong(s.address()).putInt((int) s.size);
+            vk.push().putLong(meta).putLong(outAddr).putInt((int) s.size);
         }
-        vk.dispatch(name, groups(s.size), s.slot(), reads);
+        vk.dispatch(name, groups(s.size), outSlot, reads);
         fusedDispatches++;
     }
 
@@ -643,24 +653,28 @@ public final class VulkanBackend implements Backend {
         if (storage instanceof QRows r) {
             r.levels().release();
             r.scales().release();
+            r.releaseBounds();
             return;
         }
         if (storage instanceof QuantizedRows) {
             return;
         }
         if (storage instanceof Deferred d) {
-            Packed p = d.done;
-            if (d.letGo && p != null && d.owner == this) {
-                // a copy used only here (see prefetchNow), such as a cached expert: freed now,
-                // where left to the collector the swapped-out copies of a GPU's expert cache
-                // took gigabytes more than it (measured: 2 to 5 GB spilled to host memory)
-                for (VkStorage v : new VkStorage[] {p.levels(), p.hi(), p.scaleCodes(), p.offsetCodes(), p.scales(),
-                        p.offsets()}) {
-                    if (v != null) {
-                        v.release();
+            if (d.letGo && d.owner == this) {
+                d.released = true;
+                Packed p = d.done;
+                if (p != null) {
+                    // a copy used only here (see prefetchNow), such as a cached expert: freed now,
+                    // where left to the collector the swapped-out copies of a GPU's expert cache
+                    // took gigabytes more than it (measured: 2 to 5 GB spilled to host memory)
+                    for (VkStorage v : new VkStorage[] {p.levels(), p.hi(), p.scaleCodes(), p.offsetCodes(), p.scales(),
+                            p.offsets()}) {
+                        if (v != null) {
+                            v.release();
+                        }
                     }
+                    d.done = null;   // with no host copy either: a later use fails
                 }
-                d.done = null;   // with no host copy either: a later use fails
             }
             return;   // other uploaded weights: freed with the tensor that holds them
         }
@@ -741,7 +755,11 @@ public final class VulkanBackend implements Backend {
         eager(s);
         float[] out = new float[Math.toIntExact(s.size)];
         if (s.dtype == DType.FLOAT32) {
-            vk.download(s.slot(), s.bytes()).asFloatBuffer().get(out);
+            if (java.nio.ByteOrder.nativeOrder() == java.nio.ByteOrder.LITTLE_ENDIAN) {
+                vk.download(s.slot(), java.lang.foreign.MemorySegment.ofArray(out));
+            } else {
+                vk.download(s.slot(), s.bytes()).asFloatBuffer().get(out);
+            }
         } else {
             double[] d = downloadDouble(s);
             for (int i = 0; i < out.length; i++) {
@@ -783,6 +801,18 @@ public final class VulkanBackend implements Backend {
         VkStorage s = vs(src);
         eager(s);
         double[] out = new double[Math.toIntExact(s.size)];
+        if (s.dtype == DType.FLOAT64 && java.nio.ByteOrder.nativeOrder() == java.nio.ByteOrder.LITTLE_ENDIAN) {
+            vk.download(s.slot(), java.lang.foreign.MemorySegment.ofArray(out));
+            return out;
+        }
+        if (s.dtype == DType.FLOAT32 && java.nio.ByteOrder.nativeOrder() == java.nio.ByteOrder.LITTLE_ENDIAN) {
+            float[] f = new float[out.length];
+            vk.download(s.slot(), java.lang.foreign.MemorySegment.ofArray(f));
+            for (int i = 0; i < out.length; i++) {
+                out[i] = f[i];
+            }
+            return out;
+        }
         ByteBuffer b = vk.download(s.slot(), s.bytes());
         switch (s.dtype) {
             case FLOAT64 -> b.asDoubleBuffer().get(out);
@@ -819,6 +849,7 @@ public final class VulkanBackend implements Backend {
             return;
         }
         eager(x, y);
+        y.invalidate();
         if (x.dtype == y.dtype) {
             vk.copy(x.slot(), 0, y.slot(), 0, x.bytes());
         } else if (x.dtype == DType.FLOAT32) {
@@ -839,6 +870,7 @@ public final class VulkanBackend implements Backend {
     @Override
     public synchronized void fill(Storage dst, float value) {
         VkStorage s = vs(dst);
+        s.invalidate();
         if (fusable(s)) {
             constant(s, value);
             return;
@@ -848,12 +880,14 @@ public final class VulkanBackend implements Backend {
     }
 
     private void constant(VkStorage s, float value) {
+        s.invalidate();
         s.pending = new Fusion.Const(value);
         s.pendingNodes = 1;
         s.pendingGeneration = generation;
     }
 
     private void fillNow(VkStorage s, float value) {
+        s.invalidate();
         switch (s.dtype) {
             case FLOAT32 -> vk.fill(s.slot(), 0, s.bytes(), Float.floatToRawIntBits(value));
             case FLOAT16, BFLOAT16 -> {
@@ -902,6 +936,7 @@ public final class VulkanBackend implements Backend {
             return;
         }
         eager(vs(in), y);
+        y.invalidate();
         VkStorage x = as(vs(in), y.dtype);
         vk.push().putLong(x.address()).putLong(y.address()).putInt((int) y.size).putInt(op.ordinal());
         vk.dispatch(perOp("unary", y.dtype, op.ordinal()), groups(y.size), y.slot(), x.slot());
@@ -916,6 +951,7 @@ public final class VulkanBackend implements Backend {
             return;
         }
         eager(vs(in), y);
+        y.invalidate();
         VkStorage x = as(vs(in), y.dtype);
         vk.push().putLong(x.address()).putLong(y.address()).putInt((int) y.size).putInt(op.ordinal()).putFloat(param);
         vk.dispatch(perOp("activation", y.dtype, op.ordinal()), groups(y.size), y.slot(), x.slot());
@@ -930,6 +966,7 @@ public final class VulkanBackend implements Backend {
             return;
         }
         eager(vs(in), vs(grad), y);
+        y.invalidate();
         VkStorage x = as(vs(in), y.dtype);
         VkStorage g = as(vs(grad), y.dtype);
         vk.push().putLong(x.address()).putLong(g.address()).putLong(y.address()).putInt((int) y.size)
@@ -956,6 +993,7 @@ public final class VulkanBackend implements Backend {
             }
         }
         eager(vs(a), vs(b), z);
+        z.invalidate();
         VkStorage x = as(vs(a), z.dtype);
         VkStorage y = as(vs(b), z.dtype);
         binary(op, x, aStrides, y, bStrides, shape, z, n);
@@ -1013,11 +1051,13 @@ public final class VulkanBackend implements Backend {
                 // a pending value written into part of an array (a key/value cache step): its
                 // shader stores there directly, without computing it into a temporary first
                 eager(z);
+                z.invalidate();
                 writePending(vs(in), z, outOffset, n, rows[0], rows[1]);
                 return;
             }
         }
         eager(vs(in), z);
+        z.invalidate();
         VkStorage x = as(vs(in), z.dtype);
         copy(x, inOffset, inStrides, shape, z, outOffset, outStrides, n);
         done(x, vs(in));
@@ -1225,6 +1265,7 @@ public final class VulkanBackend implements Backend {
             return;
         }
         eager(vs(in), y);
+        y.invalidate();
         VkStorage x = as(vs(in), y.dtype);
         if (op == ReduceOp.ARGMAX) {
             argmax(x, y, rows, length, inner);
@@ -1299,7 +1340,11 @@ public final class VulkanBackend implements Backend {
     /** The cooperative-matrix tile shape in use; null if they are not. */
     private Tuning.CoopShape coopShape() {
         long i = tuning.get("coopShape");
-        return i < 0 ? null : Tuning.COOP_SHAPES.get((int) i);
+        if (i < 0 || i >= Tuning.COOP_SHAPES.size()) {
+            return null;
+        }
+        Tuning.CoopShape cs = Tuning.COOP_SHAPES.get((int) i);
+        return cs.sharedBytes(false, false) <= vk.maxSharedMemory ? cs : null;
     }
 
     /** Kernel choices for this device: see {@link Tuning} and {@link #tune(boolean)}. */
@@ -1320,6 +1365,7 @@ public final class VulkanBackend implements Backend {
         if ((long) batch * m * n == 0) {
             return;
         }
+        z.invalidate();
         // few rows times a transposed matrix (a tied output head): its rows read in place
         if (m <= Math.min(VEC_ROWS, VECT_ROWS) && batch == 1 && k > 0) {
             Operand vb = view(vs(b), 1, k, n, z.dtype);
@@ -1435,14 +1481,15 @@ public final class VulkanBackend implements Backend {
         int tileM = coop ? shape.rows() : big >= bigTiles() ? 64 : 32;
         int tileN = coop ? shape.cols() : tileM;
         long tiles = (long) batch * ceil(m, tileM) * ceil(n, tileN);
+        long mn = (long) m * n;
         int splits = 1;
         int chunk = k;
-        if (tiles < splitBelow() && k >= 1024) {
-            splits = (int) Math.min(ceil(k, 256), Math.max(2, 2 * splitBelow() / tiles));
+        long maxSplits = mn > 0 ? Integer.MAX_VALUE / ((long) batch * mn) : 1;
+        if (tiles < splitBelow() && k >= 1024 && maxSplits >= 2) {
+            splits = (int) Math.min(maxSplits, Math.min(ceil(k, 256), Math.max(2, 2 * splitBelow() / tiles)));
             chunk = ceil(ceil(k, splits), 16) * 16;
             splits = ceil(k, chunk);
         }
-        long mn = (long) m * n;
         VkStorage target = splits == 1 ? z : raw((long) batch * splits * mn, z.dtype, null);
         int maxZ = 65535;
         int pieces = batch * splits;
@@ -1529,33 +1576,41 @@ public final class VulkanBackend implements Backend {
     private VkStorage counters;
     private int nextCounter;
 
-    /** Takes a run of {@code count} counters, all 0, and gives its address. */
-    private long counters(long count) {
-        if (counters == null) {
-            counters = raw(COUNTERS, null);
+    /** Ensures {@link #counters} holds at least {@code count} zeroed entries, inserting a barrier on init or wrap. */
+    private int reserveCounters(long count) {
+        if (counters == null || counters.size < count) {
+            if (counters != null) {
+                counters.release();
+            }
+            counters = raw(Math.max(COUNTERS, count), null);
             fillNow(counters, 0);
-        }
-        if (nextCounter + count > COUNTERS) {
+            vk.barrier();   // counters is omitted from dispatch slots, so publish its zero-fill now
             nextCounter = 0;
         }
-        long at = counters.address() + 4L * nextCounter;
+        if (nextCounter + count > counters.size) {
+            vk.barrier();   // ensure earlier split dispatches finish resetting counters before reuse
+            nextCounter = 0;
+        }
+        int counter = nextCounter;
         nextCounter += (int) count;
-        return at;
+        return counter;
+    }
+
+    /** Takes a run of {@code count} counters, all 0, and gives its address. */
+    private long counters(long count) {
+        int counter = reserveCounters(count);
+        return counters.address() + 4L * counter;
     }
 
     private Pieces pieces(int pieces, int m, int n, int columnGroups, DType type) {
         if (counters == null) {
-            counters = raw(COUNTERS, null);
-            fillNow(counters, 0);
+            reserveCounters(1);
+            nextCounter = 0;
         }
         if (pieces == 1) {
             return new Pieces(null, 0);
         }
-        if (nextCounter + columnGroups > COUNTERS) {
-            nextCounter = 0;
-        }
-        int counter = nextCounter;
-        nextCounter += columnGroups;
+        int counter = reserveCounters(columnGroups);
         long vectors = (long) pieces * m * ceil(n, 4);
         VkStorage parts = type == DType.FLOAT64 ? raw(vectors * 4, DType.FLOAT64, null) : raw(vectors * 4, null);
         return new Pieces(parts, counter);
@@ -1607,6 +1662,9 @@ public final class VulkanBackend implements Backend {
         VkStorage gk = vs(dk);
         VkStorage gv = vs(dv);
         eager(vs(q), vs(k), vs(v), vs(out), vs(lse), vs(grad), gq, gk, gv);
+        gq.invalidate();
+        gk.invalidate();
+        gv.invalidate();
         VkStorage xq = as(vs(q), type);
         VkStorage xk = as(vs(k), type);
         VkStorage xv = as(vs(v), type);
@@ -1683,32 +1741,45 @@ public final class VulkanBackend implements Backend {
                     + shape[6]);
         }
         VkStorage l = vs(lse);
-        eager(vs(q), vs(k), vs(v), z, l);
-        VkStorage xq = as(vs(q), z.dtype);
-        VkStorage xk = as(vs(k), z.dtype);
-        VkStorage xv = as(vs(v), z.dtype);
         if (l.dtype != z.dtype) {
             throw new IllegalArgumentException("lse " + l.dtype + ", output " + z.dtype);
         }
+        long rows = (long) shape[0] * shape[1] * shape[3];
+        if (rows == 0) {
+            return;
+        }
+        if (shape[4] == 0) {
+            eager(z, l);
+            fillNow(z, 0);
+            fillNow(l, Float.NEGATIVE_INFINITY);
+            return;
+        }
+        if (bias != null) {
+            eager(vs(q), vs(k), vs(v), vs(bias), z, l);
+        } else {
+            eager(vs(q), vs(k), vs(v), z, l);
+        }
+        z.invalidate();
+        l.invalidate();
+        VkStorage xq = as(vs(q), z.dtype);
+        VkStorage xk = as(vs(k), z.dtype);
+        VkStorage xv = as(vs(v), z.dtype);
         VkStorage xl = l;
         VkStorage xb = bias == null ? xq : as(vs(bias), z.dtype);   // no bias: an address never read
-        if (bias != null) {
-            eager(vs(bias));
-        }
-        if (bias == null && TILED_ATTENTION) {
+        if (bias == null && TILED_ATTENTION && vk.maxSharedMemory >= TILE_ATTENTION_SHARED) {
             int prefix = prefixMode(shape, null);
             var push = vk.push().putLong(xq.address()).putLong(xk.address()).putLong(xv.address());
-            tiledAttention(push, "attention_tile", shape, prefix, scale, causal, z, xl, xq.slot(), xk.slot(), xv.slot());
+            tiledAttention(push, "attention_tile", shape, prefix, scale, causal, 0L, 0.0f, z, xl,
+                    xq.slot(), xk.slot(), xv.slot());
             done(xq, vs(q));
             done(xk, vs(k));
             done(xv, vs(v));
             return;
         }
-        long rows = (long) shape[0] * shape[1] * shape[3];
         // flash decoding: few rows (one query per head while generating) and many keys share
         // each row's keys out among work groups, enough to fill the device
         int parts = (int) Math.max(1, Math.min(ceil(shape[4], ATTENTION_PIECE), ATTENTION_GROUPS / rows));
-        int chunk = ceil(shape[4], parts);   // short pieces too: a 100-key cache over 14 heads still splits
+        int chunk = Math.max(1, ceil(shape[4], parts));   // short pieces too: a 100-key cache over 14 heads still splits
         parts = ceil(shape[4], chunk);
         VkStorage pieces = parts > 1 ? raw(rows * parts * (shape[6] + 2), null) : null;
         var push = vk.push().putLong(xq.address()).putLong(xk.address()).putLong(xv.address()).putLong(z.address())
@@ -1757,20 +1828,46 @@ public final class VulkanBackend implements Backend {
             throw new UnsupportedOperationException("fused latent attention: " + z.dtype + ", latents of " + shape[4]
                     + " and rotary keys of " + shape[5]);
         }
+        long rows = (long) shape[0] * shape[1] * shape[2];
+        if (rows == 0) {
+            return;
+        }
+        if (shape[3] == 0) {
+            eager(z);
+            fillNow(z, 0);
+            return;
+        }
         eager(vs(qc), vs(qr), vs(c), vs(r), vs(bias), z);
+        z.invalidate();
         VkStorage xqc = as(vs(qc), z.dtype);
         VkStorage xqr = as(vs(qr), z.dtype);
         VkStorage xc = as(vs(c), z.dtype);
         VkStorage xr = as(vs(r), z.dtype);
         VkStorage xb = as(vs(bias), z.dtype);
-        long rows = (long) shape[0] * shape[1] * shape[2];
-        vk.push().putLong(xqc.address()).putLong(xqr.address()).putLong(xc.address()).putLong(xr.address())
-                .putLong(z.address()).putLong(xb.address()).putInt(shape[1]).putInt(shape[2]).putInt(shape[3])
+        // flash decoding: split long latent caches across work groups when rows alone underfill the GPU
+        int parts = (int) Math.max(1, Math.min(ceil(shape[3], ATTENTION_PIECE), ATTENTION_GROUPS / rows));
+        int chunk = Math.max(1, ceil(shape[3], parts));
+        parts = ceil(shape[3], chunk);
+        VkStorage pieces = parts > 1 ? raw(rows * parts * (shape[4] + 2), null) : null;
+        var push = vk.push().putLong(xqc.address()).putLong(xqr.address()).putLong(xc.address()).putLong(xr.address())
+                .putLong(z.address()).putLong(xb.address());
+        if (pieces != null) {
+            push.putLong(pieces.address()).putLong(counters(rows));
+        }
+        push.putInt(shape[1]).putInt(shape[2]).putInt(shape[3])
                 .putInt(shape[4]).putInt(shape[5]).putFloat(scale).putInt(Math.toIntExact(rows))
                 .putInt(Math.toIntExact(strides[0])).putInt(Math.toIntExact(strides[1]))
                 .putInt(Math.toIntExact(strides[2])).putInt(Math.toIntExact(strides[3]));
-        vk.dispatch(shader("latent_attention", z.dtype), rows, new VkContext.Slot[] {z.slot()}, xqc.slot(),
-                xqr.slot(), xc.slot(), xr.slot(), xb.slot());
+        if (pieces == null) {
+            vk.dispatch(shader("latent_attention", z.dtype), rows, new VkContext.Slot[] {z.slot()}, xqc.slot(),
+                    xqr.slot(), xc.slot(), xr.slot(), xb.slot());
+        } else {
+            push.putInt(parts).putInt(chunk);
+            vk.dispatch(shader("latent_attention_split", z.dtype), rows * parts,
+                    new VkContext.Slot[] {z.slot(), pieces.slot()}, xqc.slot(), xqr.slot(), xc.slot(), xr.slot(),
+                    xb.slot());
+            pieces.release();
+        }
         done(xb, vs(bias));
         done(xqc, vs(qc));
         done(xqr, vs(qr));
@@ -1778,11 +1875,57 @@ public final class VulkanBackend implements Backend {
         done(xr, vs(r));
     }
 
-    // ------------------------------------------------------------------ 8-bit rows
+    // ------------------------------------------------------------------ 8-bit and 4-bit rows
 
-    /** Rows of 8-bit levels on the device (raw bytes read as words) with a float scale per row. */
-    private record QRows(int rows, int cols, DType dtype, VkStorage levels, VkStorage scales)
-            implements RowQuantizedStorage {
+    /** Rows of 8-bit or 4-bit levels on the device (raw bytes read as words) with a float scale per row. */
+    private static final class QRows implements RowQuantizedStorage {
+        private final int rows;
+        private final int cols;
+        private final int bits;
+        private final DType dtype;
+        private final VkStorage levels;
+        private final VkStorage scales;
+        VkStorage bounds;
+        int boundsHeads;
+        int boundsRowsPerHead;
+        int boundsValidBlocks;
+
+        QRows(int rows, int cols, int bits, DType dtype, VkStorage levels, VkStorage scales) {
+            this.rows = rows;
+            this.cols = cols;
+            this.bits = bits;
+            this.dtype = dtype;
+            this.levels = levels;
+            this.scales = scales;
+        }
+
+        @Override
+        public int rows() {
+            return rows;
+        }
+
+        @Override
+        public int cols() {
+            return cols;
+        }
+
+        @Override
+        public int bits() {
+            return bits;
+        }
+
+        @Override
+        public DType dtype() {
+            return dtype;
+        }
+
+        VkStorage levels() {
+            return levels;
+        }
+
+        VkStorage scales() {
+            return scales;
+        }
 
         @Override
         public long size() {
@@ -1791,20 +1934,44 @@ public final class VulkanBackend implements Backend {
 
         @Override
         public long bytes() {
-            return levels.bytes() + scales.bytes();
+            return levels.bytes() + scales.bytes() + (bounds != null ? bounds.bytes() : 0);
+        }
+
+        void invalidateBounds(int fromRow) {
+            boundsValidBlocks = Math.min(boundsValidBlocks, fromRow / TILE_KEYS);
+        }
+
+        void releaseBounds() {
+            if (bounds != null) {
+                bounds.release();
+                bounds = null;
+                boundsHeads = 0;
+                boundsRowsPerHead = 0;
+                boundsValidBlocks = 0;
+            }
         }
     }
 
     @Override
     public synchronized RowQuantizedStorage allocateQuantizedRows(long rows, int cols, DType dtype) {
-        if (cols % 4 != 0 || cols > 4 * GROUP_SIZE || rows * cols / 4 > Integer.MAX_VALUE || rows > Integer.MAX_VALUE) {
-            return Backend.super.allocateQuantizedRows(rows, cols, dtype);
+        return allocateQuantizedRows(rows, cols, 8, dtype);
+    }
+
+    @Override
+    public synchronized RowQuantizedStorage allocateQuantizedRows(long rows, int cols, int bits, DType dtype) {
+        if (bits != 8 && bits != 4) {
+            return Backend.super.allocateQuantizedRows(rows, cols, bits, dtype);
         }
-        VkStorage levels = raw(Math.max(1, rows * cols / 4), null);
+        int perWord = bits == 4 ? 8 : 4;
+        if (cols % perWord != 0 || cols > perWord * GROUP_SIZE || rows * cols / perWord > Integer.MAX_VALUE
+                || rows > Integer.MAX_VALUE) {
+            return Backend.super.allocateQuantizedRows(rows, cols, bits, dtype);
+        }
+        VkStorage levels = raw(Math.max(1, rows * cols / perWord), null);
         VkStorage scales = raw(Math.max(1, rows), DType.FLOAT32, null);
         fillNow(levels, 0);   // not deferred: the shaders below write these buffers directly
         fillNow(scales, 0);
-        return new QRows((int) rows, cols, dtype, levels, scales);
+        return new QRows((int) rows, cols, bits, dtype, levels, scales);
     }
 
     @Override
@@ -1820,35 +1987,68 @@ public final class VulkanBackend implements Backend {
         if (rows == 0) {
             return;
         }
+        int perWord = t.bits() == 4 ? 8 : 4;
+        String op = t.bits() == 4 ? "quantize_rows_q4" : "quantize_rows";
         vk.push().putLong(x.address()).putLong(t.levels().address()).putLong(t.scales().address())
-                .putInt(t.cols() / 4).putInt(blockRows).putInt(sourceRows).putInt(start).putInt(Math.toIntExact(rows));
-        vk.dispatch(shader("quantize_rows", x.dtype), rows, new VkContext.Slot[] {t.levels().slot(),
+                .putInt(t.cols() / perWord).putInt(blockRows).putInt(sourceRows).putInt(start)
+                .putInt(Math.toIntExact(rows));
+        vk.dispatch(shader(op, x.dtype), rows, new VkContext.Slot[] {t.levels().slot(),
                 t.scales().slot()}, x.slot());
+        t.invalidateBounds(start);
     }
 
     @Override
     public synchronized boolean copyQuantizedRows(RowQuantizedStorage from, int fromBlock, RowQuantizedStorage to,
             int toBlock, long outer, int rows) {
-        if (!(from instanceof QRows f && to instanceof QRows t) || f.cols() != t.cols()) {
+        if (!(from instanceof QRows f && to instanceof QRows t) || f.cols() != t.cols() || f.bits() != t.bits()) {
             return false;
         }
         if (rows == 0 || outer == 0) {
             return true;
         }
-        long rowBytes = f.levels().bytes() / ((long) f.rows());   // a byte a value, four to a word
+        long rowBytes = f.bits() == 4 ? f.cols() / 2L : f.cols();
         for (long o = 0; o < outer; o++) {
             vk.copy(f.levels().slot(), o * fromBlock * rowBytes, t.levels().slot(), o * toBlock * rowBytes,
                     rows * rowBytes);
             vk.copy(f.scales().slot(), o * fromBlock * 4L, t.scales().slot(), o * toBlock * 4L, rows * 4L);
         }
+        t.invalidateBounds(0);
         return true;
     }
 
     private void unpackRows(QRows r, VkStorage z) {
         eager(z);
+        z.invalidate();
+        String op = r.bits() == 4 ? "unpack_rows_q4" : "unpack_rows";
         vk.push().putLong(r.levels().address()).putLong(r.scales().address()).putLong(z.address()).putInt(r.cols())
                 .putInt(Math.toIntExact(r.size()));
-        vk.dispatch(shader("unpack_rows", z.dtype), groups(r.size()), z.slot(), r.levels().slot(), r.scales().slot());
+        vk.dispatch(shader(op, z.dtype), groups(r.size()), z.slot(), r.levels().slot(), r.scales().slot());
+    }
+
+    /** Lazily computes per-64-key-block elementwise (min, max) bounds for dirty key blocks. */
+    private VkStorage ensureBounds(QRows qk, int heads, int rowsPerHead, int tk) {
+        int totalBlocks = ceil(rowsPerHead, TILE_KEYS);
+        int neededBlocks = ceil(tk, TILE_KEYS);
+        if (qk.bounds == null || qk.boundsHeads != heads || qk.boundsRowsPerHead != rowsPerHead) {
+            qk.releaseBounds();
+            qk.bounds = raw((long) heads * totalBlocks * 2L * qk.cols(), DType.FLOAT32, null);
+            qk.boundsHeads = heads;
+            qk.boundsRowsPerHead = rowsPerHead;
+            qk.boundsValidBlocks = 0;
+        }
+        if (qk.boundsValidBlocks < neededBlocks) {
+            int startBlock = qk.boundsValidBlocks;
+            int blocksToBuild = neededBlocks - startBlock;
+            long groups = (long) heads * blocksToBuild;
+            String op = qk.bits() == 4 ? "kv_block_bounds_q4" : "kv_block_bounds_q8";
+            vk.push().putLong(qk.levels().address()).putLong(qk.scales().address()).putLong(qk.bounds.address())
+                    .putInt(rowsPerHead).putInt(qk.cols()).putInt(startBlock).putInt(blocksToBuild)
+                    .putInt(totalBlocks).putInt(Math.toIntExact(groups));
+            vk.dispatch(shader(op, DType.FLOAT32), groups, new VkContext.Slot[] {qk.bounds.slot()},
+                    qk.levels().slot(), qk.scales().slot());
+            qk.boundsValidBlocks = neededBlocks;
+        }
+        return qk.bounds;
     }
 
     @Override
@@ -1860,44 +2060,80 @@ public final class VulkanBackend implements Backend {
     public synchronized void attentionQuantized(Storage q, RowQuantizedStorage k, RowQuantizedStorage v, int[] shape,
             float scale, boolean causal, Storage bias, long[] strides, Storage out, Storage lse) {
         VkStorage z = vs(out);
-        if (!(k instanceof QRows qk && v instanceof QRows qv) || !hasQuantizedAttention(shape, z.dtype)) {
+        if (!(k instanceof QRows qk && v instanceof QRows qv) || qk.bits() != qv.bits()
+                || !hasQuantizedAttention(shape, z.dtype)) {
+            Backend.super.attentionQuantized(q, k, v, shape, scale, causal, bias, strides, out, lse);
+            return;
+        }
+        if (qk.bits() == 4 && (shape[5] % 8 != 0 || shape[6] % 8 != 0)) {
             Backend.super.attentionQuantized(q, k, v, shape, scale, causal, bias, strides, out, lse);
             return;
         }
         VkStorage l = vs(lse);
-        eager(vs(q), z, l);
+        if (l.dtype != z.dtype) {
+            throw new IllegalArgumentException("lse " + l.dtype + ", output " + z.dtype);
+        }
+        long rows = (long) shape[0] * shape[1] * shape[3];
+        if (rows == 0) {
+            return;
+        }
+        if (shape[4] == 0) {
+            eager(z, l);
+            fillNow(z, 0);
+            fillNow(l, Float.NEGATIVE_INFINITY);
+            return;
+        }
+        if (bias != null) {
+            eager(vs(q), vs(bias), z, l);
+        } else {
+            eager(vs(q), z, l);
+        }
+        z.invalidate();
+        l.invalidate();
         VkStorage xq = as(vs(q), z.dtype);
         VkStorage xb = bias == null ? xq : as(vs(bias), z.dtype);   // no bias: an address never read
-        if (bias != null) {
-            eager(vs(bias));
-        }
         int group = shape[1] / shape[2];
-        if (bias == null && COOP_ATTENTION && vk.coopMatrix && z.dtype == DType.FLOAT32 && shape[5] == 256
-                && shape[6] == 256 && (long) group * shape[3] >= COOP_ATTENTION_ROWS) {
+        int headDim = shape[5];
+        if (qk.bits() == 8 && bias == null && COOP_ATTENTION && vk.coopMatrix && vk.subgroupShuffle
+                && vk.maxSharedMemory >= 32768 && z.dtype == DType.FLOAT32 && headDim == shape[6]
+                && (headDim == 256 || headDim == 128 || headDim == 64)
+                && (long) group * shape[3] >= COOP_ATTENTION_ROWS) {
             // prompts: flash attention on float16 cooperative matrices
             int tiles = ceil((long) group * shape[3], 64);
             long groups = (long) shape[0] * shape[2] * tiles;
             int prefix = prefixMode(shape, null);
+            String coopName = headDim == 256 ? "attention_coop_q8" : "attention_coop_q8_" + headDim;
             vk.push().putLong(xq.address()).putLong(qk.levels().address()).putLong(qk.scales().address())
                     .putLong(qv.levels().address()).putLong(qv.scales().address()).putLong(z.address())
                     .putLong(l.address()).putInt(shape[1]).putInt(shape[2]).putInt(shape[3]).putInt(shape[4])
                     .putInt(prefix > 0 ? prefix : shape[4]).putFloat(scale).putInt(causal ? 1 : 0).putInt(tiles)
                     .putInt(Math.toIntExact(groups));
-            vk.dispatch(shader("attention_coop_q8", DType.FLOAT32), groups, new VkContext.Slot[] {z.slot(), l.slot()},
+            vk.dispatch(shader(coopName, DType.FLOAT32), groups, new VkContext.Slot[] {z.slot(), l.slot()},
                     xq.slot(), qk.levels().slot(), qk.scales().slot(), qv.levels().slot(), qv.scales().slot());
             done(xq, vs(q));
             return;
         }
-        if (bias == null && TILED_ATTENTION) {
+        if (bias == null && TILED_ATTENTION && vk.maxSharedMemory >= TILE_ATTENTION_SHARED) {
+            int prefix = prefixMode(shape, null);
+            int rowsPerHead = prefix > 0 ? prefix : shape[4];
+            VkStorage bounds = PRUNE_BLOCKS && PRUNE_MARGIN > 0f && shape[4] >= PRUNE_MIN_KEYS
+                    && headDim <= GROUP_SIZE ? ensureBounds(qk, shape[0] * shape[2], rowsPerHead, shape[4]) : null;
+            String tileOp = qk.bits() == 4 ? "attention_tile_q4" : "attention_tile_q8";
             var push = vk.push().putLong(xq.address()).putLong(qk.levels().address()).putLong(qk.scales().address())
                     .putLong(qv.levels().address()).putLong(qv.scales().address());
-            tiledAttention(push, "attention_tile_q8", shape, prefixMode(shape, null), scale, causal, z, l, xq.slot(),
-                    qk.levels().slot(), qk.scales().slot(), qv.levels().slot(), qv.scales().slot());
+            if (bounds != null) {
+                tiledAttention(push, tileOp, shape, prefix, scale, causal, bounds.address(), PRUNE_MARGIN, z, l,
+                        xq.slot(), qk.levels().slot(), qk.scales().slot(), qv.levels().slot(), qv.scales().slot(),
+                        bounds.slot());
+            } else {
+                tiledAttention(push, tileOp, shape, prefix, scale, causal, 0L, 0.0f, z, l,
+                        xq.slot(), qk.levels().slot(), qk.scales().slot(), qv.levels().slot(), qv.scales().slot());
+            }
             done(xq, vs(q));
             return;
         }
-        long rows = (long) shape[0] * shape[1] * shape[3];
         int prefix = prefixMode(shape, bias);
+        String qOp = qk.bits() == 4 ? "attention_q4" : "attention_q8";
         vk.push().putLong(xq.address()).putLong(qk.levels().address()).putLong(qk.scales().address())
                 .putLong(qv.levels().address()).putLong(qv.scales().address()).putLong(z.address())
                 .putLong(l.address()).putLong(xb.address()).putInt(shape[1]).putInt(shape[2]).putInt(shape[3])
@@ -1906,7 +2142,7 @@ public final class VulkanBackend implements Backend {
                 .putInt(prefix > 0 ? prefix : Math.toIntExact(strides[0]))
                 .putInt(Math.toIntExact(strides[1])).putInt(Math.toIntExact(strides[2]))
                 .putInt(Math.toIntExact(strides[3]));
-        vk.dispatch(shader("attention_q8", z.dtype), rows, new VkContext.Slot[] {z.slot(), l.slot()}, xq.slot(),
+        vk.dispatch(shader(qOp, z.dtype), rows, new VkContext.Slot[] {z.slot(), l.slot()}, xq.slot(),
                 qk.levels().slot(), qk.scales().slot(), qv.levels().slot(), qv.scales().slot(), xb.slot());
         if (bias != null) {
             done(xb, vs(bias));
@@ -1929,6 +2165,17 @@ public final class VulkanBackend implements Backend {
      * {@code -Dbrainiac.vulkan.tiledAttention=false}: one work group per query row.
      */
     private static final boolean TILED_ATTENTION = !"false".equals(System.getProperty("brainiac.vulkan.tiledAttention"));
+    /**
+     * Whether tiled quantized attention skips 64-key blocks whose exact dot-product upper bound
+     * lies more than {@code -Dbrainiac.vulkan.pruneMargin} base-2 log units (default 18, i.e.
+     * {@code 2^-18}) below every active row's running maximum once the cache has at least
+     * {@code -Dbrainiac.vulkan.pruneKeys} keys.
+     */
+    private static final boolean PRUNE_BLOCKS = !"false".equals(System.getProperty("brainiac.vulkan.pruneBlocks"));
+    private static final int PRUNE_MIN_KEYS = Integer.getInteger("brainiac.vulkan.pruneKeys", 512);
+    private static final float PRUNE_MARGIN = Float.parseFloat(System.getProperty("brainiac.vulkan.pruneMargin", "18.0"));
+    /** Shared memory required by attention_tile.comp (qs + kv + ss + red + qScales + row arrays). */
+    private static final int TILE_ATTENTION_SHARED = 38_664;
     /** Query rows and keys per tile of attention_tile.comp (its ROWS and KEYS). */
     private static final int TILE_ROWS = 16;
     private static final int TILE_KEYS = 64;
@@ -1939,17 +2186,23 @@ public final class VulkanBackend implements Backend {
      * among several (flash decoding) while there are too few to fill the device.
      */
     private void tiledAttention(ByteBuffer push, String name, int[] shape, int prefix, float scale, boolean causal,
-            VkStorage z, VkStorage l, VkContext.Slot... reads) {
+            long boundsAddr, float pruneMargin, VkStorage z, VkStorage l, VkContext.Slot... reads) {
         int group = shape[1] / shape[2];
         int tiles = ceil((long) group * shape[3], TILE_ROWS);
         long groups = (long) shape[0] * shape[2] * tiles;
+        if (groups == 0 || shape[4] == 0) {
+            return;
+        }
         int parts = (int) Math.max(1, Math.min(ceil(shape[4], TILE_KEYS), ATTENTION_GROUPS / groups));
-        int chunk = ceil(ceil(shape[4], parts), TILE_KEYS) * TILE_KEYS;
+        int chunk = Math.max(TILE_KEYS, ceil(ceil(shape[4], parts), TILE_KEYS) * TILE_KEYS);
         parts = Math.max(1, ceil(shape[4], chunk));
         VkStorage pieces = parts > 1 ? raw(groups * parts * TILE_ROWS * (shape[6] + 2), null) : null;
+        int headsKv = (shape[1] & 0xFFFF) | (shape[2] << 16);
+        int dkDvCausal = (shape[5] & 0x7FFF) | ((shape[6] & 0x7FFF) << 15) | (causal ? (1 << 30) : 0);
         push.putLong(z.address()).putLong(l.address()).putLong(pieces == null ? 0 : pieces.address())
-                .putLong(parts > 1 ? counters(groups) : 0).putInt(shape[1]).putInt(shape[2]).putInt(shape[3])
-                .putInt(shape[4]).putInt(shape[5]).putInt(shape[6]).putFloat(scale).putInt(causal ? 1 : 0)
+                .putLong(parts > 1 ? counters(groups) : 0).putLong(boundsAddr)
+                .putInt(headsKv).putInt(shape[3]).putInt(shape[4]).putInt(dkDvCausal)
+                .putFloat(scale).putFloat(pruneMargin)
                 .putInt(prefix > 0 ? prefix : shape[4]).putInt(tiles).putInt(parts).putInt(chunk)
                 .putInt(Math.toIntExact(groups * parts));
         VkContext.Slot[] writes = pieces == null ? new VkContext.Slot[] {z.slot(), l.slot()}
@@ -1988,7 +2241,11 @@ public final class VulkanBackend implements Backend {
         if (!hasRmsNorm(z.dtype)) {
             throw new UnsupportedOperationException("fused RMSNorm: " + z.dtype);
         }
+        if (rows == 0) {
+            return;
+        }
         eager(vs(x), vs(weight), z);
+        z.invalidate();
         VkStorage xx = as(vs(x), z.dtype);
         VkStorage xw = as(vs(weight), z.dtype);
         vk.push().putLong(xx.address()).putLong(xw.address()).putLong(z.address()).putInt(Math.toIntExact(rows))
@@ -2011,7 +2268,12 @@ public final class VulkanBackend implements Backend {
         if (!hasAddRmsNorm(z.dtype) || s.dtype != z.dtype) {
             throw new UnsupportedOperationException("fused add and RMSNorm: " + z.dtype);
         }
+        if (rows == 0) {
+            return;
+        }
         eager(vs(x), vs(r), vs(weight), s, z);
+        s.invalidate();
+        z.invalidate();
         VkStorage xx = as(vs(x), z.dtype);
         VkStorage xr = as(vs(r), z.dtype);
         VkStorage xw = as(vs(weight), z.dtype);
@@ -2083,16 +2345,31 @@ public final class VulkanBackend implements Backend {
 
         /** @return the storages a product reads */
         VkContext.Slot[] reads(VkStorage... more) {
-            List<VkContext.Slot> slots = new ArrayList<>();
+            int count = more.length + 2
+                    + (hi != null ? 1 : 0)
+                    + (scaleCodes != null ? 1 : 0)
+                    + (offsetCodes != null ? 1 : 0)
+                    + (offsets != null ? 1 : 0);
+            VkContext.Slot[] slots = new VkContext.Slot[count];
+            int j = 0;
             for (VkStorage s : more) {
-                slots.add(s.slot());
+                slots[j++] = s.slot();
             }
-            for (VkStorage s : new VkStorage[] {levels, hi, scaleCodes, offsetCodes, scales, offsets}) {
-                if (s != null) {
-                    slots.add(s.slot());
-                }
+            slots[j++] = levels.slot();
+            if (hi != null) {
+                slots[j++] = hi.slot();
             }
-            return slots.toArray(VkContext.Slot[]::new);
+            if (scaleCodes != null) {
+                slots[j++] = scaleCodes.slot();
+            }
+            if (offsetCodes != null) {
+                slots[j++] = offsetCodes.slot();
+            }
+            slots[j++] = scales.slot();
+            if (offsets != null) {
+                slots[j++] = offsets.slot();
+            }
+            return slots;
         }
     }
 
@@ -2267,6 +2544,8 @@ public final class VulkanBackend implements Backend {
         volatile Packed done;
         /** Whether the background upload should leave it (it was unpacked to the host first). */
         volatile boolean skip;
+        /** Whether {@link #release} has already freed this matrix's device copy. */
+        volatile boolean released;
 
         Deferred(VulkanBackend owner, PackedMatrix host) {
             this.owner = owner;
@@ -2363,7 +2642,8 @@ public final class VulkanBackend implements Backend {
         byte[] levels;
         byte[] hi = null;
         byte[] table;
-        if (PACKED_PLANES && !matrix.nibbles() && (bits == 5 || bits == 6) && rows % 8 == 0) {
+        if (PACKED_PLANES && !matrix.nibbles() && (bits == 5 || bits == 6) && rows % 8 == 0
+                && matrix.group() % 2 == 0) {
             int planeBits = bits - 4;
             int perByte = 8 / planeBits;
             byte[] data = matrix.data();
@@ -2389,7 +2669,7 @@ public final class VulkanBackend implements Backend {
         } else if (PACKED_CRUMBS && matrix.nibbles() && bits == 2 && rows % 4 == 0
                 && (levels = crumbs(matrix.data(), rows, cols)) != null) {
             flags = Packed.CRUMBS;
-        } else if (PACKED_CODEBOOK && !matrix.nibbles() && rows % 2 == 0
+        } else if (PACKED_CODEBOOK && !matrix.nibbles() && rows % 2 == 0 && matrix.group() % 2 == 0
                 && (table = codebook(matrix.data())) != null) {
             // at most 16 distinct levels (IQ4_NL, IQ4_XS, MXFP4): a 4-bit index each into a table
             int[] index = new int[256];
@@ -2458,45 +2738,81 @@ public final class VulkanBackend implements Backend {
             }
         }
         VkStorage[] slots = new VkStorage[parts.length];
-        VkContext.Block block;
+        VkContext.Block block = null;
         synchronized (this) {
             if (d.done != null) {
                 return d.done;
             }
+            if (d.released) {
+                throw new IllegalStateException("a packed matrix used after it was released");
+            }
+            try {
+                for (int i = 0; i < parts.length; i++) {
+                    if (src[i] != null) {
+                        // in 32-bit words, as the shaders read them; float32 factors one per word
+                        slots[i] = raw(Math.max(1, (src[i].byteSize() + 3) / 4), null);
+                        slots[i].slot();
+                    }
+                }
+                block = vk.stagingBlock(Math.max(16, total));
+            } catch (Throwable e) {
+                for (VkStorage s : slots) {
+                    if (s != null) {
+                        s.release();
+                    }
+                }
+                throw e;
+            }
+        }
+        VkContext.Slot[] to;
+        long[] from;
+        long[] bytes;
+        try {
+            int n = 0;
             for (int i = 0; i < parts.length; i++) {
                 if (src[i] != null) {
-                    // in 32-bit words, as the shaders read them; float32 factors one per word
-                    slots[i] = raw(Math.max(1, (src[i].byteSize() + 3) / 4), null);
-                    slots[i].slot();
+                    VkContext.copyToMapped(block, at[i], src[i]);
+                    n++;
                 }
             }
-            block = vk.stagingBlock(Math.max(16, total));
-        }
-        java.lang.foreign.MemorySegment staging = VkContext.mapped(block);
-        int n = 0;
-        for (int i = 0; i < parts.length; i++) {
-            if (src[i] != null) {
-                staging.asSlice(at[i], src[i].byteSize()).copyFrom(src[i]);
-                n++;
+            to = new VkContext.Slot[n];
+            from = new long[n];
+            bytes = new long[n];
+            for (int i = 0, j = 0; i < parts.length; i++) {
+                if (src[i] != null) {
+                    to[j] = slots[i].slot();
+                    from[j] = at[i];
+                    bytes[j++] = src[i].byteSize();
+                }
             }
-        }
-        VkContext.Slot[] to = new VkContext.Slot[n];
-        long[] from = new long[n];
-        long[] bytes = new long[n];
-        for (int i = 0, j = 0; i < parts.length; i++) {
-            if (src[i] != null) {
-                to[j] = slots[i].slot();
-                from[j] = at[i];
-                bytes[j++] = src[i].byteSize();
+        } catch (Throwable e) {
+            synchronized (this) {
+                vk.recycleStagingBlock(block);
+                for (VkStorage s : slots) {
+                    if (s != null) {
+                        s.release();
+                    }
+                }
             }
+            throw e;
         }
         synchronized (this) {
-            vk.uploadStaged(block, to, from, bytes);
-            if (d.done == null) {
-                PackedMatrix m = st.matrix();
-                d.uploaded(new Packed(m.rows(), m.cols(), m.bits(), m.group(), st.flags(), st.superRatio(), st.shift(),
-                        m, slots[0], slots[1], slots[2], slots[3], slots[4], slots[5]));
+            if (d.done != null || d.released) {
+                vk.recycleStagingBlock(block);
+                for (VkStorage s : slots) {
+                    if (s != null) {
+                        s.release();
+                    }
+                }
+                if (d.done != null) {
+                    return d.done;
+                }
+                throw new IllegalStateException("a packed matrix used after it was released");
             }
+            vk.uploadStaged(block, to, from, bytes);
+            PackedMatrix m = st.matrix();
+            d.uploaded(new Packed(m.rows(), m.cols(), m.bits(), m.group(), st.flags(), st.superRatio(), st.shift(),
+                    m, slots[0], slots[1], slots[2], slots[3], slots[4], slots[5]));
             return d.done;
         }
     }
@@ -2715,6 +3031,7 @@ public final class VulkanBackend implements Backend {
         Packed p = packed(packed);
         VkStorage z = vs(out);
         eager(z);
+        z.invalidate();
         java.nio.ByteBuffer b = vk.push();
         p.push(b);
         b.putLong(z.address()).putInt(p.rows()).putInt(p.cols()).putInt(p.group()).putInt(p.layout())
@@ -2724,10 +3041,14 @@ public final class VulkanBackend implements Backend {
 
     @Override
     public synchronized void matmulPacked(Storage a, PackedStorage b, int m, int k, int n, Storage out) {
-        if (m > PACKED_ROWS && !(b instanceof QuantizedRows) && k > 0 && n > 0 && m <= PACKED_TILE_ROWS) {
+        if (n == 0) {
+            return;
+        }
+        if (m > PACKED_ROWS && !(b instanceof QuantizedRows) && k > 0 && m <= PACKED_TILE_ROWS) {
             Packed p = packed(b);
             VkStorage z = vs(out);
             eager(vs(a), z);
+            z.invalidate();
             VkStorage x = as(vs(a), z.dtype);
             matmulPackedTiled(x, p, m, k, n, z);
             done(x, vs(a));
@@ -2750,6 +3071,7 @@ public final class VulkanBackend implements Backend {
         Packed p = packed(b);
         VkStorage z = vs(out);
         eager(vs(a), z);
+        z.invalidate();
         VkStorage x = as(vs(a), z.dtype);
         // one row, sixteen columns per invocation from 16-byte loads, where the tuning chose it
         boolean crumbs = (p.flags() & Packed.CRUMBS) != 0;
@@ -2847,27 +3169,35 @@ public final class VulkanBackend implements Backend {
         boolean coop = coop(z.dtype, m) || COOP_FLOAT32 && coop(DType.FLOAT16, m) && single;
         Tuning.CoopShape shape = !coop ? null
                 : COOP_PACKED_SHAPE != null ? Tuning.COOP_SHAPES.get(COOP_PACKED_SHAPE) : coopShape();
+        if (shape != null && shape.sharedBytes(true, false) > vk.maxSharedMemory) {
+            coop = false;
+            shape = null;
+        }
         // the rows rounded to float16 once instead of in every tile that reads them
         boolean halfRows = coop && single && COOP_HALF_ROWS;
         // many rows read straight from memory: tiles of 256 rows (on an RX 9070 XT 1.12 times as
         // fast at 2048 rows; at 1024, 0.9 times: too few work groups)
         if (halfRows && COOP_DIRECT_A && COOP_PACKED_SHAPE == null && m >= COOP_TALL_FROM && m % 256 == 0
                 && k % 64 == 0 && (shape.suffix().isEmpty() || shape.suffix().equals("t44"))) {
-            shape = Tuning.COOP_SHAPES.get(4);   // m256
+            Tuning.CoopShape tall = Tuning.COOP_SHAPES.get(4);   // m256
+            if (tall.sharedBytes(true, true) <= vk.maxSharedMemory) {
+                shape = tall;
+            }
         }
         VkStorage rows = halfRows ? as(x, DType.FLOAT16) : x;
         int tileM = coop ? shape.rows() : (long) ceil(m, 64) * ceil(n, 64) >= bigTiles() ? 64 : 32;
         int tileN = coop ? shape.cols() : tileM;
         long tiles = (long) ceil(m, tileM) * ceil(n, tileN);
+        long mn = (long) m * n;
         int splits = 1;
         int chunk = k;
-        if (tiles < splitBelow() && k >= 1024) {
-            splits = (int) Math.min(ceil(k, 256), Math.max(2, 2 * splitBelow() / tiles));
+        long maxSplits = mn > 0 ? Integer.MAX_VALUE / mn : 1;
+        if (tiles < splitBelow() && k >= 1024 && maxSplits >= 2) {
+            splits = (int) Math.min(maxSplits, Math.min(ceil(k, 256), Math.max(2, 2 * splitBelow() / tiles)));
             // whole steps of the tiles (up to 64 values of k): their scales stage once per step
             chunk = ceil(ceil(k, splits), 64) * 64;
             splits = ceil(k, chunk);
         }
-        long mn = (long) m * n;
         VkStorage target = splits == 1 ? z : raw(splits * mn, z.dtype, null);
         java.nio.ByteBuffer push = vk.push().putLong(rows.address());
         p.push(push);
@@ -2908,14 +3238,15 @@ public final class VulkanBackend implements Backend {
                 factors.slot()}, x.slot());
         int tile = 128;
         long tiles = (long) ceil(m, tile) * ceil(n, tile);
+        long mn = (long) m * n;
         int splits = 1;
         int chunk = k;
-        if (tiles < splitBelow() && k >= 1024) {
-            splits = (int) Math.min(ceil(k, group), Math.max(2, 2 * splitBelow() / tiles));
+        long maxSplits = mn > 0 ? Integer.MAX_VALUE / mn : 1;
+        if (tiles < splitBelow() && k >= 1024 && maxSplits >= 2) {
+            splits = (int) Math.min(maxSplits, Math.min(ceil(k, group), Math.max(2, 2 * splitBelow() / tiles)));
             chunk = ceil(ceil(k, splits), group) * group;   // pieces start at group boundaries
             splits = ceil(k, chunk);
         }
-        long mn = (long) m * n;
         VkStorage target = splits == 1 ? z : raw(splits * mn, z.dtype, null);
         java.nio.ByteBuffer push = vk.push().putLong(levels.address()).putLong(factors.address());
         p.push(push);
@@ -2938,6 +3269,7 @@ public final class VulkanBackend implements Backend {
     public synchronized void im2col(Storage in, ConvGeometry geometry, float padValue, Storage out) {
         VkStorage z = vs(out);
         eager(vs(in), z);
+        z.invalidate();
         VkStorage x = as(vs(in), z.dtype);
         Tables t = tables(geometry);
         int ks = geometry.kernelSize();
@@ -2953,6 +3285,7 @@ public final class VulkanBackend implements Backend {
     public synchronized void col2im(Storage cols, ConvGeometry geometry, Storage out) {
         VkStorage z = vs(out);
         eager(vs(cols), z);
+        z.invalidate();
         VkStorage c = as(vs(cols), z.dtype);
         Tables t = tables(geometry);
         long total = (long) geometry.batch() * geometry.channels() * geometry.imageSize();
@@ -3060,6 +3393,7 @@ public final class VulkanBackend implements Backend {
             Storage out) {
         VkStorage z = vs(out);
         eager(vs(in), vs(indices), z);
+        z.invalidate();
         VkStorage x = as(vs(in), z.dtype);
         long bound = vs(indices).indexBound;
         if (bound <= 0 || bound > length) {
@@ -3086,6 +3420,8 @@ public final class VulkanBackend implements Backend {
         VkStorage v = vs(values);
         VkStorage ix = vs(indices);
         eager(vs(in), v, ix);
+        v.invalidate();
+        ix.invalidate();
         int width = Integer.highestOneBit(Math.max(1, length - 1)) << 1;
         if (length == 1) {
             width = 1;
@@ -3145,6 +3481,7 @@ public final class VulkanBackend implements Backend {
         VkStorage[] all = java.util.Arrays.copyOf(originals, inputs.length + 1);
         all[inputs.length] = y;
         eager(all);
+        y.invalidate();
         // by the kernel object first: building the key copies the whole shader text
         Map<DType, String> known = customByKernel.computeIfAbsent(kernel, k -> new java.util.EnumMap<>(DType.class));
         String name = known.get(y.dtype);
@@ -3193,6 +3530,7 @@ public final class VulkanBackend implements Backend {
             Storage out) {
         VkStorage z = vs(out);
         eager(vs(src), vs(indices), z);
+        z.invalidate();
         VkStorage s = as(vs(src), z.dtype);
         int[] idx = indices(vs(indices), count, length);
         int len = Math.toIntExact(length);

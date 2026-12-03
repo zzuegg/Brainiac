@@ -86,6 +86,16 @@ public final class Qwen35 implements LanguageModel, SelfDrafting, AutoCloseable 
     private final Tensor outputNormOnDevice;
     /** The multi-token-prediction block, on the device, or null. */
     private final Mtp mtp;
+    /** Inverse rotary frequencies {@code base^(-2i / ropeDim)}, precomputed once per model. */
+    private final double[] ropeInv;
+    /** Growing on-device cos/sin table {@code [capacity, ropeDim / 2]} for zero-upload decode. */
+    private volatile RopeTable ropeTable;
+
+    private record RopeTable(int capacity, Tensor cos, Tensor sin) {
+    }
+
+    private static final int ROPE_TABLE_CHUNK = 1024;
+    private static final int MAX_ROPE_TABLE = 131_072;
 
     private Qwen35(Gguf gguf, Config config, Device device, GgmlBlocks embed, Hadamard embedInverse, Proj output,
             float[] outputNorm, Block[] blocks, boolean wholePass, Mtp mtp) {
@@ -98,6 +108,11 @@ public final class Qwen35 implements LanguageModel, SelfDrafting, AutoCloseable 
         this.output = output;
         this.outputNorm = outputNorm;
         this.blocks = blocks;
+        int half = config.ropeDim() / 2;
+        this.ropeInv = new double[half];
+        for (int i = 0; i < half; i++) {
+            this.ropeInv[i] = Math.pow(config.ropeBase(), -2.0 * i / config.ropeDim());
+        }
         if (wholePass) {
             onDevice = new OnDevice[blocks.length];
             for (int i = 0; i < blocks.length; i++) {
@@ -138,7 +153,7 @@ public final class Qwen35 implements LanguageModel, SelfDrafting, AutoCloseable 
      * The longest pass after which the device path keeps what {@link State#truncate} needs to
      * go back to any of its tokens (the delta nets' state after each): a speculative step's.
      */
-    private static final int MOST_KEPT = 16;
+    private static final int MOST_KEPT = 64;
 
     /**
      * Whether {@link #load} reads this file.
@@ -297,8 +312,64 @@ public final class Qwen35 implements LanguageModel, SelfDrafting, AutoCloseable 
         if (tokens.length != cache.rows.length) {
             throw new IllegalArgumentException(tokens.length + " sequences for a state of " + cache.rows.length);
         }
-        float[] logits = new float[tokens.length * config.vocab()];
-        for (int b = 0; b < tokens.length; b++) {
+        int batch = tokens.length;
+        int vocab = config.vocab();
+        if (onDevice != null) {
+            boolean keepLast = batch > 1 || padding != null;
+            Tensor[] rowOuts = new Tensor[batch];
+            for (int b = 0; b < batch; b++) {
+                List<Integer> real = new ArrayList<>();
+                for (int t = 0; t < tokens[b].length; t++) {
+                    if (padding == null || !padding[b][t]) {
+                        real.add(tokens[b][t]);
+                    }
+                }
+                Row row = cache.rows[b];
+                Tensor last = null;
+                for (int from = 0; from < real.size(); from += DEVICE_CHUNK) {
+                    int to = Math.min(real.size(), from + DEVICE_CHUNK);
+                    int[] ids = new int[to - from];
+                    for (int i = 0; i < ids.length; i++) {
+                        ids[i] = real.get(from + i);
+                    }
+                    boolean wantLogits = to == real.size();
+                    last = forwardOnDevice(row, embedded(ids), ids.length, false, wantLogits);
+                }
+                if (last == null) {
+                    if (row.lastLogitsDevice != null) {
+                        last = row.lastLogitsDevice.copy();
+                    } else if (row.lastLogits != null) {
+                        last = Tensor.of(Shape.of(1, vocab), row.lastLogits, device);
+                    } else {
+                        last = Tensor.zeros(Shape.of(1, vocab), DType.FLOAT32, device);
+                    }
+                } else if (keepLast) {
+                    Tensor saved = last.copy();
+                    Tensor.evaluate(List.of(saved));
+                    if (row.lastLogitsDevice != null) {
+                        row.lastLogitsDevice.release();
+                    }
+                    row.lastLogitsDevice = saved;
+                } else if (row.lastLogitsDevice != null) {
+                    row.lastLogitsDevice.release();
+                    row.lastLogitsDevice = null;
+                }
+                row.lastLogits = null;
+                rowOuts[b] = last;
+            }
+            cache.length += tokens[0].length;
+            if (batch == 1) {
+                return rowOuts[0];
+            }
+            Tensor out = Tensor.concat(0, rowOuts);
+            Tensor.evaluate(List.of(out));
+            for (Tensor r : rowOuts) {
+                r.release();
+            }
+            return out;
+        }
+        float[] logits = new float[batch * vocab];
+        for (int b = 0; b < batch; b++) {
             List<Integer> real = new ArrayList<>();
             for (int t = 0; t < tokens[b].length; t++) {
                 if (padding == null || !padding[b][t]) {
@@ -307,20 +378,22 @@ public final class Qwen35 implements LanguageModel, SelfDrafting, AutoCloseable 
             }
             Row row = cache.rows[b];
             float[] last = null;
-            int chunk = device.equals(Device.cpu()) ? CHUNK : DEVICE_CHUNK;
-            for (int from = 0; from < real.size(); from += chunk) {
-                int[] ids = real.subList(from, Math.min(real.size(), from + chunk)).stream().mapToInt(Integer::intValue)
-                        .toArray();
-                last = forward(row, ids);
+            for (int from = 0; from < real.size(); from += CHUNK) {
+                int to = Math.min(real.size(), from + CHUNK);
+                int[] ids = new int[to - from];
+                for (int i = 0; i < ids.length; i++) {
+                    ids[i] = real.get(from + i);
+                }
+                last = forwardHost(row, ids, false, to == real.size());
             }
             if (last == null) {
-                last = row.lastLogits == null ? new float[config.vocab()] : row.lastLogits;
+                last = row.lastLogits == null ? new float[vocab] : row.lastLogits;
             }
             row.lastLogits = last;
-            System.arraycopy(last, 0, logits, b * config.vocab(), config.vocab());
+            System.arraycopy(last, 0, logits, b * vocab, vocab);
         }
         cache.length += tokens[0].length;
-        return Tensor.of(Shape.of(tokens.length, config.vocab()), logits, device);
+        return Tensor.of(Shape.of(batch, vocab), logits, device);
     }
 
     /**
@@ -333,46 +406,84 @@ public final class Qwen35 implements LanguageModel, SelfDrafting, AutoCloseable 
         if (tokens.length != cache.rows.length) {
             throw new IllegalArgumentException(tokens.length + " sequences for a state of " + cache.rows.length);
         }
+        int batch = tokens.length;
         int steps = tokens[0].length;
         int v = config.vocab();
-        float[] logits = new float[tokens.length * steps * v];
-        for (int b = 0; b < tokens.length; b++) {
+        if (onDevice != null) {
+            Tensor[] perRow = new Tensor[batch];
+            for (int b = 0; b < batch; b++) {
+                Row row = cache.rows[b];
+                List<Tensor> parts = new ArrayList<>();
+                for (int from = 0; from < steps; from += DEVICE_CHUNK) {
+                    int[] ids = Arrays.copyOfRange(tokens[b], from, Math.min(steps, from + DEVICE_CHUNK));
+                    parts.add(forwardOnDevice(row, embedded(ids), ids.length, true, true));
+                }
+                if (parts.size() == 1) {
+                    perRow[b] = parts.getFirst();
+                } else {
+                    Tensor joined = Tensor.concat(0, parts.toArray(Tensor[]::new));
+                    Tensor.evaluate(List.of(joined));
+                    for (Tensor p : parts) {
+                        p.release();
+                    }
+                    perRow[b] = joined;
+                }
+                if (batch > 1) {
+                    Tensor saved = perRow[b].slice(0, steps - 1, steps);
+                    Tensor.evaluate(List.of(saved));
+                    if (row.lastLogitsDevice != null) {
+                        row.lastLogitsDevice.release();
+                    }
+                    row.lastLogitsDevice = saved;
+                } else if (row.lastLogitsDevice != null) {
+                    row.lastLogitsDevice.release();
+                    row.lastLogitsDevice = null;
+                }
+                row.lastLogits = null;
+            }
+            cache.length += steps;
+            if (batch == 1) {
+                return perRow[0].reshape(1, steps, v);
+            }
+            Tensor out = Tensor.concat(0, perRow).reshape(batch, steps, v);
+            Tensor.evaluate(List.of(out));
+            for (Tensor r : perRow) {
+                r.release();
+            }
+            return out;
+        }
+        float[] logits = new float[batch * steps * v];
+        for (int b = 0; b < batch; b++) {
             Row row = cache.rows[b];
             for (int from = 0; from < steps; from += CHUNK) {
                 int[] ids = Arrays.copyOfRange(tokens[b], from, Math.min(steps, from + CHUNK));
-                float[] all = forward(row, ids, true);
+                float[] all = forwardHost(row, ids, true, true);
                 System.arraycopy(all, 0, logits, (b * steps + from) * v, all.length);
                 row.lastLogits = Arrays.copyOfRange(all, all.length - v, all.length);
             }
         }
         cache.length += steps;
-        return Tensor.of(Shape.of(tokens.length, steps, v), logits, device);
+        return Tensor.of(Shape.of(batch, steps, v), logits, device);
     }
 
-    /** Reads {@code ids} after what {@code row} read; returns the logits after the last. */
-    private float[] forward(Row row, int[] ids) {
-        return forward(row, ids, false);
-    }
-
-    /** Reads {@code ids} after what {@code row} read; the logits after the last, or after each. */
-    private float[] forward(Row row, int[] ids, boolean each) {
+    /** Host forward pass; skips the output projection when {@code wantLogits} is false. */
+    private float[] forwardHost(Row row, int[] ids, boolean each, boolean wantLogits) {
         int n = ids.length;
         int d = config.embd();
         float[] x = embedded(ids);
-        if (onDevice != null) {
-            return forwardOnDevice(row, x, n, each);
-        }
         for (int i = 0; i < blocks.length; i++) {
             blocks[i].forward(x, n, row, i, config);
+        }
+        row.position += n;
+        if (!wantLogits) {
+            return null;
         }
         int rows = each ? n : 1;
         float[] h = Arrays.copyOfRange(x, (n - rows) * d, n * d);
         for (int t = 0; t < rows; t++) {
             rmsNorm(h, t * d, d, outputNorm, config.eps());
         }
-        float[] out = output.apply(h, rows);
-        row.position += n;
-        return out;
+        return output.apply(h, rows);
     }
 
     /** The embeddings of {@code ids}, {@code [n, embd]}. */
@@ -391,10 +502,11 @@ public final class Qwen35 implements LanguageModel, SelfDrafting, AutoCloseable 
     }
 
     /**
-     * The blocks and the output on the device: one upload of the embeddings, one download of
-     * the logits, and every step between them recorded for the device without waiting.
+     * The blocks and (when {@code wantLogits}) the output on the device: one upload of the
+     * embeddings, every step between them recorded for the device without waiting, and the
+     * logits left on the device.
      */
-    private float[] forwardOnDevice(Row row, float[] embedded, int n, boolean each) {
+    private Tensor forwardOnDevice(Row row, float[] embedded, int n, boolean each, boolean wantLogits) {
         Config c = config;
         int d = c.embd();
         Tensor x = Tensor.of(Shape.of(n, d), embedded, device);
@@ -421,7 +533,7 @@ public final class Qwen35 implements LanguageModel, SelfDrafting, AutoCloseable 
                 }
             } else {
                 if (rope == null) {
-                    rope = rope(row.position, n, c, device);
+                    rope = rope(row.position, n);
                 }
                 y = b.attention().forward(h, n, row.attentionOnDevice(i), rope, w, c, keep, dead);
             }
@@ -453,7 +565,7 @@ public final class Qwen35 implements LanguageModel, SelfDrafting, AutoCloseable 
             dead.clear();
         }
         int rows = each ? n : 1;
-        Tensor normed;
+        Tensor logits = null;
         if (row.drafting && mtp != null) {
             // every token's normalized state, for the draft block's next pairs
             Tensor all = rmsNorm(x, outputNormOnDevice, c.eps());
@@ -461,36 +573,86 @@ public final class Qwen35 implements LanguageModel, SelfDrafting, AutoCloseable 
                 row.hiddenStart = row.position;
             }
             row.hidden.add(all);
-            normed = rows == n ? all : dead(dead, all.slice(0, n - rows, n));
-        } else {
+            if (wantLogits) {
+                Tensor normed = rows == n ? all : dead(dead, all.slice(0, n - rows, n));
+                logits = output.apply(normed, dead);
+                Tensor.evaluate(List.of(all, logits));
+            } else {
+                Tensor.evaluate(List.of(all));
+            }
+        } else if (wantLogits) {
             Tensor last = rows == n ? x : dead(dead, x.slice(0, n - rows, n));
-            normed = dead(dead, rmsNorm(last, outputNormOnDevice, c.eps()));
+            Tensor normed = dead(dead, rmsNorm(last, outputNormOnDevice, c.eps()));
+            logits = output.apply(normed, dead);
+            Tensor.evaluate(List.of(logits));
         }
-        Tensor logits = output.apply(normed, dead);
-        float[] out = logits.toArray();
         row.lastN = keep ? n : 0;
         dead.add(x);
         if (rope != null) {
             dead.addAll(List.of(rope));
         }
-        Tensor.release(dead, List.of());
+        Tensor.release(dead, logits == null ? List.of() : List.of(logits));
         row.position += n;
-        return out;
+        return logits;
     }
 
     /** The cosines and sines of the rotary positions {@code [n, ropeDim / 2]} from {@code position}. */
-    private static Tensor[] rope(int position, int n, Config c, Device device) {
-        int half = c.ropeDim() / 2;
+    private Tensor[] rope(int position, int n) {
+        int half = ropeInv.length;
+        if (half > 0 && n > 0 && position >= 0 && position + n <= MAX_ROPE_TABLE) {
+            RopeTable tbl = ropeTable(position + n);
+            Tensor c = tbl.cos.slice(0, position, position + n).reshape(n * half);
+            Tensor s = tbl.sin.slice(0, position, position + n).reshape(n * half);
+            Tensor.evaluate(List.of(c, s));
+            return new Tensor[] {c, s};
+        }
         float[] cos = new float[Math.max(1, n * half)];
         float[] sin = new float[cos.length];
         for (int t = 0; t < n; t++) {
             for (int i = 0; i < half; i++) {
-                double theta = (position + t) * Math.pow(c.ropeBase(), -2.0 * i / c.ropeDim());
+                double theta = (position + t) * ropeInv[i];
                 cos[t * half + i] = (float) Math.cos(theta);
                 sin[t * half + i] = (float) Math.sin(theta);
             }
         }
         return new Tensor[] {Tensor.of(Shape.of(cos.length), cos, device), Tensor.of(Shape.of(sin.length), sin, device)};
+    }
+
+    /** Returns an on-device cos/sin table covering at least {@code needed} positions, growing on demand. */
+    private RopeTable ropeTable(int needed) {
+        RopeTable tbl = ropeTable;
+        if (tbl != null && tbl.capacity >= needed) {
+            return tbl;
+        }
+        synchronized (this) {
+            tbl = ropeTable;
+            if (tbl != null && tbl.capacity >= needed) {
+                return tbl;
+            }
+            int half = ropeInv.length;
+            int cap = Math.min(MAX_ROPE_TABLE,
+                    Math.max(ROPE_TABLE_CHUNK, ((needed + ROPE_TABLE_CHUNK - 1) / ROPE_TABLE_CHUNK) * ROPE_TABLE_CHUNK));
+            if (tbl != null) {
+                cap = Math.min(MAX_ROPE_TABLE, Math.max(cap, tbl.capacity * 2));
+            }
+            float[] cos = new float[cap * half];
+            float[] sin = new float[cap * half];
+            for (int p = 0; p < cap; p++) {
+                int row = p * half;
+                for (int i = 0; i < half; i++) {
+                    double theta = p * ropeInv[i];
+                    cos[row + i] = (float) Math.cos(theta);
+                    sin[row + i] = (float) Math.sin(theta);
+                }
+            }
+            Shape shape = Shape.of(cap, half);
+            Tensor c = Tensor.of(shape, cos, device);
+            Tensor s = Tensor.of(shape, sin, device);
+            Tensor.evaluate(List.of(c, s));
+            RopeTable built = new RopeTable(cap, c, s);
+            ropeTable = built;
+            return built;
+        }
     }
 
     /** RMSNorm over the rows, in one kernel where the device has it. */
@@ -550,19 +712,35 @@ public final class Qwen35 implements LanguageModel, SelfDrafting, AutoCloseable 
         if (row.hidden.isEmpty()) {
             throw new IllegalStateException("the model computed no state since the last draft");
         }
-        Tensor h = row.hidden.size() == 1 ? row.hidden.getFirst()
-                : Tensor.concat(0, row.hidden.toArray(Tensor[]::new));
-        if (h.shape().dim(0) != tokens.length) {
-            throw new IllegalArgumentException(tokens.length + " tokens for " + h.shape().dim(0) + " states");
+        int total = 0;
+        for (Tensor t : row.hidden) {
+            total += t.shape().dim(0);
+        }
+        if (total != tokens.length) {
+            throw new IllegalArgumentException(tokens.length + " tokens for " + total + " states");
         }
         row.mtpCache.cut(row.mtpLength);
         int at = row.hiddenStart;
-        float[] logits = mtp.forward(this, row, h, tokens, at, best);
-        if (row.hidden.size() > 1) {
-            h.release();
-        }
-        for (Tensor t : row.hidden) {
-            t.release();
+        int offset = 0;
+        float[] logits = null;
+        // process stored hidden chunks incrementally (capped at DEVICE_CHUNK) so long prompts
+        // never materialize a full-prompt concatenation in VRAM
+        for (int i = 0; i < row.hidden.size(); i++) {
+            Tensor chunk = row.hidden.get(i);
+            int rows = chunk.shape().dim(0);
+            for (int from = 0; from < rows; from += DEVICE_CHUNK) {
+                int to = Math.min(rows, from + DEVICE_CHUNK);
+                int len = to - from;
+                boolean lastChunk = offset + len == tokens.length;
+                Tensor part = from == 0 && to == rows ? chunk : chunk.slice(0, from, to);
+                int[] partTokens = Arrays.copyOfRange(tokens, offset, offset + len);
+                logits = mtp.forward(this, row, part, partTokens, at + offset, best, lastChunk);
+                if (part != chunk) {
+                    part.release();
+                }
+                offset += len;
+            }
+            chunk.release();
         }
         row.hidden.clear();
         row.mtpLength = row.mtpCache.length();
@@ -582,7 +760,7 @@ public final class Qwen35 implements LanguageModel, SelfDrafting, AutoCloseable 
 
     private float[] draftNext(State state, int token, boolean best) {
         Row row = draftRow(state);
-        float[] logits = mtp.forward(this, row, row.mtpHidden, new int[] {token}, row.mtpNext, best);
+        float[] logits = mtp.forward(this, row, row.mtpHidden, new int[] {token}, row.mtpNext, best, true);
         row.mtpNext++;
         return logits;
     }
@@ -629,10 +807,11 @@ public final class Qwen35 implements LanguageModel, SelfDrafting, AutoCloseable 
         }
 
         /**
-         * Reads pairs of states {@code h} and the tokens after them from position {@code at}; the
-         * guess after the last: its logits, or with {@code best} only the best token's index.
+         * Reads pairs of states {@code h} and the tokens after them from position {@code at};
+         * when {@code wantOutput}, returns the guess after the last (its logits, or with
+         * {@code best} only the best token's index) and saves {@code row.mtpHidden}.
          */
-        float[] forward(Qwen35 model, Row row, Tensor h, int[] tokens, int at, boolean best) {
+        float[] forward(Qwen35 model, Row row, Tensor h, int[] tokens, int at, boolean best, boolean wantOutput) {
             Config c = model.config;
             Device device = model.device;
             int m = tokens.length;
@@ -641,10 +820,15 @@ public final class Qwen35 implements LanguageModel, SelfDrafting, AutoCloseable 
             Tensor joined = dead(dead, Tensor.concat(1, dead(dead, rmsNorm(e, enorm, c.eps())),
                     dead(dead, rmsNorm(h, hnorm, c.eps()))));
             Tensor x = eh.apply(joined, dead);
-            Tensor[] rope = rope(at + MTP_SHIFT, m, c, device);
+            Tensor[] rope = model.rope(at + MTP_SHIFT, m);
             dead.addAll(List.of(rope));
             Tensor y = attention.forward(dead(dead, rmsNorm(x, w.attnNorm(), c.eps())), m, row.mtpCache, rope, w, c,
                     false, dead);
+            if (!wantOutput) {
+                Tensor.evaluate(List.of(y));
+                Tensor.release(dead, List.of(h));
+                return null;
+            }
             x = dead(dead, x.add(y));
             Tensor hh = dead(dead, rmsNorm(x, w.postNorm(), c.eps()));
             Tensor gate = ffn.gate().apply(hh, dead);
@@ -2164,6 +2348,7 @@ public final class Qwen35 implements LanguageModel, SelfDrafting, AutoCloseable 
         final Object[] layers;
         int position;
         float[] lastLogits;
+        Tensor lastLogitsDevice;
         /** Tokens of the last pass that {@link State#truncate} can go back over; 0 for none. */
         int lastN;
         /** Whether the passes keep their normalized states for the draft block. */
@@ -2218,6 +2403,7 @@ public final class Qwen35 implements LanguageModel, SelfDrafting, AutoCloseable 
             tensors().forEach(Tensor::release);
             hidden.clear();
             mtpHidden = null;
+            lastLogitsDevice = null;
             java.util.Arrays.fill(layers, null);
         }
 
@@ -2245,6 +2431,9 @@ public final class Qwen35 implements LanguageModel, SelfDrafting, AutoCloseable 
             if (mtpHidden != null) {
                 all.add(mtpHidden);
             }
+            if (lastLogitsDevice != null) {
+                all.add(lastLogitsDevice);
+            }
             all.remove(null);
             return all;
         }
@@ -2271,6 +2460,10 @@ public final class Qwen35 implements LanguageModel, SelfDrafting, AutoCloseable 
                 } else if (layers[i] instanceof RecurrentOnDevice s) {
                     r.layers[i] = new RecurrentOnDevice(s, written, after);
                 }
+            }
+            if (lastLogitsDevice != null) {
+                r.lastLogitsDevice = lastLogitsDevice.copy();
+                written.add(r.lastLogitsDevice);
             }
             Tensor.evaluate(written);
             after.forEach(Tensor::release);
@@ -2307,6 +2500,7 @@ public final class Qwen35 implements LanguageModel, SelfDrafting, AutoCloseable 
             for (int i = 0; i < which.length; i++) {
                 r[i] = rows[which[i]].copy();
             }
+            close();
             return new Cache(r, length);
         }
 
@@ -2365,6 +2559,10 @@ public final class Qwen35 implements LanguageModel, SelfDrafting, AutoCloseable 
                 row.position -= dropped;
                 row.lastN = 0;
                 row.lastLogits = null;
+                if (row.lastLogitsDevice != null) {
+                    row.lastLogitsDevice.release();
+                    row.lastLogitsDevice = null;
+                }
                 if (!row.hidden.isEmpty()) {
                     Tensor last = row.hidden.removeLast();
                     int rows = last.shape().dim(0) - dropped;

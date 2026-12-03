@@ -1721,11 +1721,31 @@ public final class Functional {
         if (sinks.shape().size() != heads) {
             throw new IllegalArgumentException(sinks.shape() + " sinks for " + heads + " heads");
         }
+        int keys = k.shape().dim(2);
+        if (FUSED && queries > 0 && keys > 0
+                && !(q.requiresGrad() || k.requiresGrad() || v.requiresGrad() || sinks.requiresGrad())
+                && q.value().dtype() == k.value().dtype() && q.value().dtype() == v.value().dtype()) {
+            try {
+                Tensor[] r = null;
+                if (bias != null && Tensor.hasAttentionWithBias(q.value(), k.value(), v.value())) {
+                    r = Tensor.attention(q.value(), k.value(), v.value(), bias, scale, false);
+                } else if (bias == null && Tensor.hasAttention(q.value(), k.value(), v.value(), false)) {
+                    r = Tensor.attention(q.value(), k.value(), v.value(), scale, false);
+                }
+                if (r != null) {
+                    DType acc = r[0].dtype() == DType.FLOAT64 ? DType.FLOAT64 : DType.FLOAT32;
+                    Tensor sink = sinks.value().to(acc).reshape(1, heads, 1);
+                    Tensor keep = r[1].to(acc).sub(sink).sigmoid().reshape(batch, heads, queries, 1).to(r[0].dtype());
+                    return Var.of(r[0].mul(keep));
+                }
+            } catch (UnsupportedOperationException | IllegalArgumentException e) {
+                // this backend, type, size or bias shape has no fused kernel
+            }
+        }
         if (kvHeads != heads) {
             k = repeatHeads(k, heads / kvHeads);
             v = repeatHeads(v, heads / kvHeads);
         }
-        int keys = k.shape().dim(2);
         Var scores = q.matmul(k.transpose()).mul(scale);
         if (bias != null) {
             scores = scores.add(bias);

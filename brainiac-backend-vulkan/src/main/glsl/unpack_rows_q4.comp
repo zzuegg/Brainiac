@@ -1,0 +1,16 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+#include "packed.glsl"
+// z = the values of 4-bit rows (see QuantizedRows): signed 4-bit level times its row's scale.
+layout(local_size_x = GROUP) in;
+layout(push_constant) uniform P { InWords q; InFloats scales; Buf z; uint cols; uint total; } p;
+void main() {
+    uint i = gid();
+    if (i >= p.total) return;
+    uint row = i / p.cols;
+    uint col = i % p.cols;
+    uint word = p.q.v[row * (p.cols >> 3) + (col >> 3)];
+    int level = bitfieldExtract(int(word), int((col & 7u) << 2), 4);
+    STORE(p.z, i, ACC(level) * ACC(p.scales.v[row]));
+}

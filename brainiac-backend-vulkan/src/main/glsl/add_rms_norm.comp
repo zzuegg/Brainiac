@@ -22,7 +22,7 @@ void main() {
     for (uint t = lid; t < p.cols; t += GROUP) {
         ACC v = ACC(LOAD(p.x, base + t)) + ACC(LOAD(p.r, base + t));
         STORE(p.s, base + t, v);
-        float f = float(LOAD(p.s, base + t));   // as stored: this invocation's own write
+        float f = ROUND(float(v));
         acc += f * f;
     }
     part[lid] = acc;

@@ -450,6 +450,47 @@ template <class D> __device__ void argmax_k(const typename D::T* x, typename D::
     }
 }
 
+// argmax of few long rows (a vocabulary's logits): a block per row, each thread scanning every
+// GROUP-th value, then the threads' bests combined, the first index winning a tie
+template <class D> __device__ void argmax_block_k(const typename D::T* x, typename D::T* y, i64 rows, i64 len,
+        i64 inner) {
+    typedef typename D::A A;
+    __shared__ A values[GROUP];
+    __shared__ i64 indices[GROUP];
+    for (i64 r = blockIdx.x; r < rows; r += gridDim.x) {
+        i64 base = (r / inner) * len * inner + r % inner;
+        i64 best = -1;
+        A bestValue = A(0);
+        for (i64 t = threadIdx.x; t < len; t += GROUP) {
+            A v = D::ld(x, base + t * inner);
+            if (best < 0 || v > bestValue) {
+                best = t;
+                bestValue = v;
+            }
+        }
+        values[threadIdx.x] = bestValue;
+        indices[threadIdx.x] = best;
+        __syncthreads();
+        for (int s = GROUP / 2; s > 0; s >>= 1) {
+            if (threadIdx.x < s) {
+                i64 oi = indices[threadIdx.x + s];
+                i64 mi = indices[threadIdx.x];
+                A ov = values[threadIdx.x + s];
+                A mv = values[threadIdx.x];
+                if (oi >= 0 && (mi < 0 || ov > mv || (ov == mv && oi < mi))) {
+                    values[threadIdx.x] = ov;
+                    indices[threadIdx.x] = oi;
+                }
+            }
+            __syncthreads();
+        }
+        if (threadIdx.x == 0) {
+            D::st(y, r, A(indices[0]));
+        }
+        __syncthreads();
+    }
+}
+
 // RMSNorm, one block per row: y = round(x / sqrt(mean(x^2) + eps)) * w, in float
 template <class D> __device__ void rms_norm_k(const typename D::T* x, const typename D::T* w, typename D::T* y,
         i64 rows, int cols, float eps) {
@@ -474,6 +515,39 @@ template <class D> __device__ void rms_norm_k(const typename D::T* x, const type
         for (int t = threadIdx.x; t < cols; t += GROUP) {
             float n = (float) D::round((typename D::A) ((float) D::ld(x, base + t) / d));
             D::st(y, base + t, (typename D::A) (n * (float) D::ld(w, t)));
+        }
+        __syncthreads();
+    }
+}
+
+// a residual add and the RMSNorm after it, one block per row: sum = x + r as an add stores it,
+// y the RMSNorm of the stored sum.
+template <class D> __device__ void add_rms_norm_k(const typename D::T* x, const typename D::T* res,
+        const typename D::T* w, typename D::T* sum, typename D::T* y, i64 rows, int cols, float eps) {
+    typedef typename D::A A;
+    __shared__ float part[GROUP / 32];
+    for (i64 r = blockIdx.x; r < rows; r += gridDim.x) {
+        i64 base = r * cols;
+        float acc = 0;
+        for (int t = threadIdx.x; t < cols; t += GROUP) {
+            A s = (A) D::ld(x, base + t) + (A) D::ld(res, base + t);
+            D::st(sum, base + t, s);
+            float v = (float) D::round(s);
+            acc += v * v;
+        }
+        acc = warp_reduce(0, acc);
+        if ((threadIdx.x & 31) == 0) {
+            part[threadIdx.x >> 5] = acc;
+        }
+        __syncthreads();
+        float total = 0;
+        for (int i = 0; i < GROUP / 32; i++) {
+            total += part[i];
+        }
+        float d = sqrtf(total / (float) cols + eps);
+        for (int t = threadIdx.x; t < cols; t += GROUP) {
+            float n = (float) D::round((A) ((float) D::ld(sum, base + t) / d));
+            D::st(y, base + t, (A) (n * (float) D::ld(w, t)));
         }
         __syncthreads();
     }
@@ -585,11 +659,24 @@ template <class D> __device__ void matmul_k(const typename D::T* a, const typena
 
 // ---------------------------------------------------------------- products of few rows
 
+#define FEW_ROWS 16
+#define FEW_TILE 64
+
 // The weights of a few-row product: a dense row-major [k, n] matrix
 template <class D> struct DenseWeights {
     const typename D::T* p;
     i64 n;
     __device__ __forceinline__ typename D::A load(i64 r, i64 c) const { return D::ld(p, r * n + c); }
+    template <class A, int R> __device__ __forceinline__ void accumulate(
+            int t, int len, i64 c, const A (&as)[R][FEW_TILE], A (&acc)[R]) const {
+        for (int kk = 0; kk < len; kk++) {
+            A wv = (A) D::ld(p, (i64) (t + kk) * n + c);
+#pragma unroll
+            for (int r = 0; r < R; r++) {
+                acc[r] += as[r][kk] * wv;
+            }
+        }
+    }
 };
 
 // ... or a packed one (PackedMatrix): levels of 2 to 8 bits, two to a byte as nibbles when
@@ -614,48 +701,113 @@ struct PackedWeights {
         float v = level(r, c) * scales[s];
         return offsets ? v + offsets[s] : v;
     }
+    __device__ __forceinline__ static float q4_magic_signed(unsigned u4) {
+        return __uint_as_float(0x4B000000u | (u4 ^ 8u)) - 8388616.0f;
+    }
+    template <class A, int R> __device__ __forceinline__ void accumulate(
+            int t, int len, i64 c, const A (&as)[R][FEW_TILE], A (&acc)[R]) const {
+        int kk = 0;
+        while (kk < len) {
+            int r0 = t + kk;
+            int g = r0 / group;
+            int rem = group - (r0 - g * group);
+            int stop = min(len, kk + rem);
+            i64 s = (i64) g * n + c;
+            A sc = (A) scales[s];
+            A off = offsets ? (A) offsets[s] : (A) 0;
+            A part[R];
+            A asum[R];
+#pragma unroll
+            for (int r = 0; r < R; r++) {
+                part[r] = (A) 0;
+                asum[r] = (A) 0;
+            }
+            if (nibbles) {
+                if ((r0 & 1) != 0 && kk < stop) {
+                    unsigned ub = (unsigned char) levels[(i64) (r0 >> 1) * n + c];
+                    A wv = (A) q4_magic_signed(ub >> 4);
+#pragma unroll
+                    for (int r = 0; r < R; r++) {
+                        A x = as[r][kk];
+                        part[r] += x * wv;
+                        asum[r] += x;
+                    }
+                    kk++;
+                }
+                while (kk + 1 < stop) {
+                    unsigned ub = (unsigned char) levels[(i64) ((t + kk) >> 1) * n + c];
+                    A w0 = (A) q4_magic_signed(ub & 15u);
+                    A w1 = (A) q4_magic_signed(ub >> 4);
+#pragma unroll
+                    for (int r = 0; r < R; r++) {
+                        A x0 = as[r][kk];
+                        A x1 = as[r][kk + 1];
+                        part[r] += x0 * w0 + x1 * w1;
+                        asum[r] += x0 + x1;
+                    }
+                    kk += 2;
+                }
+                if (kk < stop) {
+                    unsigned ub = (unsigned char) levels[(i64) ((t + kk) >> 1) * n + c];
+                    A wv = (A) q4_magic_signed(ub & 15u);
+#pragma unroll
+                    for (int r = 0; r < R; r++) {
+                        A x = as[r][kk];
+                        part[r] += x * wv;
+                        asum[r] += x;
+                    }
+                    kk++;
+                }
+            } else {
+                for (; kk < stop; kk++) {
+                    A wv = (A) levels[(i64) (t + kk) * n + c];
+#pragma unroll
+                    for (int r = 0; r < R; r++) {
+                        A x = as[r][kk];
+                        part[r] += x * wv;
+                        asum[r] += x;
+                    }
+                }
+            }
+#pragma unroll
+            for (int r = 0; r < R; r++) {
+                acc[r] += part[r] * sc + asum[r] * off;
+            }
+        }
+    }
 };
 
-#define FEW_ROWS 16
-#define FEW_TILE 64
-
-// out[m, n] = a[m, k] x w[k, n] for m <= FEW_ROWS: a thread per column, each reading its column
+// out[m, n] = a[m, k] x w[k, n] for m <= R: a thread per column, each reading its column
 // of w once for every row of a. Blocks over columns (x) and pieces of k (y); with several pieces
 // each writes float partial sums to part[piece, m, n], added up in order by few_sum.
-template <class D, class W> __device__ void few_k(const typename D::T* a, W w, float* part, typename D::T* out,
+template <class D, class W, int R> __device__ void few_k(const typename D::T* a, W w, float* part, typename D::T* out,
         int m, int k, int n, int chunk) {
     typedef typename D::A A;
-    __shared__ A as[FEW_ROWS][FEW_TILE];
+    __shared__ A as[R][FEW_TILE];
     i64 c = (i64) blockIdx.x * GROUP + threadIdx.x;
-    int k0 = blockIdx.y * chunk;
-    int k1 = min(k, k0 + chunk);
-    A acc[FEW_ROWS];
+    i64 k0 = (i64) blockIdx.y * chunk;
+    i64 k1 = min((i64) k, k0 + chunk);
+    A acc[R];
 #pragma unroll
-    for (int r = 0; r < FEW_ROWS; r++) {
+    for (int r = 0; r < R; r++) {
         acc[r] = A(0);
     }
-    for (int t = k0; t < k1; t += FEW_TILE) {
-        int len = min(FEW_TILE, k1 - t);
-        for (int i = threadIdx.x; i < FEW_ROWS * FEW_TILE; i += GROUP) {
+    for (i64 t = k0; t < k1; t += FEW_TILE) {
+        int len = (int) min((i64) FEW_TILE, k1 - t);
+        for (int i = threadIdx.x; i < R * FEW_TILE; i += GROUP) {
             int r = i / FEW_TILE;
             int kk = i % FEW_TILE;
             as[r][kk] = r < m && kk < len ? D::ld(a, (i64) r * k + t + kk) : A(0);
         }
         __syncthreads();
         if (c < n) {
-            for (int kk = 0; kk < len; kk++) {
-                A wv = (A) w.load(t + kk, c);
-#pragma unroll
-                for (int r = 0; r < FEW_ROWS; r++) {
-                    acc[r] += as[r][kk] * wv;
-                }
-            }
+            w.template accumulate<A, R>((int) t, len, c, as, acc);
         }
         __syncthreads();
     }
     if (c < n) {
 #pragma unroll
-        for (int r = 0; r < FEW_ROWS; r++) {
+        for (int r = 0; r < R; r++) {
             if (r >= m) {
                 break;
             }
@@ -693,10 +845,18 @@ template <class D> __device__ void unpack_packed_k(PackedWeights w, typename D::
 // j <= i + tk - tq. A warp per query row (and piece of its keys), lane l holding dimensions
 // l, l + 32, ... of q and of the output, so heads up to 32 * ATT_LANES.
 #define ATT_LANES 8
+#define ATT_KEYS 4
 
 __device__ __forceinline__ float warp_sum(float v) {
     for (int o = 16; o > 0; o >>= 1) {
         v += __shfl_xor_sync(0xffffffffu, v, o);
+    }
+    return v;
+}
+
+__device__ __forceinline__ float warp_max(float v) {
+    for (int o = 16; o > 0; o >>= 1) {
+        v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
     }
     return v;
 }
@@ -712,6 +872,7 @@ struct AttShape {
     int dv;
     float scale;
     int causal;
+    int kvStride;
 };
 
 // the last key query i sees, plus one
@@ -734,7 +895,7 @@ template <class D> __device__ void attention_k(const typename D::T* q, const typ
     i64 bh = r / s.tq;
     int h = (int) (bh % s.heads);
     i64 b = bh / s.heads;
-    i64 kvRow = (b * s.kvHeads + h / (s.heads / s.kvHeads)) * s.tk;
+    i64 kvRow = (b * s.kvHeads + h / (s.heads / s.kvHeads)) * s.kvStride;
     float qv[ATT_LANES];
     float acc[ATT_LANES];
 #pragma unroll
@@ -743,36 +904,66 @@ template <class D> __device__ void attention_k(const typename D::T* q, const typ
         qv[t] = d < s.dk ? (float) D::ld(q, r * s.dk + d) : 0.0f;
         acc[t] = 0.0f;
     }
+    const float LOG2E = 1.4426950408889634f;
+    const float LN2 = 0.6931471805599453f;
+    float scale2 = s.scale * LOG2E;
     float m = neg_inf();
     float l = 0.0f;
     int end = min(key_end(s, i), (p + 1) * chunk);
-    for (int j = p * chunk; j < end; j++) {
-        const typename D::T* kr = k + (kvRow + j) * s.dk;
-        float dot = 0.0f;
+    for (int j0 = p * chunk; j0 < end; j0 += ATT_KEYS) {
+        float score[ATT_KEYS];
 #pragma unroll
-        for (int t = 0; t < ATT_LANES; t++) {
-            int d = lane + 32 * t;
-            if (d < s.dk) {
-                dot += qv[t] * (float) D::ld(kr, d);
+        for (int u = 0; u < ATT_KEYS; u++) {
+            int j = min(j0 + u, end - 1);
+            const typename D::T* kr = k + (kvRow + j) * s.dk;
+            float dot = 0.0f;
+#pragma unroll
+            for (int t = 0; t < ATT_LANES; t++) {
+                int d = lane + 32 * t;
+                if (d < s.dk) {
+                    dot += qv[t] * (float) D::ld(kr, d);
+                }
             }
+            score[u] = dot;
         }
-        float score = warp_sum(dot) * s.scale;
-        if (hasBias) {
-            score += (float) D::ld(bias, b * b0 + h * b1 + i * b2 + j * b3);
+        float mNew = m;
+#pragma unroll
+        for (int u = 0; u < ATT_KEYS; u++) {
+            int j = j0 + u;
+            float sc = warp_sum(score[u]) * scale2;
+            if (j >= end) {
+                sc = neg_inf();
+            } else if (hasBias) {
+                sc += (float) D::ld(bias, b * b0 + h * b1 + i * b2 + j * b3) * LOG2E;
+            }
+            score[u] = sc;
+            mNew = fmaxf(mNew, sc);
         }
-        if (score == neg_inf()) {
+        if (mNew == neg_inf()) {
             continue;
         }
-        float mNew = fmaxf(m, score);
-        float correction = expf(m - mNew);
-        float weight = expf(score - mNew);
-        l = l * correction + weight;
-        const typename D::T* vr = v + (kvRow + j) * s.dv;
+        bool grown = mNew != m;
+        float correction = grown ? exp2f(m - mNew) : 1.0f;
+        float weight[ATT_KEYS];
+        if (grown) {
+            l *= correction;
+        }
+#pragma unroll
+        for (int u = 0; u < ATT_KEYS; u++) {
+            weight[u] = score[u] == neg_inf() ? 0.0f : exp2f(score[u] - mNew);
+            l += weight[u];
+        }
 #pragma unroll
         for (int t = 0; t < ATT_LANES; t++) {
             int d = lane + 32 * t;
             if (d < s.dv) {
-                acc[t] = acc[t] * correction + weight * (float) D::ld(vr, d);
+                float a = grown ? acc[t] * correction : acc[t];
+#pragma unroll
+                for (int u = 0; u < ATT_KEYS; u++) {
+                    int j = min(j0 + u, end - 1);
+                    a += weight[u] * (float) D::ld(v + (kvRow + j) * s.dv, d);
+                }
+                acc[t] = a;
             }
         }
         m = mNew;
@@ -786,7 +977,7 @@ template <class D> __device__ void attention_k(const typename D::T* q, const typ
             }
         }
         if (lane == 0) {
-            D::st(lse, r, l > 0 ? m + logf(l) : neg_inf());
+            D::st(lse, r, l > 0 ? m * LN2 + logf(l) : neg_inf());
         }
     } else {
         float* pp = part + w * (s.dv + 2);
@@ -812,32 +1003,46 @@ template <class D> __device__ void attention_combine_k(const float* part, typena
     if (r >= rows) {
         return;
     }
-    const float* pr = part + r * parts * (dv + 2);
+    const float LN2 = 0.6931471805599453f;
+    int stride = dv + 2;
+    const float* pr = part + r * parts * stride;
     float m = neg_inf();
-    for (int p = 0; p < parts; p++) {
-        if (pr[p * (dv + 2) + 1] > 0) {
-            m = fmaxf(m, pr[p * (dv + 2)]);
+    for (int p = lane; p < parts; p += 32) {
+        if (pr[p * stride + 1] > 0) {
+            m = fmaxf(m, pr[p * stride]);
         }
     }
+    m = warp_max(m);
     float l = 0.0f;
-    for (int p = 0; p < parts; p++) {
-        float lp = pr[p * (dv + 2) + 1];
-        if (lp > 0) {
-            l += lp * expf(pr[p * (dv + 2)] - m);
-        }
+    float acc[ATT_LANES];
+#pragma unroll
+    for (int t = 0; t < ATT_LANES; t++) {
+        acc[t] = 0.0f;
     }
-    for (int d = lane; d < dv; d += 32) {
-        float acc = 0.0f;
-        for (int p = 0; p < parts; p++) {
-            const float* pp = pr + p * (dv + 2);
-            if (pp[1] > 0) {
-                acc += pp[2 + d] * expf(pp[0] - m);
+    for (int p = 0; p < parts; p++) {
+        const float* pp = pr + p * stride;
+        float lp = pp[1];
+        if (lp > 0) {
+            float w = exp2f(pp[0] - m);
+            l += lp * w;
+#pragma unroll
+            for (int t = 0; t < ATT_LANES; t++) {
+                int d = lane + 32 * t;
+                if (d < dv) {
+                    acc[t] += pp[2 + d] * w;
+                }
             }
         }
-        D::st(out, r * dv + d, l > 0 ? acc / l : 0.0f);
+    }
+#pragma unroll
+    for (int t = 0; t < ATT_LANES; t++) {
+        int d = lane + 32 * t;
+        if (d < dv) {
+            D::st(out, r * dv + d, l > 0 ? acc[t] / l : 0.0f);
+        }
     }
     if (lane == 0) {
-        D::st(lse, r, l > 0 ? m + logf(l) : neg_inf());
+        D::st(lse, r, l > 0 ? m * LN2 + logf(l) : neg_inf());
     }
 }
 
@@ -889,14 +1094,14 @@ template <class D> __device__ void attention_dq_k(const typename D::T* q, const 
     for (int j = 0; j < end; j++) {
         const typename D::T* kr = k + (kvRow + j) * s.dk;
         const typename D::T* vr = v + (kvRow + j) * s.dv;
+        float kv[ATT_LANES];
         float dot = 0.0f;
         float dp = 0.0f;
 #pragma unroll
         for (int t = 0; t < ATT_LANES; t++) {
             int d = lane + 32 * t;
-            if (d < s.dk) {
-                dot += qv[t] * (float) D::ld(kr, d);
-            }
+            kv[t] = d < s.dk ? (float) D::ld(kr, d) : 0.0f;
+            dot += qv[t] * kv[t];
             if (d < s.dv) {
                 dp += gv[t] * (float) D::ld(vr, d);
             }
@@ -905,10 +1110,7 @@ template <class D> __device__ void attention_dq_k(const typename D::T* q, const 
         float ds = pw * (warp_sum(dp) - dl);
 #pragma unroll
         for (int t = 0; t < ATT_LANES; t++) {
-            int d = lane + 32 * t;
-            if (d < s.dk) {
-                acc[t] += ds * (float) D::ld(kr, d);
-            }
+            acc[t] += ds * kv[t];
         }
     }
 #pragma unroll
@@ -1066,8 +1268,15 @@ extern "C" __global__ void reduce_block_##S(const D::T* x, D::T* y, i64 rows, i6
 extern "C" __global__ void argmax_##S(const D::T* x, D::T* y, i64 rows, i64 len, i64 inner) {                    \
     argmax_k<D>(x, y, rows, len, inner);                                                                          \
 }                                                                                                                 \
+extern "C" __global__ void argmax_block_##S(const D::T* x, D::T* y, i64 rows, i64 len, i64 inner) {              \
+    argmax_block_k<D>(x, y, rows, len, inner);                                                                    \
+}                                                                                                                 \
 extern "C" __global__ void rms_norm_##S(const D::T* x, const D::T* w, D::T* y, i64 rows, int cols, float eps) {  \
     rms_norm_k<D>(x, w, y, rows, cols, eps);                                                                      \
+}                                                                                                                 \
+extern "C" __global__ void add_rms_norm_##S(const D::T* x, const D::T* r, const D::T* w, D::T* sum, D::T* y,     \
+        i64 rows, int cols, float eps) {                                                                          \
+    add_rms_norm_k<D>(x, r, w, sum, y, rows, cols, eps);                                                          \
 }                                                                                                                 \
 extern "C" __global__ void im2col_##S(const D::T* x, const int* table, D::T* z, int channels, int positions,     \
         int ks, i64 img, float pad, i64 total) {                                                                  \
@@ -1100,17 +1309,24 @@ KERNELS(f16, F16)
 KERNELS(bf16, BF16)
 #endif
 
-#define FEW_KERNELS(S, D)                                                                                         \
-extern "C" __global__ void few_dense_##S(const D::T* a, const D::T* w, float* part, D::T* out, int m, int k,     \
-        int n, int chunk) {                                                                                       \
+#define FEW_VARIANT(R, S, D)                                                                                      \
+extern "C" __global__ void few_dense##R##_##S(const D::T* a, const D::T* w, float* part, D::T* out, int m,        \
+        int k, int n, int chunk) {                                                                                \
     DenseWeights<D> dw = {w, n};                                                                                  \
-    few_k<D>(a, dw, part, out, m, k, n, chunk);                                                                   \
+    few_k<D, DenseWeights<D>, R>(a, dw, part, out, m, k, n, chunk);                                               \
 }                                                                                                                 \
-extern "C" __global__ void few_packed_##S(const D::T* a, const signed char* levels, const float* scales,          \
+extern "C" __global__ void few_packed##R##_##S(const D::T* a, const signed char* levels, const float* scales,     \
         const float* offsets, int group, int nibbles, float* part, D::T* out, int m, int k, int n, int chunk) {   \
     PackedWeights pw = {levels, scales, offsets, n, group, nibbles};                                              \
-    few_k<D>(a, pw, part, out, m, k, n, chunk);                                                                   \
-}                                                                                                                 \
+    few_k<D, PackedWeights, R>(a, pw, part, out, m, k, n, chunk);                                                 \
+}
+
+#define FEW_KERNELS(S, D)                                                                                         \
+FEW_VARIANT(1, S, D)                                                                                              \
+FEW_VARIANT(2, S, D)                                                                                              \
+FEW_VARIANT(4, S, D)                                                                                              \
+FEW_VARIANT(8, S, D)                                                                                              \
+FEW_VARIANT(16, S, D)                                                                                             \
 extern "C" __global__ void few_sum_##S(const float* part, D::T* out, i64 mn, int pieces) {                        \
     few_sum_k<D>(part, out, mn, pieces);                                                                          \
 }                                                                                                                 \
@@ -1166,6 +1382,8 @@ template <class D> __device__ void attention_latent_k(const typename D::T* qc, c
         int d = lane + 32 * t;
         rv[t] = d < dr ? (float) D::ld(qr, row * dr + d) : 0.0f;
     }
+    const float LOG2E = 1.4426950408889634f;
+    float scale2 = scale * LOG2E;
     float m = neg_inf();
     float l = 0.0f;
     for (int j = 0; j < tk; j++) {
@@ -1186,20 +1404,21 @@ template <class D> __device__ void attention_latent_k(const typename D::T* qc, c
                 dot += rv[t] * (float) D::ld(rr, d);
             }
         }
-        float score = warp_sum(dot) * scale;
+        float score = warp_sum(dot) * scale2;
         if (hasBias) {
-            score += (float) D::ld(bias, b * b0 + h * b1 + i * b2 + j * b3);
+            score += (float) D::ld(bias, b * b0 + h * b1 + i * b2 + j * b3) * LOG2E;
         }
         if (score == neg_inf()) {
             continue;
         }
         float mNew = fmaxf(m, score);
-        float correction = expf(m - mNew);
-        float weight = expf(score - mNew);
-        l = l * correction + weight;
+        bool grown = mNew != m;
+        float correction = grown ? exp2f(m - mNew) : 1.0f;
+        float weight = exp2f(score - mNew);
+        l = (grown ? l * correction : l) + weight;
 #pragma unroll
         for (int t = 0; t < LAT_LANES; t++) {
-            acc[t] = acc[t] * correction + weight * cv[t];
+            acc[t] = (grown ? acc[t] * correction : acc[t]) + weight * cv[t];
         }
         m = mNew;
     }

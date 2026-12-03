@@ -173,7 +173,9 @@ final class CudaContext {
 
     /** Makes the context current on the calling thread, if it is not already. */
     void bind() {
-        if (CURRENT.get() != this) {
+        if (Thread.currentThread().isVirtual()) {
+            cu.setCurrent(context);
+        } else if (CURRENT.get() != this) {
             cu.setCurrent(context);
             CURRENT.set(this);
         }
@@ -406,21 +408,90 @@ final class CudaContext {
 
     // ------------------------------------------------------------------ copies
 
+    /** The largest upload that goes through {@link #uploadBuffers} without synchronizing the stream. */
+    static final long SMALL_UPLOAD = 64 << 10;
+    private static final int UPLOAD_SLOTS = 32;
+    /** Pinned buffers for small uploads, used in turn, and the events that mark their copies done. */
+    private final MemorySegment[] uploadBuffers = new MemorySegment[UPLOAD_SLOTS];
+    private final long[] uploadEvents = new long[UPLOAD_SLOTS];
+    private int nextUpload;
+
+    /** The largest copy {@link #downloadLater} takes: a pinned buffer of this size each. */
+    static final long SMALL_READBACK = 64 << 10;
+    /** Pinned buffers and events for {@link #downloadLater}, pooled for reuse. */
+    private final ArrayDeque<MemorySegment> readbacks = new ArrayDeque<>();
+    private final ArrayDeque<Long> events = new ArrayDeque<>();
+
+    /** A copy to the host in flight: its pinned buffer and the event that marks it done. */
+    record Pending(MemorySegment host, long event, long bytes) {
+    }
+
+    private long event() {
+        Long e = events.poll();
+        return e != null ? e : cu.createEvent();
+    }
+
+    /** Whether {@link #downloadLater} can take {@code bytes}: small, and with events to wait on. */
+    boolean readsLater(long bytes) {
+        return bytes <= SMALL_READBACK && cu.hasEvents() && !DEBUG;
+    }
+
+    /** Queues a copy of at most {@link #SMALL_READBACK} bytes to the host, without waiting for it. */
+    Pending downloadLater(long src, long bytes) {
+        downloadedBytes += bytes;
+        MemorySegment h = readbacks.poll();
+        if (h == null) {
+            h = cu.allocateHost(SMALL_READBACK);
+        }
+        cu.copyToHost(h, src, bytes, stream);
+        long e = event();
+        cu.recordEvent(e, stream);
+        return new Pending(h, e, bytes);
+    }
+
+    /** Waits for a copy from {@link #downloadLater} (only for it, not for later queued work), and gives its bytes. */
+    MemorySegment read(Pending p) {
+        bind();
+        cu.synchronizeEvent(p.event());
+        return p.host().asSlice(0, p.bytes());
+    }
+
+    /** Takes back the buffer and event of a copy that was read. */
+    void release(Pending p) {
+        events.add(p.event());
+        readbacks.add(p.host());
+    }
+
     void upload(long dst, MemorySegment src) {
         long bytes = src.byteSize();
         if (bytes == 0) {
             return;
         }
         uploadedBytes += bytes;
-        if (src.isNative()) {
+        if (bytes <= SMALL_UPLOAD && cu.hasEvents() && !DEBUG) {
+            // small uploads (token ids, positions, masks, CPU expert outputs): copied through a ring
+            // of pinned buffers so the caller's memory can go at once without stalling the stream
+            int slot = nextUpload++ % UPLOAD_SLOTS;
+            if (uploadBuffers[slot] == null) {
+                uploadBuffers[slot] = cu.allocateHost(SMALL_UPLOAD);
+                uploadEvents[slot] = cu.createEvent();
+            } else {
+                cu.synchronizeEvent(uploadEvents[slot]);
+            }
+            MemorySegment.copy(src, 0, uploadBuffers[slot], 0, bytes);
+            cu.copyToDevice(dst, uploadBuffers[slot], bytes, stream);
+            cu.recordEvent(uploadEvents[slot], stream);
+        } else if (src.isNative()) {
+            // Backend.upload does not retain src past return, so wait for async DMA to finish reading src
             cu.copyToDevice(dst, src, bytes, stream);
+            finish();
         } else {
-            // a Java array: copied off the heap first. The driver has taken the values when
-            // the call returns (pageable memory), so the copy can go right away.
+            // a Java array: copied off the heap first, then waited on before the confined arena closes
             try (Arena a = Arena.ofConfined()) {
                 MemorySegment off = a.allocate(bytes, 8);
                 MemorySegment.copy(src, 0, off, 0, bytes);
                 cu.copyToDevice(dst, off, bytes, stream);
+                finish();
             }
         }
         if (DEBUG) {
@@ -431,9 +502,18 @@ final class CudaContext {
     /** Copies device memory into {@code dst}, waiting for it. */
     void download(MemorySegment dst, long src) {
         long bytes = dst.byteSize();
+        if (bytes == 0) {
+            finish();
+            return;
+        }
         downloadedBytes += bytes;
         long chunk = Math.min(bytes, 64L << 20);
         if (staging == null || staging.byteSize() < chunk) {
+            if (staging != null) {
+                finish();
+                cu.freeHost(staging);
+                staging = null;
+            }
             staging = cu.allocateHost(Math.max(chunk, 1L << 20));
         }
         for (long done = 0; done < bytes; done += chunk) {
@@ -481,6 +561,7 @@ final class CudaContext {
     private long peak;
     private long reserved;
     long collections;
+    private long lastCollection;
 
     /** Allocation sizes: multiples of 256 bytes up to 4 KB, then four steps per power of two. */
     static long sizeClass(long bytes) {
@@ -503,7 +584,13 @@ final class CudaContext {
             ptr = free.pop();
         } else {
             if (reserved + size > budget) {
-                trim();
+                ptr = reclaim(size);
+                if (ptr != 0) {
+                    live.add(ptr);
+                    inUse += size;
+                    peak = Math.max(peak, inUse);
+                    return ptr;
+                }
             }
             ptr = allocateFromDriver(size);
             reserved += size;
@@ -512,6 +599,36 @@ final class CudaContext {
         inUse += size;
         peak = Math.max(peak, inUse);
         return ptr;
+    }
+
+    /**
+     * Makes room within the VRAM budget by trimming pooled blocks and reclaiming unreachable
+     * storages via GC so CUDA does not silently spill to system memory over PCIe on WDDM/HMM.
+     */
+    private long reclaim(long size) {
+        trim();
+        for (int attempt = 0; reserved + size > budget && attempt < 3; attempt++) {
+            long now = System.nanoTime();
+            if (attempt == 0 && now - lastCollection < 50_000_000L) {
+                break;
+            }
+            lastCollection = now;
+            collections++;
+            System.gc();
+            try {
+                Thread.sleep(5L << attempt);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                break;
+            }
+            drainCollected();
+            ArrayDeque<Long> free = pool.get(size);
+            if (free != null && !free.isEmpty()) {
+                return free.pop();
+            }
+            trim();
+        }
+        return 0;
     }
 
     private long allocateFromDriver(long size) {

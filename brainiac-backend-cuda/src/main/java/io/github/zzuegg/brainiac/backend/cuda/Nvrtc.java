@@ -177,8 +177,9 @@ final class Nvrtc {
         if (n <= 1) {
             return "";
         }
-        MemorySegment log = a.allocate(n);
+        MemorySegment log = a.allocate(n + 1);
         check((int) nvrtcGetProgramLog.invokeExact(prog, log), "nvrtcGetProgramLog");
+        log.set(JAVA_BYTE, n, (byte) 0);
         return log.getString(0).strip();
     }
 }

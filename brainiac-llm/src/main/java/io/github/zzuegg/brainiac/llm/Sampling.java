@@ -158,26 +158,55 @@ public record Sampling(float temperature, int topK, float topP, float minP, floa
                 logits[t] += e.getValue();
             }
         }
-        if (repetitionPenalty != 1) {
-            boolean[] done = new boolean[logits.length];
-            for (int t : seen) {
-                if (t >= 0 && t < logits.length && !done[t]) {
-                    done[t] = true;
-                    logits[t] = logits[t] > 0 ? logits[t] / repetitionPenalty : logits[t] * repetitionPenalty;
+        if (repetitionPenalty != 1 && seen.length > 0) {
+            if (seen.length * 8L < logits.length) {
+                int[] uniq = seen.clone();
+                Arrays.sort(uniq);
+                for (int i = 0; i < uniq.length; i++) {
+                    int t = uniq[i];
+                    if ((i == 0 || t != uniq[i - 1]) && t >= 0 && t < logits.length) {
+                        logits[t] = logits[t] > 0 ? logits[t] / repetitionPenalty : logits[t] * repetitionPenalty;
+                    }
+                }
+            } else {
+                boolean[] done = new boolean[logits.length];
+                for (int t : seen) {
+                    if (t >= 0 && t < logits.length && !done[t]) {
+                        done[t] = true;
+                        logits[t] = logits[t] > 0 ? logits[t] / repetitionPenalty : logits[t] * repetitionPenalty;
+                    }
                 }
             }
         }
-        if (presencePenalty != 0 || frequencyPenalty != 0) {
-            int[] counts = new int[logits.length];
-            for (int i = Math.max(0, seen.length - written); i < seen.length; i++) {
-                int t = seen[i];
-                if (t >= 0 && t < logits.length) {
-                    counts[t]++;
+        if ((presencePenalty != 0 || frequencyPenalty != 0) && written > 0 && seen.length > 0) {
+            int from = Math.max(0, seen.length - written);
+            int span = seen.length - from;
+            if (span * 8L < logits.length) {
+                int[] tail = Arrays.copyOfRange(seen, from, seen.length);
+                Arrays.sort(tail);
+                for (int i = 0; i < tail.length;) {
+                    int t = tail[i];
+                    int j = i + 1;
+                    while (j < tail.length && tail[j] == t) {
+                        j++;
+                    }
+                    if (t >= 0 && t < logits.length) {
+                        logits[t] -= presencePenalty + frequencyPenalty * (j - i);
+                    }
+                    i = j;
                 }
-            }
-            for (int t = 0; t < logits.length; t++) {
-                if (counts[t] > 0) {
-                    logits[t] -= presencePenalty + frequencyPenalty * counts[t];
+            } else {
+                int[] counts = new int[logits.length];
+                for (int i = from; i < seen.length; i++) {
+                    int t = seen[i];
+                    if (t >= 0 && t < logits.length) {
+                        counts[t]++;
+                    }
+                }
+                for (int t = 0; t < logits.length; t++) {
+                    if (counts[t] > 0) {
+                        logits[t] -= presencePenalty + frequencyPenalty * counts[t];
+                    }
                 }
             }
         }
@@ -196,52 +225,201 @@ public record Sampling(float temperature, int topK, float topP, float minP, floa
             p[argmax(logits)] = 1;
             return p;
         }
+        int best = 0;
         double max = Double.NEGATIVE_INFINITY;
-        for (float l : logits) {
-            max = Math.max(max, l);
+        for (int i = 0; i < n; i++) {
+            if (logits[i] > max) {
+                max = logits[i];
+                best = i;
+            }
         }
         double sum = 0;
         for (int i = 0; i < n; i++) {
             p[i] = Math.exp((logits[i] - max) / temperature);
             sum += p[i];
         }
+        double invSum = 1.0 / sum;
         for (int i = 0; i < n; i++) {
-            p[i] /= sum;
+            p[i] *= invSum;
         }
-        Integer[] order = new Integer[n];
-        for (int i = 0; i < n; i++) {
-            order[i] = i;
-        }
-        Arrays.sort(order, (a, b) -> Double.compare(p[b], p[a]));
-        int keep = topK > 0 ? Math.min(topK, n) : n;
-        if (topP < 1) {
-            double top = 0;
-            for (int i = 0; i < keep; i++) {
-                top += p[order[i]];
+        if (topK == 0 && topP == 1) {
+            if (minP == 0) {
+                return p;
             }
+            double floor = minP * p[best];
+            double kept = 0;
+            for (int i = 0; i < n; i++) {
+                if (i != best && p[i] < floor) {
+                    p[i] = 0;
+                } else {
+                    kept += p[i];
+                }
+            }
+            double invKept = 1.0 / kept;
+            for (int i = 0; i < n; i++) {
+                p[i] *= invKept;
+            }
+            return p;
+        }
+        if (topK > 0 && topK < n) {
+            int[] topIdx = topKIndices(p, topK);
+            double top = 0;
+            for (int t : topIdx) {
+                top += p[t];
+            }
+            int keep = topIdx.length;
+            if (topP < 1) {
+                double target = topP * top;
+                double cum = 0;
+                for (int i = 0; i < keep; i++) {
+                    cum += p[topIdx[i]];
+                    if (cum >= target) {
+                        keep = i + 1;
+                        break;
+                    }
+                }
+            }
+            double floor = minP * p[topIdx[0]];
+            double kept = 0;
+            double[] out = new double[n];
+            for (int i = 0; i < keep; i++) {
+                int t = topIdx[i];
+                if (i == 0 || p[t] >= floor) {
+                    out[t] = p[t];
+                    kept += p[t];
+                }
+            }
+            double invKept = 1.0 / kept;
+            for (int i = 0; i < keep; i++) {
+                out[topIdx[i]] *= invKept;
+            }
+            return out;
+        }
+        // topK == 0 (or >= n) and topP < 1: filter to significant candidates first so typical
+        // peaked distributions sort tens of tokens instead of the whole vocabulary
+        int[] cand = significantCandidates(p, topP);
+        int keep = cand.length;
+        if (topP < 1) {
             double cum = 0;
             for (int i = 0; i < keep; i++) {
-                cum += p[order[i]];
-                if (cum >= topP * top) {
+                cum += p[cand[i]];
+                if (cum >= topP) {
                     keep = i + 1;
                     break;
                 }
             }
         }
-        double floor = minP * p[order[0]];
+        double floor = minP * p[cand[0]];
         double kept = 0;
-        for (int i = 0; i < n; i++) {
-            int t = order[i];
-            if (i >= keep || (i > 0 && p[t] < floor)) {
-                p[t] = 0;
-            } else {
+        double[] out = new double[n];
+        for (int i = 0; i < keep; i++) {
+            int t = cand[i];
+            if (i == 0 || p[t] >= floor) {
+                out[t] = p[t];
                 kept += p[t];
             }
         }
-        for (int i = 0; i < n; i++) {
-            p[i] /= kept;
+        double invKept = 1.0 / kept;
+        for (int i = 0; i < keep; i++) {
+            out[cand[i]] *= invKept;
         }
-        return p;
+        return out;
+    }
+
+    /** Returns the {@code k} indices with largest probability, sorted descending by probability. */
+    private static int[] topKIndices(double[] p, int k) {
+        int[] heap = new int[k];
+        for (int i = 0; i < k; i++) {
+            heap[i] = i;
+        }
+        for (int i = (k >>> 1) - 1; i >= 0; i--) {
+            siftDown(heap, p, i, k);
+        }
+        double minVal = p[heap[0]];
+        int minIdx = heap[0];
+        for (int i = k; i < p.length; i++) {
+            double v = p[i];
+            if (v > minVal || (v == minVal && i < minIdx)) {
+                heap[0] = i;
+                siftDown(heap, p, 0, k);
+                minVal = p[heap[0]];
+                minIdx = heap[0];
+            }
+        }
+        // extract in ascending order into the tail, giving descending order overall
+        for (int end = k - 1; end > 0; end--) {
+            int tmp = heap[0];
+            heap[0] = heap[end];
+            heap[end] = tmp;
+            siftDown(heap, p, 0, end);
+        }
+        return heap;
+    }
+
+    /** Min-heap ordering: smaller probability (or larger index on tie) is at the root. */
+    private static void siftDown(int[] heap, double[] p, int i, int size) {
+        int node = heap[i];
+        double nv = p[node];
+        int half = size >>> 1;
+        while (i < half) {
+            int child = (i << 1) + 1;
+            int c = heap[child];
+            double cv = p[c];
+            int right = child + 1;
+            if (right < size) {
+                int r = heap[right];
+                double rv = p[r];
+                if (rv < cv || (rv == cv && r > c)) {
+                    child = right;
+                    c = r;
+                    cv = rv;
+                }
+            }
+            if (nv < cv || (nv == cv && node > c)) {
+                break;
+            }
+            heap[i] = c;
+            i = child;
+        }
+        heap[i] = node;
+    }
+
+    /**
+     * Collects tokens above a small probability threshold when their mass already reaches
+     * {@code topP}, falling back to all tokens for very flat distributions; sorted descending.
+     */
+    private static int[] significantCandidates(double[] p, double topP) {
+        int n = p.length;
+        int count = 0;
+        double mass = 0;
+        double cutoff = 1e-9;
+        for (int i = 0; i < n; i++) {
+            if (p[i] >= cutoff) {
+                count++;
+                mass += p[i];
+            }
+        }
+        Integer[] order;
+        if (count > 0 && count < n && mass >= topP) {
+            order = new Integer[count];
+            int at = 0;
+            for (int i = 0; i < n; i++) {
+                if (p[i] >= cutoff) {
+                    order[at++] = i;
+                }
+            }
+        } else {
+            order = new Integer[n];
+            for (int i = 0; i < n; i++) {
+                order[i] = i;
+            }
+        }
+        Arrays.sort(order, (a, b) -> Double.compare(p[b], p[a]));
+        int[] idx = new int[order.length];
+        for (int i = 0; i < order.length; i++) {
+            idx[i] = order[i];
+        }
+        return idx;
     }
 
     /**

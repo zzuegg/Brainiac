@@ -15,7 +15,12 @@ final class CudaStorage implements Storage {
     final long size;
     final DType dtype;
     /** The values as uploaded, kept for small uploads so indices can be checked without a download. */
-    final float[] host;
+    float[] host;
+    /**
+     * When positive, every value in this storage is a whole number in {@code [0, indexBound)},
+     * produced on the device (for instance by {@code argmax}), so {@code gather} need not download it.
+     */
+    long indexBound;
     private final long pointer;
     private final Cleaner.Cleanable cleanable;
     private boolean released;
@@ -28,6 +33,12 @@ final class CudaStorage implements Storage {
         long bytes = Math.max(1, size) * dtype.bytes();
         this.pointer = context.allocate(bytes);
         this.cleanable = cleaner.register(this, new Free(context, pointer, bytes));
+    }
+
+    /** Clears cached host values and index bounds when the device memory is overwritten. */
+    void invalidate() {
+        host = null;
+        indexBound = 0;
     }
 
     /** Runs on the collector's thread (or on release): hands the memory back for the next allocation. */

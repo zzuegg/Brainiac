@@ -65,15 +65,27 @@ final class Tuner {
     private void coopShape() {
         int[][] shapes = {{2048, 2048, 2048}, {512, 4096, 4096}};
         double[] times = new double[Tuning.COOP_SHAPES.size()];
+        java.util.Arrays.fill(times, Double.MAX_VALUE);
         tuning.set("coopRows", 1);
+        int maxShared = backend.maxSharedMemory();
+        int fallback = -1;
         for (int c = 0; c < times.length; c++) {
-            tuning.set("coopShape", c);
-            for (int[] s : shapes) {
-                times[c] += product(DType.FLOAT16, s[0], s[1], s[2]);
+            Tuning.CoopShape cs = Tuning.COOP_SHAPES.get(c);
+            if (cs.sharedBytes(true, false) > maxShared) {
+                continue;
             }
+            if (fallback < 0) {
+                fallback = c;
+            }
+            tuning.set("coopShape", c);
+            double sum = 0;
+            for (int[] s : shapes) {
+                sum += product(DType.FLOAT16, s[0], s[1], s[2]);
+            }
+            times[c] = sum;
             note("coopShape", name(c), times[c], flops(shapes) / times[c]);
         }
-        tuning.set("coopShape", pick(times, 0));
+        tuning.set("coopShape", fallback < 0 ? -1 : pick(times, fallback));
         tuning.set("coopRows", Tuning.DEFAULTS.get("coopRows"));
     }
 
@@ -128,48 +140,54 @@ final class Tuner {
         PackedMatrix up = packedMatrix(4096, 11008);
         PackedMatrix down = packedMatrix(11008, 4096);
         PackedStorage[] w = new PackedStorage[8];
-        for (int i = 0; i < 4; i++) {
-            w[2 * i] = backend.pack(up);
-            w[2 * i + 1] = backend.pack(down);
-        }
-        Storage[] x = {f16(4096, 1), f16(11008, 2)};
-        Storage[] out = {backend.allocate(11008, DType.FLOAT16), backend.allocate(4096, DType.FLOAT16)};
-        owned.addAll(List.of(out));
-        // per kernel (four or sixteen columns per invocation) the best groups and piece; the
-        // wide kernel only if it beats the other by the margin
-        boolean tryWide = !Tuning.fixed("packedWide");
-        double[] best = {Double.MAX_VALUE, Double.MAX_VALUE};
-        long[][] choice = {{tuning.get("packedGroups"), tuning.get("packedPiece")}, null};
-        for (int wide = 0; wide < (tryWide ? 2 : 1); wide++) {
-            if (tryWide) {
-                tuning.set("packedWide", wide);
+        try {
+            for (int i = 0; i < 4; i++) {
+                w[2 * i] = backend.pack(up);
+                w[2 * i + 1] = backend.pack(down);
             }
-            for (long groups : new long[] {128, 256, 512, 1024}) {
-                for (long piece : new long[] {32, 64, 128}) {
-                    tuning.set("packedGroups", groups);
-                    tuning.set("packedPiece", piece);
-                    double t = time(() -> {
-                        for (int i = 0; i < 4; i++) {
-                            backend.matmulPacked(x[0], w[2 * i], 1, 4096, 11008, out[0]);
-                            backend.matmulPacked(x[1], w[2 * i + 1], 1, 11008, 4096, out[1]);
+            Storage[] x = {f16(4096, 1), f16(11008, 2)};
+            Storage[] out = {backend.allocate(11008, DType.FLOAT16), backend.allocate(4096, DType.FLOAT16)};
+            owned.addAll(List.of(x));
+            owned.addAll(List.of(out));
+            // per kernel (four or sixteen columns per invocation) the best groups and piece; the
+            // wide kernel only if it beats the other by the margin
+            boolean tryWide = !Tuning.fixed("packedWide");
+            double[] best = {Double.MAX_VALUE, Double.MAX_VALUE};
+            long[][] choice = {{tuning.get("packedGroups"), tuning.get("packedPiece")}, null};
+            for (int wide = 0; wide < (tryWide ? 2 : 1); wide++) {
+                if (tryWide) {
+                    tuning.set("packedWide", wide);
+                }
+                for (long groups : new long[] {128, 256, 512, 1024}) {
+                    for (long piece : new long[] {32, 64, 128}) {
+                        tuning.set("packedGroups", groups);
+                        tuning.set("packedPiece", piece);
+                        double t = time(() -> {
+                            for (int i = 0; i < 4; i++) {
+                                backend.matmulPacked(x[0], w[2 * i], 1, 4096, 11008, out[0]);
+                                backend.matmulPacked(x[1], w[2 * i + 1], 1, 11008, 4096, out[1]);
+                            }
+                        });
+                        note("packed " + (wide == 1 ? "wide " : "") + groups + "/" + piece, "", t, 0);
+                        if (t < best[wide]) {
+                            best[wide] = t;
+                            choice[wide] = new long[] {groups, piece};
                         }
-                    });
-                    note("packed " + (wide == 1 ? "wide " : "") + groups + "/" + piece, "", t, 0);
-                    if (t < best[wide]) {
-                        best[wide] = t;
-                        choice[wide] = new long[] {groups, piece};
                     }
                 }
             }
-        }
-        int pick = tryWide && best[1] < best[0] * MARGIN ? 1 : 0;
-        if (tryWide) {
-            tuning.set("packedWide", pick);
-        }
-        tuning.set("packedGroups", choice[pick][0]);
-        tuning.set("packedPiece", choice[pick][1]);
-        for (PackedStorage p : w) {
-            backend.release(p);
+            int pick = tryWide && best[1] < best[0] * MARGIN ? 1 : 0;
+            if (tryWide) {
+                tuning.set("packedWide", pick);
+            }
+            tuning.set("packedGroups", choice[pick][0]);
+            tuning.set("packedPiece", choice[pick][1]);
+        } finally {
+            for (PackedStorage p : w) {
+                if (p != null) {
+                    backend.release(p);
+                }
+            }
         }
     }
 
