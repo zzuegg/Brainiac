@@ -8,9 +8,10 @@ dependencies {
     testRuntimeOnly(project(":brainiac-backend-cpu"))
     testRuntimeOnly(project(":brainiac-backend-vulkan"))
     testRuntimeOnly(project(":brainiac-backend-cuda"))
+    testRuntimeOnly(project(":brainiac-backend-hip"))
 }
 
-// -PtestDevice=vulkan or cuda (or part of a device name) runs the tests on that device
+// -PtestDevice=vulkan, cuda or hip (or part of a device name) runs the tests on that device
 tasks.test {
     val device = providers.gradleProperty("testDevice").getOrElse("cpu")
     systemProperty("brainiac.test.device", device)
@@ -19,6 +20,11 @@ tasks.test {
     systemProperty("brainiac.test.dtype", providers.gradleProperty("testDtype").getOrElse("f32"))
     providers.gradleProperty("testModels").orNull?.let {
         maxHeapSize = "8g"
+        testLogging.showStandardStreams = true
+    }
+    // -PbfclData=<BFCL's data directory> runs the multi-turn tests' expected calls on the ported APIs
+    providers.gradleProperty("bfclData").orNull?.let {
+        systemProperty("bfcl.data", it)
         testLogging.showStandardStreams = true
     }
     jvmArgs("--enable-native-access=ALL-UNNAMED")

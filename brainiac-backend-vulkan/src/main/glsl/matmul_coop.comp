@@ -3,6 +3,8 @@
 #extension GL_KHR_cooperative_matrix : require
 #extension GL_KHR_memory_scope_semantics : require
 #extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #include "common.glsl"
 // matmul.comp on cooperative matrices (VK_KHR_cooperative_matrix), float16 only: the same
 // push constants, batches and k pieces. Runs with subgroups of 32 (the pipeline requires
@@ -11,6 +13,8 @@
 // values of k at a time. Compiled in several shapes, picked per device by VulkanBackend's
 // tuning (default: 128 x 128 by 32, 4 x 2 subgroups of 2 x 4 pieces).
 // With PACKED, b is a packed matrix (see packed_layout.glsl), staged from its levels.
+// Also compiled for float32 tensors: their values are rounded to float16 (held to its
+// range) as they are staged, the sums stay float32 and are stored as they are.
 #ifndef BM
 #define BM 128
 #endif
@@ -50,14 +54,35 @@ layout(push_constant) uniform P {
     uint m; uint k; uint n; uint strideA; uint strideB; uint strideZ; uint splits; uint chunk;
 } p;
 #endif
+// A_HALF (float32 only): a holds float16 values already, converted once for the whole product
+layout(buffer_reference, std430, buffer_reference_align = 8) restrict readonly buffer InH4 { f16vec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) restrict readonly buffer InH { float16_t v[]; };
+#ifdef TYPE_F32
+layout(buffer_reference, std430, buffer_reference_align = 16) restrict readonly buffer In4 { vec4 v[]; };
+#define HALF4(x) f16vec4(clamp(x, vec4(-65504.0), vec4(65504.0)))
+#define HALF(x) float16_t(clamp(x, -65504.0, 65504.0))
+#else
 layout(buffer_reference, std430, buffer_reference_align = 8) restrict readonly buffer In4 { f16vec4 v[]; };
+#define HALF4(x) (x)
+#define HALF(x) (x)
+#endif
+// A_DIRECT (with A_HALF): a's pieces load straight from memory, not staged in shared memory
+// (half the shared memory, so more work groups per core); only for whole tiles: m a multiple
+// of BM, k of BK, one piece of k
+#if defined(A_DIRECT) && !defined(A_HALF)
+#error A_DIRECT needs A_HALF
+#endif
 #ifdef VEC
 // staged four values at a time: one 8-byte store each instead of four 2-byte ones
+#ifndef A_DIRECT
 shared f16vec4 tileA[BM * SA / 4];
+#endif
 shared f16vec4 tileB[BK * SB / 4];
 #define V 4
 #else
+#ifndef A_DIRECT
 shared float16_t tileA[BM * SA];
+#endif
 shared float16_t tileB[BK * SB];
 #define V 1
 #endif
@@ -101,19 +126,30 @@ void main() {
         }
 #endif
         // a: BM x BK as runs of 4 along k, b: BK x BN as runs of 4 along n
+#ifndef A_DIRECT
         for (uint r4 = tid; r4 < BM * BK / 4; r4 += LOCAL) {
             uint row = r4 / (BK / 4);
             uint c = (r4 % (BK / 4)) * 4;
             uint gr = rowBase + row;
             uint gc = t + c;
             f16vec4 x = f16vec4(0);
+#ifdef A_HALF
             if (aligned && gr < p.m && gc + 3 < to) {
-                x = In4(p.a).v[(aBase + gr * p.k + gc) >> 2];
+                x = InH4(uint64_t(p.a)).v[(aBase + gr * p.k + gc) >> 2];
             } else {
                 for (uint e = 0; e < 4; e++) {
-                    x[e] = gr < p.m && gc + e < to ? p.a.v[aBase + gr * p.k + gc + e] : float16_t(0);
+                    x[e] = gr < p.m && gc + e < to ? InH(uint64_t(p.a)).v[aBase + gr * p.k + gc + e] : float16_t(0);
                 }
             }
+#else
+            if (aligned && gr < p.m && gc + 3 < to) {
+                x = HALF4(In4(p.a).v[(aBase + gr * p.k + gc) >> 2]);
+            } else {
+                for (uint e = 0; e < 4; e++) {
+                    x[e] = gr < p.m && gc + e < to ? HALF(p.a.v[aBase + gr * p.k + gc + e]) : float16_t(0);
+                }
+            }
+#endif
 #ifdef VEC
             tileA[(row * SA + c) / 4] = x;
 #else
@@ -122,6 +158,7 @@ void main() {
             }
 #endif
         }
+#endif
         for (uint r4 = tid; r4 < BK * BN / 4; r4 += LOCAL) {
             uint br = r4 / (BN / 4);
             uint bc = (r4 % (BN / 4)) * 4;
@@ -141,10 +178,10 @@ void main() {
 #else
             f16vec4 y = f16vec4(0);
             if (aligned && gbr < to && gbc + 3 < p.n) {
-                y = In4(p.b).v[(bBase + gbr * p.n + gbc) >> 2];
+                y = HALF4(In4(p.b).v[(bBase + gbr * p.n + gbc) >> 2]);
             } else {
                 for (uint e = 0; e < 4; e++) {
-                    y[e] = gbr < to && gbc + e < p.n ? p.b.v[bBase + gbr * p.n + gbc + e] : float16_t(0);
+                    y[e] = gbr < to && gbc + e < p.n ? HALF(p.b.v[bBase + gbr * p.n + gbc + e]) : float16_t(0);
                 }
             }
 #endif
@@ -160,7 +197,12 @@ void main() {
         for (uint q = 0; q < BK; q += 16) {
             coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> ma[TM];
             for (uint i = 0; i < TM; i++) {
+#ifdef A_DIRECT
+                coopMatLoad(ma[i], InH(uint64_t(p.a)).v, aBase + (rowBase + sr * TM * 16 + i * 16) * p.k + t + q, p.k,
+                        gl_CooperativeMatrixLayoutRowMajor);
+#else
                 coopMatLoad(ma[i], tileA, ((sr * TM * 16 + i * 16) * SA + q) / V, SA / V, gl_CooperativeMatrixLayoutRowMajor);
+#endif
             }
             for (uint j = 0; j < TN; j++) {
                 coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> mb;
@@ -179,9 +221,13 @@ void main() {
             uint row0 = rowBase + sr * TM * 16 + i * 16;
             uint col0 = colBase + sc * TN * 16 + j * 16;
             if (whole) {
+#ifdef TYPE_F32
+                coopMatStore(acc[i][j], p.z.v, zBase + row0 * p.n + col0, p.n, gl_CooperativeMatrixLayoutRowMajor);
+#else
                 coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> h =
                         coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(acc[i][j]);
                 coopMatStore(h, p.z.v, zBase + row0 * p.n + col0, p.n, gl_CooperativeMatrixLayoutRowMajor);
+#endif
             } else {
                 coopMatStore(acc[i][j], scratch, sg * 256, 16, gl_CooperativeMatrixLayoutRowMajor);
                 subgroupMemoryBarrierShared();

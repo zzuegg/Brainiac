@@ -205,7 +205,119 @@ final class GgmlQuants {
                     }
                 }
             }
+            case TQ1_0, TQ2_0, Q1_0, Q2_0, PQ2_0, PTQ1_0 -> {
+                int bytes = Math.toIntExact((long) blocks * format.bytes);
+                byte[] b = BLOCK_BYTES.get();
+                if (b.length < bytes) {
+                    b = new byte[bytes];
+                    BLOCK_BYTES.set(b);
+                }
+                MemorySegment.copy(m, ValueLayout.JAVA_BYTE, 0, b, 0, bytes);
+                byte[] lv = new byte[format.block];
+                for (int k = 0; k < blocks; k++) {
+                    float d = lowBit(format, b, k * format.bytes, lv);
+                    int o = at + k * format.block;
+                    for (int j = 0; j < format.block; j++) {
+                        y[o + j] = lv[j] * d;
+                    }
+                }
+            }
             default -> levels(format, m, count, new Floats(y, at));
+        }
+    }
+
+    // ---------------------------------------------------------------- ternary and 1-bit
+    // llama.cpp's TQ1_0, TQ2_0, Q1_0 and Q2_0 (ggml-quants.c) and PrismML's PQ2_0 and PTQ1_0
+    // (the Bonsai models; ggml-org/llama.cpp#29077, #29672): one float16 scale per block, each
+    // value a level of -1, 0 or 1 (2 for the 2-bit codes 11) times the scale.
+
+    /** Trit {@code n} (0 to 4) of byte {@code b}, at {@code 5 b + n}: ((uint8) (b 3^n) * 3) >> 8, less 1. */
+    static final byte[] TRITS = new byte[256 * 5];
+    /** The four 2-bit codes of byte {@code b}, lowest first, less 1, at {@code 4 b}. */
+    static final byte[] TWO_BITS = new byte[256 * 4];
+    /** The eight bits of byte {@code b}, lowest first, as -1 or 1, at {@code 8 b}. */
+    static final byte[] SIGNS = new byte[256 * 8];
+
+    static {
+        int[] pow3 = {1, 3, 9, 27, 81};
+        for (int b = 0; b < 256; b++) {
+            for (int n = 0; n < 5; n++) {
+                int q = (b * pow3[n]) & 0xFF;
+                TRITS[5 * b + n] = (byte) (((q * 3) >>> 8) - 1);
+            }
+            for (int l = 0; l < 4; l++) {
+                TWO_BITS[4 * b + l] = (byte) (((b >>> (2 * l)) & 3) - 1);
+            }
+            for (int i = 0; i < 8; i++) {
+                SIGNS[8 * b + i] = (byte) (((b >>> i) & 1) == 1 ? 1 : -1);
+            }
+        }
+    }
+
+    /**
+     * Decodes the block at {@code at} in {@code b}, of a ternary or 1-bit format, into its
+     * levels {@code lv[0, format.block)}, in llama.cpp's order.
+     *
+     * @return the block's scale
+     */
+    static float lowBit(Gguf.Format format, byte[] b, int at, byte[] lv) {
+        switch (format) {
+            case TQ1_0 -> {
+                trits(b, at, 48, 4, lv);
+                return f16(b, at + 52);
+            }
+            case PTQ1_0 -> {
+                trits(b, at, 24, 2, lv);
+                return f16(b, at + 26);
+            }
+            case TQ2_0 -> {
+                // byte m of each 32 holds values m, 32 + m, 64 + m and 96 + m of its 128
+                for (int j = 0; j < 64; j += 32) {
+                    for (int l = 0; l < 4; l++) {
+                        for (int m = 0; m < 32; m++) {
+                            lv[4 * j + 32 * l + m] = TWO_BITS[4 * (b[at + j + m] & 0xFF) + l];
+                        }
+                    }
+                }
+                return f16(b, at + 64);
+            }
+            case Q2_0, PQ2_0 -> {
+                for (int j = 0; j < format.block / 4; j++) {
+                    System.arraycopy(TWO_BITS, 4 * (b[at + 2 + j] & 0xFF), lv, 4 * j, 4);
+                }
+                return f16(b, at);
+            }
+            case Q1_0 -> {
+                for (int j = 0; j < 16; j++) {
+                    System.arraycopy(SIGNS, 8 * (b[at + 2 + j] & 0xFF), lv, 8 * j, 8);
+                }
+                return f16(b, at);
+            }
+            default -> throw new IllegalArgumentException(format + " is not a ternary or 1-bit format");
+        }
+    }
+
+    /**
+     * TQ1_0 and PTQ1_0: {@code qs} bytes of five trits each, read in runs of 32, 16 and 8 bytes
+     * (each run gives trit 0 of every byte, then trit 1, and so on), then {@code qh} bytes of
+     * four trits, trit by trit.
+     */
+    private static void trits(byte[] b, int at, int qs, int qh, byte[] lv) {
+        int y = 0;
+        int j = 0;
+        for (int c = 32; c >= 8; c /= 2) {
+            for (; j + c <= qs; j += c) {
+                for (int n = 0; n < 5; n++) {
+                    for (int m = 0; m < c; m++) {
+                        lv[y++] = TRITS[5 * (b[at + j + m] & 0xFF) + n];
+                    }
+                }
+            }
+        }
+        for (int n = 0; n < 4; n++) {
+            for (int h = 0; h < qh; h++) {
+                lv[y++] = TRITS[5 * (b[at + qs + h] & 0xFF) + n];
+            }
         }
     }
 
@@ -304,7 +416,11 @@ final class GgmlQuants {
      */
     static int group(Gguf.Format format) {
         return switch (format) {
-            case Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q4_K, Q5_K, IQ4_NL, IQ4_XS, MXFP4, IQ2_XXS, IQ3_XXS, IQ3_S, IQ1_S -> 32;
+            case Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q4_K, Q5_K, IQ4_NL, IQ4_XS, MXFP4, IQ2_XXS, IQ3_XXS, IQ3_S, IQ1_S,
+                    TQ1_0, TQ2_0 -> 32;
+            // one scale for the whole block: kept per 32 values, each written four times over,
+            // the Bonsai models took 1.2 GB more on the device than one per block
+            case Q1_0, Q2_0, PQ2_0, PTQ1_0 -> format.block;
             case Q2_K, Q3_K, Q6_K, IQ2_XS, IQ2_S, IQ1_M -> 16;
             default -> 0;
         };
@@ -313,8 +429,8 @@ final class GgmlQuants {
     /** Bits per level, as {@link #levels} gives them (unsigned where the format has an offset). */
     static int bits(Gguf.Format format) {
         return switch (format) {
-            case Q2_K -> 2;
-            case Q3_K -> 3;
+            case Q2_K, TQ1_0, PTQ1_0, Q1_0 -> 2;
+            case Q3_K, TQ2_0, Q2_0, PQ2_0 -> 3;   // levels -1 to 2: 2 bits do not hold a signed 2
             case Q4_0, Q4_1, Q4_K -> 4;
             case Q5_0, Q5_1, Q5_K -> 5;
             case Q6_K -> 6;
@@ -402,6 +518,15 @@ final class GgmlQuants {
                 case IQ3_S -> iq3s(m, at, y, o);
                 case IQ1_S -> iq1s(m, at, y, o);
                 case IQ1_M -> iq1m(m, at, y, o);
+                case TQ1_0, TQ2_0, Q1_0, Q2_0, PQ2_0, PTQ1_0 -> {
+                    byte[] lv = new byte[format.block];
+                    byte[] blk = new byte[format.bytes];
+                    MemorySegment.copy(m, ValueLayout.JAVA_BYTE, at, blk, 0, format.bytes);
+                    float d = lowBit(format, blk, 0, lv);
+                    for (int j = 0; j < format.block; j++) {
+                        y.put(o + j, lv[j], d, 0);
+                    }
+                }
                 case MXFP4 -> nonLinear(m, at + 1, y, o, MXFP4_VALUES, Math.scalb(1f, u8(m, at) - 128));
                 case Q8_K -> {
                     float d = m.get(RawValues.FLOAT, at);

@@ -39,7 +39,9 @@ import java.util.regex.Pattern;
  *   <li>{@code F32, F16, BF16, F64} go straight from the mapping to the device;
  *   <li>the quantized formats {@code Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q2_K, Q3_K, Q4_K, Q5_K,
  *       Q6_K, Q8_K}, the i-quants {@code IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S,
- *       IQ4_NL, IQ4_XS} and {@code MXFP4} and the integer types are decoded on the host by {@link
+ *       IQ4_NL, IQ4_XS}, {@code MXFP4}, the ternary and 1-bit formats {@code TQ1_0, TQ2_0, Q1_0,
+ *       Q2_0} and PrismML's {@code PQ2_0, PTQ1_0} (the Bonsai models), and the integer types are
+ *       decoded on the host by {@link
  *       #tensor(String, Device, DType)};
  *   <li>matrices in any of those formats but {@code Q8_K} also map onto Brainiac's own
  *       packed weights with {@link #packedTransposed(String, Device)}, so they stay at 2 to 8
@@ -77,7 +79,10 @@ public final class Gguf implements WeightSource {
         Q5_K(13, 256, 176), Q6_K(14, 256, 210), Q8_K(15, 256, 292), I8(24, 1, 1), I16(25, 1, 2), I32(26, 1, 4),
         I64(27, 1, 8), F64(28, 1, 8), BF16(30, 1, 2), IQ4_NL(20, 32, 18), IQ4_XS(23, 256, 136),
         MXFP4(39, 32, 17), IQ2_XXS(16, 256, 66), IQ2_XS(17, 256, 74), IQ3_XXS(18, 256, 98), IQ1_S(19, 256, 50),
-        IQ3_S(21, 256, 110), IQ2_S(22, 256, 82), IQ1_M(29, 256, 56);
+        IQ3_S(21, 256, 110), IQ2_S(22, 256, 82), IQ1_M(29, 256, 56),
+        // ternary and 1-bit: llama.cpp's TQ1_0, TQ2_0, Q1_0 and Q2_0, and PrismML's PQ2_0 and PTQ1_0
+        TQ1_0(34, 256, 54), TQ2_0(35, 256, 66), Q1_0(41, 128, 18), Q2_0(42, 64, 18), PQ2_0(142, 128, 34),
+        PTQ1_0(143, 128, 28);
 
         final int id;
         final int block;

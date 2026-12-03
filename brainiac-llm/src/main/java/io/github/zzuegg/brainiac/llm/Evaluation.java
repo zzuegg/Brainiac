@@ -60,6 +60,58 @@ public final class Evaluation {
     }
 
     /**
+     * The log-probability of each token of several continuations after one context. The
+     * context is read once and its state copied for each continuation when the model's
+     * state can be copied ({@link LanguageModel.State#fork}); otherwise each is read whole.
+     *
+     * @param model the model
+     * @param context the context's tokens, at least one
+     * @param continuations each continuation's tokens, each at least one
+     * @return per continuation, {@code log p(token | context and the tokens before it)} of each token
+     */
+    public static double[][] continuationLogProbs(LanguageModel model, int[] context, int[]... continuations) {
+        double[][] out = new double[continuations.length][];
+        LanguageModel.State read = model.newState(1);
+        float[] last = model.next(read, new int[][] {context}, null).to(DType.FLOAT32).toArray();
+        int vocab = model.vocabSize();
+        for (int c = 0; c < continuations.length; c++) {
+            int[] cont = continuations[c];
+            LanguageModel.State state;
+            try {
+                state = read.fork();
+            } catch (UnsupportedOperationException e) {
+                int[] all = Arrays.copyOf(context, context.length + cont.length);
+                System.arraycopy(cont, 0, all, context.length, cont.length);
+                out[c] = tokenLogProbs(model, all, context.length);
+                continue;
+            }
+            double[] lp = new double[cont.length];
+            lp[0] = logProb(last, 0, vocab, cont[0]);
+            if (cont.length > 1) {
+                float[] logits = model.nextAll(state, new int[][] {Arrays.copyOf(cont, cont.length - 1)})
+                        .to(DType.FLOAT32).toArray();
+                for (int t = 1; t < cont.length; t++) {
+                    lp[t] = logProb(logits, (t - 1) * vocab, vocab, cont[t]);
+                }
+            }
+            out[c] = lp;
+        }
+        return out;
+    }
+
+    private static double logProb(float[] logits, int row, int vocab, int token) {
+        double max = Double.NEGATIVE_INFINITY;
+        for (int v = 0; v < vocab; v++) {
+            max = Math.max(max, logits[row + v]);
+        }
+        double sum = 0;
+        for (int v = 0; v < vocab; v++) {
+            sum += Math.exp(logits[row + v] - max);
+        }
+        return logits[row + token] - max - Math.log(sum);
+    }
+
+    /**
      * Picks the most likely of several answers, as multiple-choice benchmarks (HellaSwag,
      * ARC, MMLU in cloze form) are scored.
      *
@@ -130,16 +182,8 @@ public final class Evaluation {
         int vocab = model.vocabSize();
         double[] out = new double[tokens.length - from];
         for (int t = from; t < tokens.length; t++) {
-            int row = (t - 1) * vocab;   // the logits after token t - 1 predict token t
-            double max = Double.NEGATIVE_INFINITY;
-            for (int v = 0; v < vocab; v++) {
-                max = Math.max(max, logits[row + v]);
-            }
-            double sum = 0;
-            for (int v = 0; v < vocab; v++) {
-                sum += Math.exp(logits[row + v] - max);
-            }
-            out[t - from] = logits[row + tokens[t]] - max - Math.log(sum);
+            // the logits after token t - 1 predict token t
+            out[t - from] = logProb(logits, (t - 1) * vocab, vocab, tokens[t]);
         }
         return out;
     }

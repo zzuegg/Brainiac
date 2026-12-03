@@ -202,6 +202,18 @@ public interface Backend {
     void matmul(Storage a, Storage b, int m, int k, int n, Storage out);
 
     /**
+     * Whether a product reads a transposed right operand in place, without copying it first
+     * (the Vulkan backend, which records the transpose and reads it in the product). Callers
+     * that multiply by the same transposed matrix again and again, such as a tied output head
+     * while decoding, keep a transposed copy where this is false. The default is false.
+     *
+     * @return whether transposed operands cost no copy
+     */
+    default boolean readsTransposedInPlace() {
+        return false;
+    }
+
+    /**
      * Copies a strided view into contiguous storage: {@code out[idx] = in[idx . strides]}
      * for every index of {@code shape}, in row-major order. Used for transposes,
      * permutations and materializing broadcasts.
@@ -548,6 +560,23 @@ public interface Backend {
     }
 
     /**
+     * Copies the first {@code rows} rows of each of {@code outer} blocks from one row-quantized
+     * storage to another of the same columns, as they are: no unpacking and quantizing again.
+     *
+     * @param from the source
+     * @param fromBlock rows per block in {@code from}
+     * @param to the target
+     * @param toBlock rows per block in {@code to}
+     * @param outer the blocks
+     * @param rows the rows copied from the start of each block
+     * @return false when this backend cannot, and the caller copies through unpacked values
+     */
+    default boolean copyQuantizedRows(RowQuantizedStorage from, int fromBlock, RowQuantizedStorage to, int toBlock,
+            long outer, int rows) {
+        return false;
+    }
+
+    /**
      * Quantizes rows into storage from {@link #allocateQuantizedRows}: for each of
      * {@code outer} blocks of {@code blockRows} rows there, rows {@code [o * sourceRows,
      * (o + 1) * sourceRows)} of {@code values} go to rows {@code start ..} of block {@code o}.
@@ -565,6 +594,21 @@ public interface Backend {
             throw unsupported("writing " + target);
         }
         rows.write(download(values), outer, blockRows, sourceRows, start);
+    }
+
+    /**
+     * Whether {@link #attention(Storage, Storage, Storage, int[], float, boolean, Storage, Storage)}
+     * (or {@link #attentionQuantized}, with no bias, if {@code quantized}) takes a {@code shape}
+     * with an eighth number: the rows each key and value head's buffer holds, of which the
+     * first {@code tk} are read, as a key/value cache filled step by step holds them.
+     *
+     * @param shape {@code batch, heads, kvHeads, tq, tk, dk, dv, rows}
+     * @param type the queries' type
+     * @param quantized whether the keys and values are quantized rows
+     * @return whether to call it so
+     */
+    default boolean hasAttentionPrefix(int[] shape, DType type, boolean quantized) {
+        return false;
     }
 
     /**

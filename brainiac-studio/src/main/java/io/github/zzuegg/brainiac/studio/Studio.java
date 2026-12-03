@@ -205,6 +205,9 @@ public final class Studio implements AutoCloseable {
         // before anything opens the GPU: the core reads its memory limit once
         io.github.zzuegg.brainiac.studio.chat.LocalDevice.applyMemoryLimit(settings.outputs()
                 .resolveSibling(io.github.zzuegg.brainiac.studio.chat.LocalDevice.MEMORY_FILE));
+        // and before anything lists the devices: the core reads the preferred GPU backend once
+        io.github.zzuegg.brainiac.studio.chat.LocalDevice.applyBackend(settings.outputs()
+                .resolveSibling(io.github.zzuegg.brainiac.studio.chat.LocalDevice.BACKEND_FILE));
         CapabilityRegistry capabilities = CapabilityRegistry.discover();
         Keys keys = new Keys(settings.keyFile(), settings.environment(),
                 Keys.standardFiles(Path.of(System.getProperty("user.home")), settings.environment()));
@@ -340,6 +343,7 @@ public final class Studio implements AutoCloseable {
         Runtime.getRuntime().addShutdownHook(new Thread(studio::close));
         long available = studio.capabilities().stream().filter(c -> c.status() == Capability.Status.AVAILABLE).count();
         System.out.println("Brainiac Studio is running at " + studio.uri());
+        System.out.println("The new page (preview) is at " + studio.uri().resolve("/v2/"));
         System.out.println("Keeping keys, conversations and settings in " + settings.data());
         System.out.println(available + " capabilities available, " + (studio.capabilities().size() - available)
                 + " planned. Only this machine can connect. Press Ctrl+C to stop.");

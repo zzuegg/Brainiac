@@ -1,0 +1,142 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_spirv_intrinsics : require
+#include "common.glsl"
+#include "packed.glsl"
+// matmul_packed.comp for 2-bit levels (four rows a byte) and a few float32 rows of a quantized
+// beforehand to 8-bit levels per group of the matrix's scales (quantize_act8.comp), on packed
+// integer dot products (SPV_KHR_integer_dot_product): per four values of k, one word of a row's
+// levels times a column's four levels, spread from their byte, in one instruction, instead of
+// four float multiply-adds per row. With several rows the float math was the limit; the
+// matrix's bytes stay the same. Each invocation computes four adjacent columns; a work group
+// covers 4 * QUADS columns with SLICES invocations per column quad, each over its own run of
+// rows (a multiple of 4); the work group's z index picks a piece of `chunk` rows.
+// Compiled for ROWS = 2, 4 and 8; rows past m repeat row 0 and are not stored.
+#ifndef ROWS
+#define ROWS 4
+#endif
+#define QUADS 32
+#define SLICES 8
+layout(local_size_x = QUADS, local_size_y = SLICES) in;
+// OpSDot with packed 4 x 8-bit operands
+spirv_instruction(extensions = ["SPV_KHR_integer_dot_product"], capabilities = [6019, 6018], id = 4450)
+int dot4(uint a, uint b, spirv_literal int format);
+layout(buffer_reference, std430, buffer_reference_align = 16) coherent buffer Parts { vec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) coherent buffer Counters { uint v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8) restrict readonly buffer InVec2 { vec2 v[]; };
+shared bool lastPiece;
+layout(push_constant) uniform P {
+    InWords a; InVec2 af; InWords q; InWords hi; InWords scaleCodes; InWords offsetCodes; InWords scales;
+    InWords offsets; Buf z; Parts parts; Counters counters;
+    uint m; uint k; uint n; uint group; uint flags; uint chunk; uint pieces; uint counter; uint perSuper; float shift;
+} p;
+shared vec4 sums[SLICES][QUADS];
+#include "packed_layout.glsl"
+
+// column j's four 2-bit levels (rows r .. r + 3, at bits 0, 2, 4 and 6 of its byte of w) as four bytes
+uint spread(uint w, int j) {
+    uint b = bitfieldExtract(w, 8 * j, 8);
+    return (b | (b << 6) | (b << 12) | (b << 18)) & 0x03030303u;
+}
+
+void main() {
+    uint quad = gl_LocalInvocationID.x;
+    uint slice = gl_LocalInvocationID.y;
+    uint c = (gl_WorkGroupID.x * QUADS + quad) * 4;
+    uint piece = gl_WorkGroupID.z;
+    uint from = piece * p.chunk;
+    uint to = min(p.k, from + p.chunk);
+    uint run = ((to - from + SLICES - 1) / SLICES + 3) & ~3u;
+    uint start = min(to, from + slice * run);
+    uint end = min(to, start + run);
+    uint groups = p.k / p.group;
+    uint rowOf[ROWS];
+    for (uint i = 0; i < ROWS; i++) {
+        rowOf[i] = (i < p.m ? i : 0);
+    }
+    vec4 total[ROWS];
+    for (uint i = 0; i < ROWS; i++) {
+        total[i] = vec4(0.0);
+    }
+    bool offsets = (p.flags & 2u) != 0;
+    uint stride = p.n >> 2;   // words per four rows
+    if (c < p.n) {
+        uint r = start;
+        while (r < end) {
+            uint g = r / p.group;
+            uint stop = min(end, (g + 1) * p.group);
+            ivec4 part[ROWS];
+            int sum[ROWS];
+            for (uint i = 0; i < ROWS; i++) {
+                part[i] = ivec4(0);
+                sum[i] = 0;
+            }
+            for (; r < stop; r += 4) {
+                uint w = p.q.v[(r >> 2) * stride + (c >> 2)];
+                uint l0 = spread(w, 0), l1 = spread(w, 1), l2 = spread(w, 2), l3 = spread(w, 3);
+                for (uint i = 0; i < ROWS; i++) {
+                    uint x = p.a.v[(rowOf[i] * p.k + r) >> 2];
+                    part[i] += ivec4(dot4(x, l0, 0), dot4(x, l1, 0), dot4(x, l2, 0), dot4(x, l3, 0));
+                    sum[i] += dot4(x, 0x01010101u, 0);
+                }
+            }
+            vec4 s = vec4(scaleAt(g, c), scaleAt(g, c + 1), scaleAt(g, c + 2), scaleAt(g, c + 3));
+            vec4 o = offsets ? vec4(offsetAt(g, c, s.x), offsetAt(g, c + 1, s.y), offsetAt(g, c + 2, s.z),
+                    offsetAt(g, c + 3, s.w)) : vec4(0.0);
+            for (uint i = 0; i < ROWS; i++) {
+                float rs = p.af.v[rowOf[i] * groups + g].x;
+                // the levels as stored are 2 more
+                total[i] += rs * (s * vec4(part[i] - 2 * sum[i]) + o * float(sum[i]));
+            }
+        }
+    }
+    uint quads = (p.n + 3) / 4;
+    for (uint i = 0; i < ROWS; i++) {
+        sums[slice][quad] = total[i];
+        barrier();
+        if (slice == 0 && i < p.m && c < p.n) {
+            vec4 t = sums[0][quad];
+            for (uint s = 1; s < SLICES; s++) {
+                t += sums[s][quad];
+            }
+            if (p.pieces > 1) {
+                p.parts.v[(piece * p.m + i) * quads + c / 4] = t;
+            } else {
+                uint o = i * p.n + c;
+                for (uint j = 0; j < 4; j++) {
+                    if (c + j < p.n) STORE(p.z, o + j, t[j]);
+                }
+            }
+        }
+        barrier();
+    }
+    if (p.pieces == 1) {
+        return;
+    }
+    memoryBarrierBuffer();
+    barrier();
+    if (quad == 0 && slice == 0) {
+        uint done = atomicAdd(p.counters.v[p.counter + gl_WorkGroupID.x], 1u);
+        lastPiece = done == p.pieces - 1;
+    }
+    barrier();
+    if (!lastPiece) {
+        return;
+    }
+    memoryBarrierBuffer();
+    if (slice == 0 && c < p.n) {
+        for (uint i = 0; i < p.m; i++) {
+            vec4 t = vec4(0.0);
+            for (uint q = 0; q < p.pieces; q++) {
+                t += p.parts.v[(q * p.m + i) * quads + c / 4];
+            }
+            uint o = i * p.n + c;
+            for (uint j = 0; j < 4; j++) {
+                if (c + j < p.n) STORE(p.z, o + j, t[j]);
+            }
+        }
+    }
+    if (quad == 0 && slice == 0) {
+        p.counters.v[p.counter + gl_WorkGroupID.x] = 0u;   // ready for the next product
+    }
+}

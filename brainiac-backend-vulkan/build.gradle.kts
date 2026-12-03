@@ -101,8 +101,18 @@ abstract class CompileShaders @Inject constructor(private val exec: ExecOperatio
             "matmul_coop" to listOf("" to emptyList(), "k64" to listOf("-DBK=64"), "m64" to listOf("-DBM=64", "-DSGR=2"),
                     "n256" to listOf("-DBN=256"), "m256" to listOf("-DBM=256"), "t44" to listOf("-DSGR=2", "-DSGC=4"),
                     "v" to listOf("-DVEC"), "t44v" to listOf("-DSGR=2", "-DSGC=4", "-DVEC"), "k64v" to listOf("-DBK=64", "-DVEC"))
-                .flatMap { (v, d) -> listOf("matmul_coop$v" to d, "matmul_coop_packed$v" to d + "-DPACKED") },
+                .flatMap { (v, d) -> listOf("matmul_coop$v" to d, "matmul_coop_packed$v" to d + "-DPACKED",
+                        // float32 products whose rows were rounded to float16 once beforehand
+                        "matmul_coop_packedh$v" to d + "-DPACKED" + "-DA_HALF",
+                        // and with those rows read straight from memory (no shared tile of them)
+                        "matmul_coop_packedhd$v" to d + "-DPACKED" + "-DA_HALF" + "-DA_DIRECT") },
+            // the integer product, and variants for finding what a driver fails to compile
+            "matmul_coop_q8" to listOf("matmul_coop_q8" to emptyList(), "matmul_coop_q8b" to listOf("-DBYTES"),
+                    "matmul_coop_q8n" to listOf("-DNO_FLUSH"), "matmul_coop_q8bn" to listOf("-DBYTES", "-DNO_FLUSH")),
             "matmul_packed" to listOf(1, 2, 4, 8).map { "matmul_packed$it" to listOf("-DROWS=$it") },
+            "matmul_packed_wide" to listOf("matmul_packed_wide" to emptyList(),
+                    "matmul_packed_wide4" to listOf("-DROWS=4")),
+            "matmul_crumbs_dot" to listOf(2, 4, 8).map { "matmul_crumbs_dot$it" to listOf("-DROWS=$it") },
             "matmul_vec" to listOf(1, 2, 4, 8).map { "matmul_vec$it" to listOf("-DROWS=$it") },
             "matmul_vect" to listOf(1, 2, 4, 8).flatMap { listOf("matmul_vect$it" to listOf("-DROWS=$it"), "matmul_vect${it}n" to listOf("-DROWS=$it", "-DLANES=32")) },
             // register arrays sized for the head: 32 keeps more work groups resident
@@ -110,14 +120,18 @@ abstract class CompileShaders @Inject constructor(private val exec: ExecOperatio
             "attention_dkv" to listOf("attention_dkv" to emptyList(), "attention_dkv32" to listOf("-DATT_D=32")),
             // flash decoding: the keys of a row shared out among work groups (the last piece of a row joins them)
             "attention" to listOf("attention" to emptyList(), "attention_split" to listOf("-DSPLIT")),
+            // tiled for long caches: plain, and keys and values in 8-bit rows
+            "attention_tile" to listOf("attention_tile" to emptyList(), "attention_tile_q8" to listOf("-DQ8")),
         )
         val dir = sources.get().asFile
         output.get().asFile.listFiles { f -> f.name.endsWith(".spv") }?.forEach { it.delete() }
         dir.listFiles { f -> f.name.endsWith(".comp") }!!.sorted().forEach { src ->
             val base = src.name.removeSuffix(".comp")
             for ((name, defines) in variants[base] ?: listOf(base to emptyList())) {
-                // cooperative matrices: float16 only
-                for (type in if (base == "random") listOf("") else if (base == "matmul_coop") listOf("f16") else types) {
+                // cooperative matrices: float16, and float32 rounded to it
+                for (type in if (base == "random") listOf("") else if (base == "matmul_coop") listOf("f16", "f32")
+                        else if (base == "matmul_coop_q8" || base == "quantize_act8" || base == "matmul_crumbs_dot"
+                        || base == "attention_coop_q8") listOf("f32") else types) {
                     val file = if (type.isEmpty()) "$name.spv" else "${name}_$type.spv"
                     val typeDefine = if (type.isEmpty()) emptyList() else listOf("-DTYPE_" + type.uppercase())
                     exec.exec {

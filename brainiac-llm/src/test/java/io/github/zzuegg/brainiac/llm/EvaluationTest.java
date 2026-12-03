@@ -31,6 +31,18 @@ class EvaluationTest {
     }
 
     @Test
+    void continuationsFromOneReadContextScoreAsAlone() {
+        int[] context = {7, 8, 9};
+        int[][] choices = {{1, 2}, {3}, {4, 5, 6}};
+        double[][] lp = Evaluation.continuationLogProbs(model, context, choices);
+        for (int i = 0; i < choices.length; i++) {
+            assertEquals(choices[i].length, lp[i].length);
+            assertEquals(Evaluation.logLikelihood(model, context, choices[i]), java.util.Arrays.stream(lp[i]).sum(),
+                    1e-4);
+        }
+    }
+
+    @Test
     void multipleChoicePicksTheMostLikelyAnswer() {
         int[] context = {7, 8, 9};
         int[][] choices = {{1, 2}, {3}, {4, 5, 6}};

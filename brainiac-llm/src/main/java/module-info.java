@@ -9,4 +9,5 @@ module io.github.zzuegg.brainiac.llm {
     requires jdk.httpserver;
     requires transitive java.desktop;
     exports io.github.zzuegg.brainiac.llm;
+    exports io.github.zzuegg.brainiac.llm.bfcl;
 }
