@@ -1170,6 +1170,18 @@ public final class Tensor {
      * @return the joined {@code [rows, sum of cols_i]} matrix, or null
      */
     public static Tensor concatPacked(Tensor... parts) {
+        return concatPacked(false, parts);
+    }
+
+    /**
+     * As {@link #concatPacked(Tensor...)}; when {@code later} is true, defers device upload until
+     * first use (e.g. when the joined matrices will be {@linkplain #stackPacked stacked} next).
+     *
+     * @param later whether to defer uploading to the device
+     * @param parts {@code [rows, cols_i]} matrices on one device
+     * @return the joined {@code [rows, sum of cols_i]} matrix, or null
+     */
+    public static Tensor concatPacked(boolean later, Tensor... parts) {
         Tensor first = parts[0];
         PackedMatrix[] host = new PackedMatrix[parts.length];
         for (int i = 0; i < parts.length; i++) {
@@ -1184,7 +1196,80 @@ public final class Tensor {
                 return null;
             }
         }
-        return packed(PackedMatrix.concatColumns(host), first.device);
+        return packed(PackedMatrix.concatColumns(host), first.device, later);
+    }
+
+    /**
+     * Stacks {@linkplain #packed packed} matrices of identical shape and layout along axis 0 into
+     * one {@code [parts.length * rows, cols]} packed matrix on their device, or returns {@code null}
+     * if they cannot be stacked (incompatible formats or exceeding 1 GiB of host levels).
+     *
+     * @param parts {@code [rows, cols]} matrices on one device
+     * @return the stacked {@code [parts.length * rows, cols]} matrix, or null
+     */
+    public static Tensor stackPacked(Tensor... parts) {
+        if (parts == null || parts.length == 0) {
+            return null;
+        }
+        Tensor first = parts[0];
+        PackedMatrix[] host = new PackedMatrix[parts.length];
+        for (int i = 0; i < parts.length; i++) {
+            Tensor t = parts[i];
+            if (!(t.storage instanceof PackedStorage p) || t.isQuantizedRows() || t.shape.rank() != 2
+                    || !t.device.equals(first.device) || t.shape.dim(0) != first.shape.dim(0)
+                    || t.shape.dim(1) != first.shape.dim(1)) {
+                return null;
+            }
+            host[i] = t.backend().unpackToHost(p);
+            if (host[i].bits() != host[0].bits() || host[i].group() != host[0].group()
+                    || host[i].nibbles() != host[0].nibbles() || host[i].hasOffsets() != host[0].hasOffsets()) {
+                return null;
+            }
+        }
+        if ((long) parts.length * host[0].data().length > (1L << 30)) {
+            return null;
+        }
+        return packed(PackedMatrix.stackRows(host), first.device);
+    }
+
+    /** @return whether this tensor's device supports {@link #matmulPackedIndexed} natively */
+    public boolean hasMatmulPackedIndexed() {
+        return backend().hasMatmulPackedIndexed();
+    }
+
+    /**
+     * Indexed packed matrix product against a {@linkplain #stackPacked stacked} expert matrix
+     * ({@code [experts * k, n]}): for each slot {@code s} in {@code [0, slots)}, computes
+     * {@code this[s / (slots / aRows)] * stacked[indices[s]]} into row {@code s} of the
+     * {@code [slots, n]} result without synchronizing to the host.
+     *
+     * @param stacked stacked packed matrix {@code [experts * k, n]}
+     * @param indices float tensor holding at least {@code slots} expert indices from offset 0
+     * @param slots number of active (token, expert) slots to evaluate
+     * @param k inner width per expert
+     * @return {@code [slots, n]} output tensor
+     */
+    public Tensor matmulPackedIndexed(Tensor stacked, Tensor indices, int slots, int k) {
+        if (rank() != 2 || shape.dim(1) != k) {
+            throw new IllegalArgumentException("expected [aRows, " + k + "], got " + shape);
+        }
+        if (!(stacked.storage instanceof PackedStorage ps) || stacked.isQuantizedRows() || stacked.rank() != 2
+                || stacked.shape.dim(0) % k != 0) {
+            throw new IllegalArgumentException("expected stacked packed [E * " + k + ", n], got " + stacked.shape);
+        }
+        if (!device.equals(stacked.device) || !device.equals(indices.device)) {
+            throw new IllegalArgumentException("tensors must be on the same device");
+        }
+        int aRows = shape.dim(0);
+        if (slots <= 0 || slots > indices.size() || slots % aRows != 0) {
+            throw new IllegalArgumentException("slots " + slots + " must be in [1, " + indices.size()
+                    + "] and a multiple of aRows " + aRows);
+        }
+        int n = stacked.shape.dim(1);
+        Shape outShape = Shape.of(slots, n);
+        Storage out = backend().allocateUninitialized(outShape.size(), dtype());
+        backend().matmulPackedIndexed(storage(), ps, indices.storage(), slots, aRows, k, n, out);
+        return new Tensor(outShape, device, out);
     }
 
     /**

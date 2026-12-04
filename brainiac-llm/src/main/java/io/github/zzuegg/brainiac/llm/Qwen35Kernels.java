@@ -1381,4 +1381,193 @@ final class Qwen35Kernels {
         return Tensor.custom(GATE, Shape.of(n, heads * hd), DType.FLOAT32, new int[] {n, heads, hd, stride},
                 new float[] {at}, attention, qg);
     }
+
+    /**
+     * Softmax + top-k MoE routing on the device: from router logits {@code [n, e]} produces
+     * {@code [2, n * k]} where row 0 holds the chosen expert indices (as exact integers in float)
+     * and row 1 holds their renormalized (and optionally scaled) weights. Supports up to 1024 experts.
+     */
+    static final Kernel MOE_ROUTE = Kernel.of("qwen35_moe_route", 1, """
+            shared float probs[1024];
+            shared float redVal[GROUP];
+            shared uint redIdx[GROUP];
+            shared uint topIdx[32];
+            shared float topProb[32];
+            void main() {
+                uint l = gl_LocalInvocationID.x;
+                uint group = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+                uint groups = gl_NumWorkGroups.x * gl_NumWorkGroups.y;
+                uint n = uint(p.ints[0]);
+                uint e = uint(p.ints[1]);
+                uint k = uint(p.ints[2]);
+                float scale = p.floats[0];
+                for (uint t = group; t < n; t += groups) {
+                    float mx = -3.402823466e38;
+                    for (uint x = l; x < e; x += GROUP) {
+                        mx = max(mx, float(LOAD(p.x0, t * e + x)));
+                    }
+                    redVal[l] = mx;
+                    barrier();
+                    for (uint s = GROUP / 2u; s > 0u; s >>= 1u) {
+                        if (l < s) {
+                            redVal[l] = max(redVal[l], redVal[l + s]);
+                        }
+                        barrier();
+                    }
+                    mx = redVal[0];
+                    float sum = 0.0;
+                    for (uint x = l; x < e; x += GROUP) {
+                        float v = exp(float(LOAD(p.x0, t * e + x)) - mx);
+                        probs[x] = v;
+                        sum += v;
+                    }
+                    redVal[l] = sum;
+                    barrier();
+                    for (uint s = GROUP / 2u; s > 0u; s >>= 1u) {
+                        if (l < s) {
+                            redVal[l] += redVal[l + s];
+                        }
+                        barrier();
+                    }
+                    sum = redVal[0];
+                    for (uint j = 0u; j < k; j++) {
+                        float bv = -1.0;
+                        uint bi = 0xFFFFFFFFu;
+                        for (uint x = l; x < e; x += GROUP) {
+                            float v = probs[x];
+                            if (v > bv || (v == bv && x < bi)) {
+                                bv = v;
+                                bi = x;
+                            }
+                        }
+                        redVal[l] = bv;
+                        redIdx[l] = bi;
+                        barrier();
+                        for (uint s = GROUP / 2u; s > 0u; s >>= 1u) {
+                            if (l < s) {
+                                float rv = redVal[l + s];
+                                uint ri = redIdx[l + s];
+                                if (rv > redVal[l] || (rv == redVal[l] && ri < redIdx[l])) {
+                                    redVal[l] = rv;
+                                    redIdx[l] = ri;
+                                }
+                            }
+                            barrier();
+                        }
+                        if (l == 0u) {
+                            uint best = redIdx[0];
+                            topIdx[j] = best;
+                            topProb[j] = redVal[0];
+                            probs[best] = -1.0;
+                        }
+                        barrier();
+                    }
+                    if (l == 0u) {
+                        float chosen = 0.0;
+                        for (uint j = 0u; j < k; j++) {
+                            chosen += topProb[j] / sum;
+                        }
+                        chosen = max(chosen, 6.103515625e-5);
+                        float inv = (scale != 0.0 ? scale : 1.0) / (sum * chosen);
+                        for (uint j = 0u; j < k; j++) {
+                            STORE(p.y, t * k + j, ACC(float(topIdx[j])));
+                            STORE(p.y, n * k + t * k + j, ACC(topProb[j] * inv));
+                        }
+                    }
+                    barrier();
+                }
+            }""", (in, out, ints, floats) -> {
+                int n = ints[0];
+                int e = ints[1];
+                int k = ints[2];
+                float scale = floats[0];
+                float[] p = new float[e];
+                boolean[] taken = new boolean[e];
+                int[] top = new int[k];
+                for (int t = 0; t < n; t++) {
+                    float max = Float.NEGATIVE_INFINITY;
+                    for (int x = 0; x < e; x++) {
+                        max = Math.max(max, (float) in[0][t * e + x]);
+                    }
+                    float sum = 0;
+                    for (int x = 0; x < e; x++) {
+                        float v = (float) Math.exp((float) in[0][t * e + x] - max);
+                        p[x] = v;
+                        sum += v;
+                        taken[x] = false;
+                    }
+                    float chosen = 0;
+                    for (int j = 0; j < k; j++) {
+                        int best = -1;
+                        float bestP = -1;
+                        for (int x = 0; x < e; x++) {
+                            if (!taken[x] && p[x] > bestP) {
+                                best = x;
+                                bestP = p[x];
+                            }
+                        }
+                        taken[best] = true;
+                        top[j] = best;
+                        chosen += bestP / sum;
+                    }
+                    chosen = Math.max(chosen, 6.103515625e-5f);
+                    float inv = (scale != 0 ? scale : 1f) / (sum * chosen);
+                    for (int j = 0; j < k; j++) {
+                        out[t * k + j] = top[j];
+                        out[n * k + t * k + j] = p[top[j]] * inv;
+                    }
+                }
+            });
+
+    static Tensor moeRoute(Tensor logits, int n, int e, int k, float scale) {
+        return Tensor.custom(MOE_ROUTE, Shape.of(2, n * k), DType.FLOAT32, new int[] {n, e, k},
+                new float[] {scale}, logits);
+    }
+
+    /**
+     * Weighted sum of {@code k} expert outputs {@code [n * k, d]} using weights from row 1 of
+     * {@code routed} ({@code [2, n * k]}), optionally adding {@code sharedOut} ({@code [n, d]}).
+     */
+    static final Kernel MOE_COMBINE = Kernel.of("qwen35_moe_combine", 3, """
+            void main() {
+                uint g = gid();
+                if (g >= p.n) {
+                    return;
+                }
+                uint n = uint(p.ints[0]);
+                uint k = uint(p.ints[1]);
+                uint d = uint(p.ints[2]);
+                uint hasShared = uint(p.ints[3]);
+                uint t = g / d;
+                uint c = g % d;
+                float acc = hasShared != 0u ? float(LOAD(p.x2, g)) : 0.0;
+                uint wBase = n * k + t * k;
+                uint yBase = t * k * d + c;
+                for (uint j = 0u; j < k; j++) {
+                    acc = fma(float(LOAD(p.x1, wBase + j)), float(LOAD(p.x0, yBase + j * d)), acc);
+                }
+                STORE(p.y, g, ACC(acc));
+            }""", (in, out, ints, floats) -> {
+                int n = ints[0];
+                int k = ints[1];
+                int d = ints[2];
+                boolean hasShared = ints[3] != 0;
+                for (int g = 0; g < out.length; g++) {
+                    int t = g / d;
+                    int c = g % d;
+                    float acc = hasShared ? (float) in[2][g] : 0f;
+                    int wBase = n * k + t * k;
+                    int yBase = t * k * d + c;
+                    for (int j = 0; j < k; j++) {
+                        acc += (float) in[1][wBase + j] * (float) in[0][yBase + j * d];
+                    }
+                    out[g] = acc;
+                }
+            });
+
+    static Tensor moeCombine(Tensor ye, Tensor routed, Tensor sharedOut, int n, int k, int d) {
+        return Tensor.custom(MOE_COMBINE, Shape.of(n, d), DType.FLOAT32,
+                new int[] {n, k, d, sharedOut != null ? 1 : 0}, new float[0],
+                ye, routed, sharedOut != null ? sharedOut : ye);
+    }
 }

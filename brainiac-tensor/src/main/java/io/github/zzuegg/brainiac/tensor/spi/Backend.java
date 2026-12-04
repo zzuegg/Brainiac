@@ -544,6 +544,31 @@ public interface Backend {
         // not released here: a backend that defers work may not have read it yet
     }
 
+    /** @return whether this backend implements {@link #matmulPackedIndexed} natively without host sync */
+    default boolean hasMatmulPackedIndexed() {
+        return false;
+    }
+
+    /**
+     * Indexed packed matrix product for stacked MoE experts: for each slot {@code s} in
+     * {@code [0, slots)}, multiplies row {@code s / (slots / aRows)} of {@code a} ({@code [aRows, k]})
+     * by expert {@code e = (int) indices[s]} of {@code stacked} ({@code [experts * k, n]}) into row
+     * {@code s} of {@code out} ({@code [slots, n]}).
+     *
+     * @param a input activations {@code [aRows, k]}
+     * @param stacked stacked packed weights {@code [experts * k, n]}
+     * @param indices expert index per slot {@code [slots]} as float values
+     * @param slots total output rows ({@code aRows * perToken})
+     * @param aRows input rows
+     * @param k inner width per expert
+     * @param n output width per expert
+     * @param out output storage {@code [slots, n]}
+     */
+    default void matmulPackedIndexed(Storage a, PackedStorage stacked, Storage indices, int slots, int aRows,
+            int k, int n, Storage out) {
+        throw new UnsupportedOperationException(name() + " does not implement matmulPackedIndexed");
+    }
+
     // ---------------------------------------------------------------- rows quantized to 8 bits
 
     /**

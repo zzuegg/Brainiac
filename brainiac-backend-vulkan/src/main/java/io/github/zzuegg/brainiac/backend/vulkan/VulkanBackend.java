@@ -2694,12 +2694,17 @@ public final class VulkanBackend implements Backend {
             levels = matrix.data();
         }
         PackedMatrix.Factors f = matrix.factors();
-        if (PACKED_FACTORS && f != null && halves(f.superScales()) && (f.superOffsets() == null || halves(f.superOffsets()))) {
-            flags |= Packed.HALF | (f.scaleCodes() != null ? Packed.SCALE_CODES : 0)
+        if (PACKED_FACTORS && f != null) {
+            boolean useHalf = halves(f.superScales()) && (f.superOffsets() == null || halves(f.superOffsets()));
+            flags |= (useHalf ? Packed.HALF : 0) | (f.scaleCodes() != null ? Packed.SCALE_CODES : 0)
                     | (f.superOffsets() != null ? Packed.OFFSETS : 0) | (f.offsetCodes() != null ? Packed.OFFSET_CODES : 0);
+            if (useHalf) {
+                return new Staged(matrix, flags, f.superGroup() / matrix.group(), f.shift(), levels, hi, f.scaleCodes(),
+                        f.offsetCodes(), toHalves(f.superScales()),
+                        f.superOffsets() == null ? null : toHalves(f.superOffsets()), null, null);
+            }
             return new Staged(matrix, flags, f.superGroup() / matrix.group(), f.shift(), levels, hi, f.scaleCodes(),
-                    f.offsetCodes(), toHalves(f.superScales()), f.superOffsets() == null ? null : toHalves(f.superOffsets()),
-                    null, null);
+                    f.offsetCodes(), null, null, f.superScales(), f.superOffsets());
         }
         flags |= matrix.offsets() != null ? Packed.OFFSETS : 0;
         if (PACKED_FACTORS && halves(matrix.scales()) && (matrix.offsets() == null || halves(matrix.offsets()))) {
@@ -3119,6 +3124,37 @@ public final class VulkanBackend implements Backend {
         vk.dispatch(shader(name, z.dtype), columnGroups, 1, pieces,
                 split.writes(z), p.reads(x));
         split.release();
+        done(x, vs(a));
+    }
+
+    @Override
+    public boolean hasMatmulPackedIndexed() {
+        return true;
+    }
+
+    @Override
+    public synchronized void matmulPackedIndexed(Storage a, PackedStorage stacked, Storage indices, int slots,
+            int aRows, int k, int n, Storage out) {
+        if (slots == 0 || n == 0 || k == 0) {
+            return;
+        }
+        Packed p = packed(stacked);
+        VkStorage z = vs(out);
+        VkStorage idx = vs(indices);
+        eager(vs(a), idx, z);
+        z.invalidate();
+        VkStorage x = as(vs(a), z.dtype);
+        VkStorage idxF = as(idx, DType.FLOAT32);
+        int perToken = slots / aRows;
+        int columnGroups = ceil(n, 128);
+        java.nio.ByteBuffer push = vk.push().putLong(x.address());
+        p.push(push);
+        push.putLong(idxF.address()).putLong(z.address())
+                .putInt(slots).putInt(perToken).putInt(k).putInt(n)
+                .putInt(p.group()).putInt(p.layout()).putInt(p.perSuper()).putFloat(p.shift());
+        vk.dispatch(shader("matmul_packed_moe", z.dtype), columnGroups, slots, 1,
+                new VkContext.Slot[] {z.slot()}, p.reads(x, idxF));
+        done(idxF, idx);
         done(x, vs(a));
     }
 

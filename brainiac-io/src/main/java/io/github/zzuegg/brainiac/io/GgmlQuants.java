@@ -466,7 +466,7 @@ final class GgmlQuants {
     /** Whether {@link #levels} reports the format's scales and offsets as {@linkplain Sink#factors factors}. */
     static boolean factored(Gguf.Format format) {
         return switch (format) {
-            case Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K -> true;
+            case Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ4_XS, IQ3_XXS, IQ3_S -> true;
             default -> false;
         };
     }
@@ -592,7 +592,9 @@ final class GgmlQuants {
         long qs = at + 8;
         for (int ib = 0; ib < 8; ib++) {
             int ls = ((u8(m, low + ib / 2) >>> (4 * (ib % 2))) & 0xF) | (((high >>> (2 * ib)) & 3) << 4);
-            nonLinear(m, qs + 16L * ib, y, o + 32 * ib, IQ4, d * (ls - 32));
+            int code = ls - 32;
+            y.factors(o + 32 * ib, code, 0, d, 0);
+            nonLinear(m, qs + 16L * ib, y, o + 32 * ib, IQ4, d * code);
         }
     }
 
@@ -687,10 +689,13 @@ final class GgmlQuants {
 
     private static void iq3xxs(MemorySegment m, long at, Sink y, int o) {
         float d = f16(m, at);
+        float d4 = d * 0.25f;
         long qs = at + 2;
         for (int ib = 0; ib < 8; ib++) {
             long a = u32(m, at + 66 + 4L * ib);
-            float db = d * (0.5f + (a >>> 28)) * 0.5f;
+            int code = 1 + 2 * (int) (a >>> 28);
+            float db = d4 * code;
+            y.factors(o + 32 * ib, code, 0, d4, 0);
             for (int l = 0; l < 4; l++) {
                 int bits = signs((int) (a >>> (7 * l) & 0x7F));
                 for (int j = 0; j < 8; j++) {
@@ -711,7 +716,11 @@ final class GgmlQuants {
             int index = u8(m, qs + i) | (u8(m, qh + i / 8) >>> (i % 8) & 1) << 8;
             int ib = i / 8;
             int s = u8(m, scales + ib / 2) >>> (4 * (ib % 2)) & 0xF;
-            float db = d * (1 + 2 * s);
+            int code = 1 + 2 * s;
+            float db = d * code;
+            if ((i & 7) == 0) {
+                y.factors(o + 4 * i, code, 0, d, 0);
+            }
             int grid = IQ3S + index * 4;
             for (int j = 0; j < 4; j++) {
                 int v = 4 * i + j;
@@ -925,7 +934,9 @@ final class GgmlQuants {
         for (int ib = 0; ib < 8; ib++) {
             int ls = (((b[at + 4 + ib / 2] & 0xFF) >>> (4 * (ib % 2))) & 0xF) | (((high >>> (2 * ib)) & 3) << 4);
             int out = o + 32 * ib;
-            y.group(out, d * (ls - 32), 0);
+            int code = ls - 32;
+            y.factors(out, code, 0, d, 0);
+            y.group(out, d * code, 0);
             int qs = at + 8 + 16 * ib;
             for (int j = 0; j < 16; j++) {
                 int q = b[qs + j] & 0xFF;
@@ -963,13 +974,15 @@ final class GgmlQuants {
 
     /** As iq3xxs, from an array into a row. */
     private static void iq3xxs(byte[] b, int at, Row y, int o) {
-        float d = f16(b, at) * 0.5f;
+        float d4 = f16(b, at) * 0.25f;
         int qs = at + 2;
         byte[] levels = y.levels;
         for (int ib = 0; ib < 8; ib++) {
             int a = i32(b, at + 66 + 4 * ib);
-            float db = d * (0.5f + (a >>> 28));
+            int code = 1 + 2 * (a >>> 28);
+            float db = d4 * code;
             int out = o + 32 * ib;
+            y.factors(out, code, 0, d4, 0);
             y.group(out, db, 0);
             int q0 = qs + 8 * ib;
             for (int l = 0; l < 4; l++) {

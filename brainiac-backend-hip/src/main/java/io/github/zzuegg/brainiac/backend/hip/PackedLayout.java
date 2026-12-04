@@ -105,12 +105,17 @@ record PackedLayout(PackedMatrix matrix, int flags, int perSuper, float shift, b
             levels = matrix.data();
         }
         PackedMatrix.Factors f = matrix.factors();
-        if (FACTORS && f != null && halves(f.superScales()) && (f.superOffsets() == null || halves(f.superOffsets()))) {
-            flags |= HALF | (f.scaleCodes() != null ? SCALE_CODES : 0) | (f.superOffsets() != null ? OFFSETS : 0)
-                    | (f.offsetCodes() != null ? OFFSET_CODES : 0);
+        if (FACTORS && f != null) {
+            boolean useHalf = halves(f.superScales()) && (f.superOffsets() == null || halves(f.superOffsets()));
+            flags |= (useHalf ? HALF : 0) | (f.scaleCodes() != null ? SCALE_CODES : 0)
+                    | (f.superOffsets() != null ? OFFSETS : 0) | (f.offsetCodes() != null ? OFFSET_CODES : 0);
+            if (useHalf) {
+                return new PackedLayout(matrix, flags, f.superGroup() / matrix.group(), f.shift(), levels, hi,
+                        f.scaleCodes(), f.offsetCodes(), toHalves(f.superScales()),
+                        f.superOffsets() == null ? null : toHalves(f.superOffsets()), null, null);
+            }
             return new PackedLayout(matrix, flags, f.superGroup() / matrix.group(), f.shift(), levels, hi,
-                    f.scaleCodes(), f.offsetCodes(), toHalves(f.superScales()),
-                    f.superOffsets() == null ? null : toHalves(f.superOffsets()), null, null);
+                    f.scaleCodes(), f.offsetCodes(), null, null, f.superScales(), f.superOffsets());
         }
         flags |= matrix.offsets() != null ? OFFSETS : 0;
         if (FACTORS && halves(matrix.scales()) && (matrix.offsets() == null || halves(matrix.offsets()))) {

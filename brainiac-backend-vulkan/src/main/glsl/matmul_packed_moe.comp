@@ -1,0 +1,275 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+#include "packed.glsl"
+// Indexed packed matrix product for stacked MoE experts:
+// for each slot s in [0, slots), computes z[s, :] = a[s / perToken, :] x stacked[indices[s], :]
+// where stacked is [experts * k, n] packed along rows (expert e occupies rows [e * k, (e + 1) * k)).
+// All active slots execute concurrently across gl_WorkGroupID.y with zero host synchronization.
+#define QUADS 32
+#define SLICES 8
+layout(local_size_x = QUADS, local_size_y = SLICES) in;
+layout(buffer_reference, std430, buffer_reference_align = 4) restrict readonly buffer InF32 { float v[]; };
+layout(push_constant) uniform P {
+    In a; InWords q; InWords hi; InWords scaleCodes; InWords offsetCodes; InWords scales; InWords offsets;
+    InF32 indices; Buf z;
+    uint slots; uint perToken; uint k; uint n; uint group; uint flags; uint perSuper; float shift;
+} p;
+shared ACC4 sums[SLICES][QUADS];
+shared int table[16];
+#include "packed_layout.glsl"
+
+#define ACCUMULATE(r, l) { ACC x = ACC(LOAD(p.a, aRow + (r))); part = fma(ACC4(x), (l), part); sum += x; }
+
+ACC4 levels(uint rW, uint c, bool words) {
+    if (words) {
+        return ACC4(levels4At(rW, c));
+    }
+    ACC4 v = ACC4(0.0);
+    for (uint j = 0; j < 4; j++) {
+        if (c + j < p.n) v[j] = ACC(levelAt(rW, c + j));
+    }
+    return v;
+}
+
+vec4 factors4(InWords supers, InWords codes, bool hasCodes, uint i, uint j) {
+    vec4 v;
+    if ((p.flags & 16u) != 0) {
+        v = vec4(unpackHalf2x16(supers.v[i >> 1]), unpackHalf2x16(supers.v[(i >> 1) + 1]));
+    } else {
+        v = uintBitsToFloat(uvec4(supers.v[i], supers.v[i + 1], supers.v[i + 2], supers.v[i + 3]));
+    }
+    if (hasCodes) {
+        int w = int(codes.v[j >> 2]);
+        v *= vec4(bitfieldExtract(w, 0, 8), bitfieldExtract(w, 8, 8), bitfieldExtract(w, 16, 8), bitfieldExtract(w, 24, 8));
+    }
+    return v;
+}
+
+vec4 scales4(uint gW, uint c, bool words) {
+    if (words) {
+        return factors4(p.scales, p.scaleCodes, (p.flags & 4u) != 0, (gW / p.perSuper) * p.n + c, gW * p.n + c);
+    }
+    vec4 v = vec4(0.0);
+    for (uint j = 0; j < 4; j++) {
+        if (c + j < p.n) v[j] = scaleAt(gW, c + j);
+    }
+    return v;
+}
+
+vec4 offsets4(uint gW, uint c, vec4 s, bool words) {
+    if (words) {
+        return factors4(p.offsets, p.offsetCodes, (p.flags & 8u) != 0, (gW / p.perSuper) * p.n + c, gW * p.n + c)
+                + s * p.shift;
+    }
+    vec4 v = vec4(0.0);
+    for (uint j = 0; j < 4; j++) {
+        if (c + j < p.n) v[j] = offsetAt(gW, c + j, s[j]);
+    }
+    return v;
+}
+
+ivec4 planeLevels(uint lw, int ls, uint hw, int hs, int pb) {
+    return ivec4(bitfieldExtract(lw, ls, 4) | (bitfieldExtract(hw, hs, pb) << 4),
+                 bitfieldExtract(lw, 8 + ls, 4) | (bitfieldExtract(hw, 8 + hs, pb) << 4),
+                 bitfieldExtract(lw, 16 + ls, 4) | (bitfieldExtract(hw, 16 + hs, pb) << 4),
+                 bitfieldExtract(lw, 24 + ls, 4) | (bitfieldExtract(hw, 24 + hs, pb) << 4));
+}
+
+ACC4 crumbs4(uint w, int s) {
+    uint b = (w >> s) & 0x03030303u;
+    return ACC4(b & 0xFFu, (b >> 8) & 0xFFu, (b >> 16) & 0xFFu, b >> 24);
+}
+
+ACC4 nibbles4(uint w, uint h) {
+#if !defined(TYPE_F64)
+    uint u = (w >> h) ^ 0x08080808u;
+    uint lo = ((u & 0x0000000Fu) | ((u & 0x00000F00u) << 8)) | 0x64006400u;
+    uint hi = (((u >> 16) & 0x0000000Fu) | (((u >> 16) & 0x00000F00u) << 8)) | 0x64006400u;
+    return vec4(unpackHalf2x16(lo), unpackHalf2x16(hi)) - vec4(1032.0);
+#else
+    int s = int(w);
+    return ACC4(bitfieldExtract(s, int(h), 4), bitfieldExtract(s, int(8u + h), 4),
+                bitfieldExtract(s, int(16u + h), 4), bitfieldExtract(s, int(24u + h), 4));
+#endif
+}
+
+#define ACCUMULATE4(r, l0, l1, l2, l3) { ACCUMULATE(r, l0); ACCUMULATE((r) + 1, l1); ACCUMULATE((r) + 2, l2); \
+    ACCUMULATE((r) + 3, l3); }
+
+void main() {
+    uint quad = gl_LocalInvocationID.x;
+    uint slice = gl_LocalInvocationID.y;
+    uint c = (gl_WorkGroupID.x * QUADS + quad) * 4;
+    uint slot = gl_WorkGroupID.y;
+    if (slot >= p.slots) {
+        return;
+    }
+    uint ex = uint(int(p.indices.v[slot] + 0.5));
+    uint aRow = (slot / p.perToken) * p.k;
+    uint rBase = ex * p.k;
+    bool words = p.n % 4 == 0;
+    uint run = ((p.k + SLICES - 1) / SLICES + 1) & ~1u;
+    uint start = min(p.k, slice * run);
+    uint end = min(p.k, start + run);
+    ACC4 total = ACC4(0.0);
+    uint planeBits = (p.flags >> 8) & 15u;
+    uint mode = (p.flags & 32u) != 0 ? 3u : (p.flags & 64u) != 0 ? 4u : planeBits != 0 ? 2u
+            : (p.flags & 1u) != 0 ? 1u : 0u;
+    int bias = 1 << (int((p.flags >> 12) & 15u) - 1);
+    if (mode == 3u && quad < 16 && slice == 0) {
+        table[quad] = tableAt(quad);
+    }
+    barrier();
+    if (c < p.n) {
+        uint stride = p.n >> 2;
+        uint cq = c >> 2;
+        uint r = start;
+        while (r < end) {
+            uint g = r / p.group;
+            uint gW = (rBase + r) / p.group;
+            uint stop = min(end, (g + 1) * p.group);
+            ACC4 part = ACC4(0.0);
+            ACC sum = ACC(0.0);
+            if (words && mode == 1u) {
+                for (; r + 4 <= stop; r += 4) {
+                    uint at = ((rBase + r) >> 1) * stride + cq;
+                    uint w = p.q.v[at];
+                    uint v = p.q.v[at + stride];
+                    ACCUMULATE(r, nibbles4(w, 0u));
+                    ACCUMULATE(r + 1, nibbles4(w, 4u));
+                    ACCUMULATE(r + 2, nibbles4(v, 0u));
+                    ACCUMULATE(r + 3, nibbles4(v, 4u));
+                }
+                for (; r < stop; r += 2) {
+                    uint w = p.q.v[((rBase + r) >> 1) * stride + cq];
+                    ACCUMULATE(r, nibbles4(w, 0u));
+                    ACCUMULATE(r + 1, nibbles4(w, 4u));
+                }
+            } else if (words && mode == 3u) {
+                for (; r + 4 <= stop; r += 4) {
+                    uint at = ((rBase + r) >> 1) * stride + cq;
+                    uint w = p.q.v[at];
+                    uint v = p.q.v[at + stride];
+                    ACCUMULATE(r, ACC4(table[bitfieldExtract(w, 0, 4)], table[bitfieldExtract(w, 8, 4)],
+                                       table[bitfieldExtract(w, 16, 4)], table[bitfieldExtract(w, 24, 4)]));
+                    ACCUMULATE(r + 1, ACC4(table[bitfieldExtract(w, 4, 4)], table[bitfieldExtract(w, 12, 4)],
+                                           table[bitfieldExtract(w, 20, 4)], table[bitfieldExtract(w, 28, 4)]));
+                    ACCUMULATE(r + 2, ACC4(table[bitfieldExtract(v, 0, 4)], table[bitfieldExtract(v, 8, 4)],
+                                           table[bitfieldExtract(v, 16, 4)], table[bitfieldExtract(v, 24, 4)]));
+                    ACCUMULATE(r + 3, ACC4(table[bitfieldExtract(v, 4, 4)], table[bitfieldExtract(v, 12, 4)],
+                                           table[bitfieldExtract(v, 20, 4)], table[bitfieldExtract(v, 28, 4)]));
+                }
+                for (; r < stop; r += 2) {
+                    uint w = p.q.v[((rBase + r) >> 1) * stride + cq];
+                    ACCUMULATE(r, ACC4(table[bitfieldExtract(w, 0, 4)], table[bitfieldExtract(w, 8, 4)],
+                                       table[bitfieldExtract(w, 16, 4)], table[bitfieldExtract(w, 24, 4)]));
+                    ACCUMULATE(r + 1, ACC4(table[bitfieldExtract(w, 4, 4)], table[bitfieldExtract(w, 12, 4)],
+                                           table[bitfieldExtract(w, 20, 4)], table[bitfieldExtract(w, 28, 4)]));
+                }
+            } else if (words && mode == 2u) {
+                uint perByte = 8u / planeBits;
+                int pb = int(planeBits);
+                if (planeBits == 2u) {
+                    for (; r < stop && ((rBase + r) & 3u) != 0u; r += 2) {
+                        uint rW = rBase + r;
+                        uint lw = p.q.v[(rW >> 1) * stride + cq];
+                        uint hw = p.hi.v[(rW >> 2) * stride + cq];
+                        ACCUMULATE(r, ACC4(planeLevels(lw, 0, hw, 4, 2) - bias));
+                        ACCUMULATE(r + 1, ACC4(planeLevels(lw, 4, hw, 6, 2) - bias));
+                    }
+                    for (; r + 4 <= stop; r += 4) {
+                        uint rW = rBase + r;
+                        uint at = (rW >> 1) * stride + cq;
+                        uint lw = p.q.v[at];
+                        uint lv = p.q.v[at + stride];
+                        uint hw = p.hi.v[(rW >> 2) * stride + cq];
+                        ACCUMULATE(r, ACC4(planeLevels(lw, 0, hw, 0, 2) - bias));
+                        ACCUMULATE(r + 1, ACC4(planeLevels(lw, 4, hw, 2, 2) - bias));
+                        ACCUMULATE(r + 2, ACC4(planeLevels(lv, 0, hw, 4, 2) - bias));
+                        ACCUMULATE(r + 3, ACC4(planeLevels(lv, 4, hw, 6, 2) - bias));
+                    }
+                }
+                for (; r < stop; r += 2) {
+                    uint rW = rBase + r;
+                    uint lw = p.q.v[(rW >> 1) * stride + cq];
+                    uint hw = p.hi.v[(rW / perByte) * stride + cq];
+                    int hs = int((rW % perByte) * planeBits);
+                    ACCUMULATE(r, ACC4(planeLevels(lw, 0, hw, hs, pb) - bias));
+                    ACCUMULATE(r + 1, ACC4(planeLevels(lw, 4, hw, hs + pb, pb) - bias));
+                }
+            } else if (words && mode == 4u) {
+                for (; r < stop && ((rBase + r) & 3u) != 0u; r++) {
+                    uint rW = rBase + r;
+                    ACCUMULATE(r, crumbs4(p.q.v[(rW >> 2) * stride + cq], int((rW & 3u) * 2u)));
+                }
+                for (; r + 16 <= stop; r += 16) {
+                    uint at = ((rBase + r) >> 2) * stride + cq;
+                    uint w0 = p.q.v[at];
+                    uint w1 = p.q.v[at + stride];
+                    uint w2 = p.q.v[at + 2 * stride];
+                    uint w3 = p.q.v[at + 3 * stride];
+                    ACCUMULATE4(r, crumbs4(w0, 0), crumbs4(w0, 2), crumbs4(w0, 4), crumbs4(w0, 6));
+                    ACCUMULATE4(r + 4, crumbs4(w1, 0), crumbs4(w1, 2), crumbs4(w1, 4), crumbs4(w1, 6));
+                    ACCUMULATE4(r + 8, crumbs4(w2, 0), crumbs4(w2, 2), crumbs4(w2, 4), crumbs4(w2, 6));
+                    ACCUMULATE4(r + 12, crumbs4(w3, 0), crumbs4(w3, 2), crumbs4(w3, 4), crumbs4(w3, 6));
+                }
+                for (; r + 4 <= stop; r += 4) {
+                    uint w = p.q.v[((rBase + r) >> 2) * stride + cq];
+                    ACCUMULATE4(r, crumbs4(w, 0), crumbs4(w, 2), crumbs4(w, 4), crumbs4(w, 6));
+                }
+                for (; r < stop; r++) {
+                    uint rW = rBase + r;
+                    ACCUMULATE(r, crumbs4(p.q.v[(rW >> 2) * stride + cq], int((rW & 3u) * 2u)));
+                }
+            } else if (words) {
+                for (; r + 4 <= stop; r += 4) {
+                    uint at = (rBase + r) * stride + cq;
+                    int w0 = int(p.q.v[at]);
+                    int w1 = int(p.q.v[at + stride]);
+                    int w2 = int(p.q.v[at + 2 * stride]);
+                    int w3 = int(p.q.v[at + 3 * stride]);
+                    ACCUMULATE(r, ACC4(bitfieldExtract(w0, 0, 8), bitfieldExtract(w0, 8, 8),
+                                       bitfieldExtract(w0, 16, 8), bitfieldExtract(w0, 24, 8)));
+                    ACCUMULATE(r + 1, ACC4(bitfieldExtract(w1, 0, 8), bitfieldExtract(w1, 8, 8),
+                                           bitfieldExtract(w1, 16, 8), bitfieldExtract(w1, 24, 8)));
+                    ACCUMULATE(r + 2, ACC4(bitfieldExtract(w2, 0, 8), bitfieldExtract(w2, 8, 8),
+                                           bitfieldExtract(w2, 16, 8), bitfieldExtract(w2, 24, 8)));
+                    ACCUMULATE(r + 3, ACC4(bitfieldExtract(w3, 0, 8), bitfieldExtract(w3, 8, 8),
+                                           bitfieldExtract(w3, 16, 8), bitfieldExtract(w3, 24, 8)));
+                }
+                for (; r < stop; r++) {
+                    int w = int(p.q.v[(rBase + r) * stride + cq]);
+                    ACCUMULATE(r, ACC4(bitfieldExtract(w, 0, 8), bitfieldExtract(w, 8, 8),
+                                       bitfieldExtract(w, 16, 8), bitfieldExtract(w, 24, 8)));
+                }
+            } else {
+                for (; r < stop; r++) {
+                    ACCUMULATE(r, levels(rBase + r, c, false));
+                }
+            }
+            if (words && mode == 4u) {
+                part -= ACC4(2.0 * sum);
+            }
+            vec4 sf = scales4(gW, c, words);
+            ACC4 s = ACC4(sf);
+            total = fma(part, s, total);
+            if ((p.flags & 2u) != 0) {
+                ACC4 o = ACC4(offsets4(gW, c, sf, words));
+                total = fma(ACC4(sum), o, total);
+            }
+        }
+    }
+    sums[slice][quad] = total;
+    barrier();
+    if (slice == 0 && c < p.n) {
+        ACC4 t = sums[0][quad];
+        for (uint s = 1; s < SLICES; s++) {
+            t += sums[s][quad];
+        }
+        uint o = slot * p.n + c;
+        for (uint j = 0; j < 4; j++) {
+            if (c + j < p.n) STORE(p.z, o + j, t[j]);
+        }
+    }
+}

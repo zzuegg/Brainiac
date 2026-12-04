@@ -97,7 +97,12 @@ final class Parallel {
                 throw new IllegalArgumentException("brainiac.cpu.threads must be a number, got " + configured, e);
             }
         }
-        return Math.max(1, Runtime.getRuntime().availableProcessors());
+        int cpus = Runtime.getRuntime().availableProcessors();
+        // On high-thread-count SMT CPUs (> 16 logical threads), busy-spinning every logical thread
+        // leaves no headroom for OS/GPU driver threads and triggers scheduler preemption stalls
+        // (especially on dual-CCD X3D CPUs); half the logical threads (at least 16) saturates
+        // memory bandwidth cleanly without spin-wait contention.
+        return cpus > 16 ? Math.max(16, cpus / 2) : Math.max(1, cpus);
     }
 
     private static final class Split extends RecursiveAction {

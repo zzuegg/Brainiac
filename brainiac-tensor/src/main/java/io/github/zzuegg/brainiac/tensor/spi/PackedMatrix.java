@@ -219,6 +219,63 @@ public final class PackedMatrix implements PackedStorage {
         return new PackedMatrix(f.rows, cols, f.bits, f.group, f.nibbles, data, scales, offsets);
     }
 
+    /**
+     * Stacks matrices of identical shape and layout along axis 0 ({@code [parts.length * rows, cols]}),
+     * such as a MoE layer's experts into one contiguous packed tensor for indexed GPU dispatch.
+     *
+     * @param parts the matrices, at least one, all with the same rows, cols, bits, group, layout, and offsets
+     * @return the stacked matrix
+     */
+    public static PackedMatrix stackRows(PackedMatrix... parts) {
+        PackedMatrix f = parts[0];
+        int count = parts.length;
+        boolean factored = f.factors != null;
+        for (PackedMatrix p : parts) {
+            if (p.rows != f.rows || p.cols != f.cols || p.bits != f.bits || p.group != f.group
+                    || p.nibbles != f.nibbles || p.hasOffsets() != f.hasOffsets()) {
+                throw new IllegalArgumentException("cannot stack " + p + " with " + f);
+            }
+            factored = factored && p.factors != null && p.factors.superGroup() == f.factors.superGroup()
+                    && p.factors.shift() == f.factors.shift()
+                    && (p.factors.scaleCodes() == null) == (f.factors.scaleCodes() == null)
+                    && (p.factors.offsetCodes() == null) == (f.factors.offsetCodes() == null);
+        }
+        int totalRows = Math.multiplyExact(count, f.rows);
+        int eachData = f.data.length;
+        byte[] data = new byte[Math.multiplyExact(count, eachData)];
+        java.util.stream.IntStream.range(0, count).parallel().forEach(i ->
+                System.arraycopy(parts[i].data, 0, data, i * eachData, eachData));
+        if (factored) {
+            Factors x = f.factors;
+            Factors stacked = new Factors(
+                    x.scaleCodes() == null ? null : stackBytes(parts, p -> p.factors.scaleCodes()),
+                    stackFloats(parts, p -> p.factors.superScales()),
+                    x.offsetCodes() == null ? null : stackBytes(parts, p -> p.factors.offsetCodes()),
+                    x.superOffsets() == null ? null : stackFloats(parts, p -> p.factors.superOffsets()),
+                    x.superGroup(), x.shift());
+            return new PackedMatrix(totalRows, f.cols, f.bits, f.group, f.nibbles, data, null, null, stacked);
+        }
+        float[] scales = stackFloats(parts, PackedMatrix::scales);
+        float[] offsets = f.hasOffsets() ? stackFloats(parts, PackedMatrix::offsets) : null;
+        return new PackedMatrix(totalRows, f.cols, f.bits, f.group, f.nibbles, data, scales, offsets);
+    }
+
+    private static byte[] stackBytes(PackedMatrix[] parts, java.util.function.Function<PackedMatrix, byte[]> of) {
+        int each = of.apply(parts[0]).length;
+        byte[] out = new byte[Math.multiplyExact(parts.length, each)];
+        java.util.stream.IntStream.range(0, parts.length).parallel().forEach(i ->
+                System.arraycopy(of.apply(parts[i]), 0, out, i * each, each));
+        return out;
+    }
+
+    private static float[] stackFloats(PackedMatrix[] parts, java.util.function.Function<PackedMatrix, float[]> of) {
+        int each = of.apply(parts[0]).length;
+        float[] out = new float[Math.multiplyExact(parts.length, each)];
+        java.util.stream.IntStream.range(0, parts.length).parallel().forEach(i ->
+                System.arraycopy(of.apply(parts[i]), 0, out, i * each, each));
+        return out;
+    }
+
     /** Joins row-major arrays of {@code rows} rows side by side, one array per part. */
     @SuppressWarnings("unchecked")
     private static <A> A join(PackedMatrix[] parts, int rows, int cols, java.util.function.Function<PackedMatrix, A> of) {

@@ -284,7 +284,7 @@ public final class Qwen35 implements LanguageModel, SelfDrafting, AutoCloseable 
         Proj output = new Proj(weight(gguf, outName, device), rot.forward(outName), c.embd(), c.vocab(), device);
         Block[] blocks = new Block[c.layers()];
         Device.Memory mem = device.memory().orElse(null);
-        long autoBudget = mem != null && mem.budget() > 0 ? (long) (mem.budget() * 0.86) : 0;
+        long autoBudget = mem != null && mem.budget() > 0 ? (long) (mem.budget() * 0.84) : 0;
         long[] layerNonExpEst = fixedGpuExpertLayers < 0 && autoBudget > 0 ? estimateNonExpertSuffix(gguf, c) : null;
         long measuredExpertLayer = 0;
         boolean gpuExpertsFull = false;
@@ -375,9 +375,9 @@ public final class Qwen35 implements LanguageModel, SelfDrafting, AutoCloseable 
         long elems = gguf.shape(name).size();
         return switch (gguf.format(name)) {
             case "Q2_K", "Q3_K", "Q4_0", "Q4_1", "Q4_K", "TQ1_0", "TQ2_0", "Q1_0", "Q2_0", "PQ2_0", "PTQ1_0",
-                 "IQ3_XXS", "IQ2_XXS", "IQ2_XS", "IQ2_S", "IQ1_S", "IQ1_M" ->
-                elems * 5 / 8;
-            case "Q5_0", "Q5_1", "Q5_K", "Q6_K", "Q8_0", "Q8_1", "MXFP4", "IQ4_NL", "IQ4_XS", "IQ3_S" ->
+                 "IQ3_XXS", "IQ3_S", "IQ4_XS", "IQ4_NL", "MXFP4", "IQ2_XXS", "IQ2_XS", "IQ2_S", "IQ1_S", "IQ1_M" ->
+                elems * 9 / 16;
+            case "Q5_0", "Q5_1", "Q5_K", "Q6_K", "Q8_0", "Q8_1" ->
                 elems * 9 / 8;
             case "F16", "BF16" -> elems * 2;
             default -> elems * 4;
@@ -776,6 +776,24 @@ public final class Qwen35 implements LanguageModel, SelfDrafting, AutoCloseable 
                 return sharedOut == null ? routed : dead(dead, routed.add(sharedOut));
             }
             return cachedExpertsOnDevice(exp, h, w, n, c, cache, dead);
+        }
+        if (exp.stackedGateUp() != null) {
+            // Zero-sync stacked GPU MoE: route + gate/up + SwiGLU + down + weighted combine all stay on GPU
+            int e = c.experts();
+            int k = c.expertsUsed();
+            Tensor logits = exp.router().apply(h, dead);
+            Tensor routed = dead(dead, Qwen35Kernels.moeRoute(logits, n, e, k, c.expertScale()));
+            Tensor sharedOut = sharedOnDevice(exp, h, w, d, c, dead);
+            Proj sgu = exp.stackedGateUp();
+            Proj sdn = exp.stackedDown();
+            Tensor hIn = sgu.rotation() == null ? h : dead(dead, sgu.rotation().forward(h, d));
+            Tensor gu = dead(dead, hIn.matmulPackedIndexed(sgu.w(), routed, n * k, sgu.in()));
+            int ff = sdn.in();
+            Tensor act = Hadamard.shared(ff, sdn)
+                    ? dead(dead, sdn.rotation().fusedSwiGlu(gu, ff))
+                    : dead(dead, Qwen35Kernels.swiglu(gu, ff));
+            Tensor ye = dead(dead, act.matmulPackedIndexed(sdn.w(), routed, n * k, ff));
+            return dead(dead, Qwen35Kernels.moeCombine(ye, routed, sharedOut, n, k, d));
         }
         // GPU-resident routed experts: compute router logits first (1 small sync), then queue
         // shared expert + only the active experts on GPU
@@ -2042,6 +2060,10 @@ public final class Qwen35 implements LanguageModel, SelfDrafting, AutoCloseable 
          * ({@code -Dbrainiac.llm.join=false}: never). The parts are given back to the device.
          */
         static Proj join(Proj... ps) {
+            return join(false, ps);
+        }
+
+        static Proj join(boolean later, Proj... ps) {
             Device device = ps[0].device();
             boolean plain = Arrays.stream(ps).allMatch(p -> p.rotation() == null);
             if (!JOIN || device.kind() == Device.Kind.CPU || !(plain || Hadamard.shared(ps[0].in(), ps))) {
@@ -2056,7 +2078,7 @@ public final class Qwen35 implements LanguageModel, SelfDrafting, AutoCloseable 
                 ws[i] = ps[i].w();
                 out += ps[i].out();
             }
-            Tensor joined = Tensor.concatPacked(ws);
+            Tensor joined = Tensor.concatPacked(later, ws);
             if (joined == null) {
                 return null;
             }
@@ -2205,9 +2227,12 @@ public final class Qwen35 implements LanguageModel, SelfDrafting, AutoCloseable 
      * to one (and scaled by {@code expert_weights_scale} when set); a shared expert, gated per
      * token by {@code sigmoid(x . gate_inp_shexp)}, adds to every token.
      */
-    private record Experts(Proj router, Proj[] gate, Proj[] up, Proj[] gateUp, Proj[] down, Dense shared,
-            Proj sharedGateUp, float[] sharedGate, Hadamard sharedRotation, Device expertDevice, String prefix,
-            Rotations rot) implements Ffn {
+    private record Experts(Proj router, Proj[] gate, Proj[] up, Proj[] gateUp, Proj[] down, Proj stackedGateUp,
+            Proj stackedDown, Dense shared, Proj sharedGateUp, float[] sharedGate, Hadamard sharedRotation,
+            Device expertDevice, String prefix, Rotations rot) implements Ffn {
+
+        /** Whether GPU-resident experts are stacked into one packed tensor per layer for zero-sync dispatch. */
+        private static final boolean STACK_EXPERTS = !"false".equals(System.getProperty("brainiac.llm.stackExperts"));
 
         static Experts load(Gguf g, Config c, String p, Device device, Device expertDevice, Rotations rot) {
             int e = c.experts();
@@ -2216,108 +2241,183 @@ public final class Qwen35 implements LanguageModel, SelfDrafting, AutoCloseable 
             Proj[] gate = null;
             Proj[] up = null;
             Proj[] gateUp = null;
-            if (joined) {
-                gateUp = new Proj[e];
-            } else if (gpuExp && JOIN) {
-                // try joining separate gate + up experts into one GPU matmul + fused SwiGLU
-                Proj g0 = Proj.toJoin(g, g.slice(p + "ffn_gate_exps.weight", 0), expertDevice, rot);
-                Proj u0 = Proj.toJoin(g, g.slice(p + "ffn_up_exps.weight", 0), expertDevice, rot);
-                Proj gu0 = Proj.join(g0, u0);
-                if (gu0 != null) {
+            Proj[] down = null;
+            Proj stackedGateUp = null;
+            Proj stackedDown = null;
+            // Try stacking all GPU experts of this layer into two contiguous packed tensors (gateUp + down)
+            // when the device supports zero-sync indexed packed matmul (e.g. Vulkan).
+            boolean tryStack = STACK_EXPERTS && gpuExp && JOIN && e > 1 && e <= 1024 && c.expertsUsed() <= 32
+                    && (joined ? g.packable(g.slice(p + "ffn_gate_up_exps.weight", 0))
+                            : g.packable(g.slice(p + "ffn_gate_exps.weight", 0))
+                                    && g.packable(g.slice(p + "ffn_up_exps.weight", 0)))
+                    && g.packable(g.slice(p + "ffn_down_exps.weight", 0));
+            if (tryStack) {
+                Proj gu0 = joined ? Proj.toJoin(g, g.slice(p + "ffn_gate_up_exps.weight", 0), expertDevice, rot)
+                        : Proj.join(true, Proj.toJoin(g, g.slice(p + "ffn_gate_exps.weight", 0), expertDevice, rot),
+                                Proj.toJoin(g, g.slice(p + "ffn_up_exps.weight", 0), expertDevice, rot));
+                if (gu0 != null && gu0.w().hasMatmulPackedIndexed()
+                        && (long) e * gu0.in() * gu0.out() <= (1L << 30)) {
+                    Tensor[] guParts = new Tensor[e];
+                    guParts[0] = gu0.w();
+                    List<java.util.concurrent.CompletableFuture<Void>> guTasks = new ArrayList<>(e - 1);
+                    for (int x = 1; x < e; x++) {
+                        int idx = x;
+                        guTasks.add(java.util.concurrent.CompletableFuture.runAsync(() -> {
+                            Proj gux = joined
+                                    ? Proj.toJoin(g, g.slice(p + "ffn_gate_up_exps.weight", idx), expertDevice, rot)
+                                    : Proj.join(true,
+                                            Proj.toJoin(g, g.slice(p + "ffn_gate_exps.weight", idx), expertDevice, rot),
+                                            Proj.toJoin(g, g.slice(p + "ffn_up_exps.weight", idx), expertDevice, rot));
+                            guParts[idx] = gux.w();
+                        }, EXPERT_COPIER));
+                    }
+                    for (java.util.concurrent.CompletableFuture<Void> f : guTasks) {
+                        f.join();
+                    }
+                    Tensor sg = Tensor.stackPacked(guParts);
+                    for (Tensor t : guParts) {
+                        t.release();
+                    }
+                    if (sg != null) {
+                        java.util.concurrent.CompletableFuture<Void> sgUpload = java.util.concurrent.CompletableFuture
+                                .runAsync(() -> Tensor.prefetchNow(List.of(sg)), EXPERT_COPIER);
+                        stackedGateUp = new Proj(sg, gu0.rotation(), gu0.in(), gu0.out(), expertDevice);
+                        Proj dn0 = Proj.toJoin(g, g.slice(p + "ffn_down_exps.weight", 0), expertDevice, rot);
+                        Tensor[] dnParts = new Tensor[e];
+                        dnParts[0] = dn0.w();
+                        List<java.util.concurrent.CompletableFuture<Void>> dnTasks = new ArrayList<>(e - 1);
+                        for (int x = 1; x < e; x++) {
+                            int idx = x;
+                            dnTasks.add(java.util.concurrent.CompletableFuture.runAsync(() -> {
+                                dnParts[idx] = Proj.toJoin(g, g.slice(p + "ffn_down_exps.weight", idx),
+                                        expertDevice, rot).w();
+                            }, EXPERT_COPIER));
+                        }
+                        for (java.util.concurrent.CompletableFuture<Void> f : dnTasks) {
+                            f.join();
+                        }
+                        sgUpload.join();
+                        Tensor sd = Tensor.stackPacked(dnParts);
+                        for (Tensor t : dnParts) {
+                            t.release();
+                        }
+                        if (sd != null) {
+                            Tensor.prefetchNow(List.of(sd));
+                            stackedDown = new Proj(sd, dn0.rotation(), dn0.in(), dn0.out(), expertDevice);
+                        } else {
+                            sg.release();
+                            stackedGateUp = null;
+                        }
+                    }
+                } else if (gu0 != null) {
+                    gu0.w().release();
+                }
+            }
+            if (stackedGateUp == null) {
+                if (joined) {
                     gateUp = new Proj[e];
-                    gateUp[0] = gu0;
-                    if (gu0.w().isPacked()) {
-                        Tensor.prefetchNow(List.of(gu0.w()));
+                } else if (gpuExp && JOIN) {
+                    // try joining separate gate + up experts into one GPU matmul + fused SwiGLU
+                    Proj g0 = Proj.toJoin(g, g.slice(p + "ffn_gate_exps.weight", 0), expertDevice, rot);
+                    Proj u0 = Proj.toJoin(g, g.slice(p + "ffn_up_exps.weight", 0), expertDevice, rot);
+                    Proj gu0 = Proj.join(g0, u0);
+                    if (gu0 != null) {
+                        gateUp = new Proj[e];
+                        gateUp[0] = gu0;
+                        if (gu0.w().isPacked()) {
+                            Tensor.prefetchNow(List.of(gu0.w()));
+                        }
+                    } else {
+                        gate = new Proj[e];
+                        up = new Proj[e];
+                        gate[0] = g0;
+                        up[0] = u0;
+                        if (g0.w().isPacked()) {
+                            Tensor.prefetchNow(List.of(g0.w()));
+                        }
+                        if (u0.w().isPacked()) {
+                            Tensor.prefetchNow(List.of(u0.w()));
+                        }
                     }
                 } else {
                     gate = new Proj[e];
                     up = new Proj[e];
-                    gate[0] = g0;
-                    up[0] = u0;
-                    if (g0.w().isPacked()) {
-                        Tensor.prefetchNow(List.of(g0.w()));
-                    }
-                    if (u0.w().isPacked()) {
-                        Tensor.prefetchNow(List.of(u0.w()));
-                    }
                 }
-            } else {
-                gate = new Proj[e];
-                up = new Proj[e];
-            }
-            Proj[] down = new Proj[e];
-            if (gpuExp && e > 1) {
-                Proj[] fGate = gate;
-                Proj[] fUp = up;
-                Proj[] fGateUp = gateUp;
-                List<java.util.concurrent.CompletableFuture<Void>> tasks = new ArrayList<>(e);
-                for (int x = 0; x < e; x++) {
-                    int idx = x;
-                    tasks.add(java.util.concurrent.CompletableFuture.runAsync(() -> {
-                        if (joined) {
-                            fGateUp[idx] = Proj.of(g, g.slice(p + "ffn_gate_up_exps.weight", idx), expertDevice, rot);
-                            if (fGateUp[idx].w().isPacked()) {
-                                Tensor.prefetchNow(List.of(fGateUp[idx].w()));
-                            }
-                        } else if (fGateUp != null) {
-                            if (idx > 0) {
-                                Proj gx = Proj.toJoin(g, g.slice(p + "ffn_gate_exps.weight", idx), expertDevice, rot);
-                                Proj ux = Proj.toJoin(g, g.slice(p + "ffn_up_exps.weight", idx), expertDevice, rot);
-                                fGateUp[idx] = Proj.join(gx, ux);
+                down = new Proj[e];
+                if (gpuExp && e > 1) {
+                    Proj[] fGate = gate;
+                    Proj[] fUp = up;
+                    Proj[] fGateUp = gateUp;
+                    Proj[] fDown = down;
+                    List<java.util.concurrent.CompletableFuture<Void>> tasks = new ArrayList<>(e);
+                    for (int x = 0; x < e; x++) {
+                        int idx = x;
+                        tasks.add(java.util.concurrent.CompletableFuture.runAsync(() -> {
+                            if (joined) {
+                                fGateUp[idx] = Proj.of(g, g.slice(p + "ffn_gate_up_exps.weight", idx), expertDevice, rot);
                                 if (fGateUp[idx].w().isPacked()) {
                                     Tensor.prefetchNow(List.of(fGateUp[idx].w()));
                                 }
+                            } else if (fGateUp != null) {
+                                if (idx > 0) {
+                                    Proj gx = Proj.toJoin(g, g.slice(p + "ffn_gate_exps.weight", idx), expertDevice, rot);
+                                    Proj ux = Proj.toJoin(g, g.slice(p + "ffn_up_exps.weight", idx), expertDevice, rot);
+                                    fGateUp[idx] = Proj.join(gx, ux);
+                                    if (fGateUp[idx].w().isPacked()) {
+                                        Tensor.prefetchNow(List.of(fGateUp[idx].w()));
+                                    }
+                                }
+                            } else if (!(JOIN && idx == 0)) {
+                                fGate[idx] = Proj.of(g, g.slice(p + "ffn_gate_exps.weight", idx), expertDevice, rot);
+                                fUp[idx] = Proj.of(g, g.slice(p + "ffn_up_exps.weight", idx), expertDevice, rot);
+                                if (fGate[idx].w().isPacked()) {
+                                    Tensor.prefetchNow(List.of(fGate[idx].w()));
+                                }
+                                if (fUp[idx].w().isPacked()) {
+                                    Tensor.prefetchNow(List.of(fUp[idx].w()));
+                                }
                             }
-                        } else if (!(JOIN && idx == 0)) {
-                            fGate[idx] = Proj.of(g, g.slice(p + "ffn_gate_exps.weight", idx), expertDevice, rot);
-                            fUp[idx] = Proj.of(g, g.slice(p + "ffn_up_exps.weight", idx), expertDevice, rot);
-                            if (fGate[idx].w().isPacked()) {
-                                Tensor.prefetchNow(List.of(fGate[idx].w()));
+                            fDown[idx] = Proj.of(g, g.slice(p + "ffn_down_exps.weight", idx), expertDevice, rot);
+                            if (fDown[idx].w().isPacked()) {
+                                Tensor.prefetchNow(List.of(fDown[idx].w()));
                             }
-                            if (fUp[idx].w().isPacked()) {
-                                Tensor.prefetchNow(List.of(fUp[idx].w()));
-                            }
-                        }
-                        down[idx] = Proj.of(g, g.slice(p + "ffn_down_exps.weight", idx), expertDevice, rot);
-                        if (down[idx].w().isPacked()) {
-                            Tensor.prefetchNow(List.of(down[idx].w()));
-                        }
-                    }, EXPERT_COPIER));
-                }
-                for (java.util.concurrent.CompletableFuture<Void> f : tasks) {
-                    f.join();
-                }
-            } else {
-                for (int x = 0; x < e; x++) {
-                    if (joined) {
-                        gateUp[x] = Proj.of(g, g.slice(p + "ffn_gate_up_exps.weight", x), expertDevice, rot);
-                        if (gpuExp && gateUp[x].w().isPacked()) {
-                            Tensor.prefetchNow(List.of(gateUp[x].w()));
-                        }
-                    } else if (gateUp != null) {
-                        if (x > 0) {
-                            Proj gx = Proj.toJoin(g, g.slice(p + "ffn_gate_exps.weight", x), expertDevice, rot);
-                            Proj ux = Proj.toJoin(g, g.slice(p + "ffn_up_exps.weight", x), expertDevice, rot);
-                            gateUp[x] = Proj.join(gx, ux);
-                            if (gateUp[x].w().isPacked()) {
+                        }, EXPERT_COPIER));
+                    }
+                    for (java.util.concurrent.CompletableFuture<Void> f : tasks) {
+                        f.join();
+                    }
+                } else {
+                    for (int x = 0; x < e; x++) {
+                        if (joined) {
+                            gateUp[x] = Proj.of(g, g.slice(p + "ffn_gate_up_exps.weight", x), expertDevice, rot);
+                            if (gpuExp && gateUp[x].w().isPacked()) {
                                 Tensor.prefetchNow(List.of(gateUp[x].w()));
                             }
-                        }
-                    } else if (!(gpuExp && JOIN && x == 0)) {
-                        gate[x] = Proj.of(g, g.slice(p + "ffn_gate_exps.weight", x), expertDevice, rot);
-                        up[x] = Proj.of(g, g.slice(p + "ffn_up_exps.weight", x), expertDevice, rot);
-                        if (gpuExp) {
-                            if (gate[x].w().isPacked()) {
-                                Tensor.prefetchNow(List.of(gate[x].w()));
+                        } else if (gateUp != null) {
+                            if (x > 0) {
+                                Proj gx = Proj.toJoin(g, g.slice(p + "ffn_gate_exps.weight", x), expertDevice, rot);
+                                Proj ux = Proj.toJoin(g, g.slice(p + "ffn_up_exps.weight", x), expertDevice, rot);
+                                gateUp[x] = Proj.join(gx, ux);
+                                if (gateUp[x].w().isPacked()) {
+                                    Tensor.prefetchNow(List.of(gateUp[x].w()));
+                                }
                             }
-                            if (up[x].w().isPacked()) {
-                                Tensor.prefetchNow(List.of(up[x].w()));
+                        } else if (!(gpuExp && JOIN && x == 0)) {
+                            gate[x] = Proj.of(g, g.slice(p + "ffn_gate_exps.weight", x), expertDevice, rot);
+                            up[x] = Proj.of(g, g.slice(p + "ffn_up_exps.weight", x), expertDevice, rot);
+                            if (gpuExp) {
+                                if (gate[x].w().isPacked()) {
+                                    Tensor.prefetchNow(List.of(gate[x].w()));
+                                }
+                                if (up[x].w().isPacked()) {
+                                    Tensor.prefetchNow(List.of(up[x].w()));
+                                }
                             }
                         }
-                    }
-                    down[x] = Proj.of(g, g.slice(p + "ffn_down_exps.weight", x), expertDevice, rot);
-                    if (gpuExp && down[x].w().isPacked()) {
-                        Tensor.prefetchNow(List.of(down[x].w()));
+                        down[x] = Proj.of(g, g.slice(p + "ffn_down_exps.weight", x), expertDevice, rot);
+                        if (gpuExp && down[x].w().isPacked()) {
+                            Tensor.prefetchNow(List.of(down[x].w()));
+                        }
                     }
                 }
             }
@@ -2340,8 +2440,8 @@ public final class Qwen35 implements LanguageModel, SelfDrafting, AutoCloseable 
                 sharedRotation = rot.forward(p + "ffn_gate_inp_shexp.weight");
             }
             // router lives on expertDevice so CPU-expert layers route locally with one GPU sync
-            return new Experts(Proj.of(g, p + "ffn_gate_inp.weight", expertDevice, rot), gate, up, gateUp, down, shared,
-                    sharedGateUp, sharedGate, sharedRotation, expertDevice, p, rot);
+            return new Experts(Proj.of(g, p + "ffn_gate_inp.weight", expertDevice, rot), gate, up, gateUp, down,
+                    stackedGateUp, stackedDown, shared, sharedGateUp, sharedGate, sharedRotation, expertDevice, p, rot);
         }
 
         float[] applyRouted(float[] h, int n, Config c) {
