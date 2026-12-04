@@ -68,8 +68,16 @@ final class Parallel {
             body.run(0, n);
             return;
         }
+        // When already called from a saturated outer ForkJoinPool (e.g. parallel MoE experts),
+        // avoid nested oversubscription across TEAM + POOL (which would spawn 3x threads).
+        ForkJoinPool callerPool = ForkJoinTask.getPool();
+        if (callerPool != null && callerPool != POOL
+                && callerPool.getActiveThreadCount() >= Math.max(2, THREADS / 2)) {
+            body.run(0, n);
+            return;
+        }
         int grain = Math.ceilDiv(n, tasks);
-        if (TEAM != null && TEAM.run(body, n, grain)) {
+        if (callerPool == null && TEAM != null && TEAM.run(body, n, grain)) {
             return;
         }
         Split task = new Split(body, 0, n, grain);

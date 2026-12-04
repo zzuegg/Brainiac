@@ -1303,17 +1303,31 @@ public final class Functional {
         List<Integer> used = List.copyOf(slots.keySet());
         float[][] outs = new float[used.size()][];
         int[] width = new int[1];
-        java.util.stream.IntStream.range(0, used.size()).parallel().forEach(i -> {
-            List<Integer> mine = slots.get(used.get(i));
-            float[] rows = new float[mine.size()];
-            for (int r = 0; r < rows.length; r++) {
-                rows[r] = mine.get(r) / k;
+        if (used.size() <= 4) {
+            for (int i = 0; i < used.size(); i++) {
+                List<Integer> mine = slots.get(used.get(i));
+                float[] rows = new float[mine.size()];
+                for (int r = 0; r < rows.length; r++) {
+                    rows[r] = mine.get(r) / k;
+                }
+                Tensor xe = x.gather(0, Tensor.of(Shape.of(rows.length), rows, device));
+                Tensor y = experts.apply(used.get(i)).apply(xe);
+                outs[i] = y.to(DType.FLOAT32).toArray();
+                width[0] = y.shape().dim(1);
             }
-            Tensor xe = n == 1 ? x : x.gather(0, Tensor.of(Shape.of(rows.length), rows, device));
-            Tensor y = experts.apply(used.get(i)).apply(xe);
-            outs[i] = y.to(DType.FLOAT32).toArray();
-            width[0] = y.shape().dim(1);
-        });
+        } else {
+            java.util.stream.IntStream.range(0, used.size()).parallel().forEach(i -> {
+                List<Integer> mine = slots.get(used.get(i));
+                float[] rows = new float[mine.size()];
+                for (int r = 0; r < rows.length; r++) {
+                    rows[r] = mine.get(r) / k;
+                }
+                Tensor xe = x.gather(0, Tensor.of(Shape.of(rows.length), rows, device));
+                Tensor y = experts.apply(used.get(i)).apply(xe);
+                outs[i] = y.to(DType.FLOAT32).toArray();
+                width[0] = y.shape().dim(1);
+            });
+        }
         int out = width[0];
         float[] sum = new float[n * out];
         for (int i = 0; i < used.size(); i++) {

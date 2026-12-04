@@ -1195,15 +1195,119 @@ public final class Generator {
         int proposed = 0;
         int accepted = 0;
         int targetSteps = 0;
-        if (options.maxNewTokens() > 0) {
+        if (options.maxNewTokens() > 0 && sampling.temperature() == 0) {
+            // Greedy fast path: read back only argmax token IDs from GPU instead of full vocab float arrays
+            Tensor t0 = model.next(target, new int[][] {prompt}, null);
+            Tensor a0 = t0.argmax(-1);
+            int firstBest = (int) a0.toArray()[0];
+            a0.release();
+            t0.release();
+            Tensor d0 = draft.next(small, new int[][] {prompt}, null);
+            Tensor da0 = d0.argmax(-1);
+            int qBest = (int) da0.toArray()[0];
+            da0.release();
+            d0.release();
+            targetSteps++;
+            int pending = -1;
+            boolean done = false;
+            int[] guess = new int[lookahead];
+            // recurrent draft models (e.g. Qwen35 delta-net) cannot truncate across 1-token steps;
+            // keep a fast on-device fork before drafting when needed
+            boolean forkDraft = draft instanceof Qwen35 && lookahead > 1;
+            while (!done) {
+                int base = target.length();
+                LanguageModel.State draftSaved = forkDraft ? small.fork() : null;
+                for (int i = 0; i < lookahead; i++) {
+                    guess[i] = qBest;
+                    if (i + 1 < lookahead) {
+                        Tensor dt = draft.next(small, new int[][] {{guess[i]}}, null);
+                        Tensor da = dt.argmax(-1);
+                        qBest = (int) da.toArray()[0];
+                        da.release();
+                        dt.release();
+                    }
+                }
+                int skip = pending < 0 ? 0 : 1;
+                int[] read = new int[skip + lookahead];
+                if (skip == 1) {
+                    read[0] = pending;
+                }
+                System.arraycopy(guess, 0, read, skip, lookahead);
+                Tensor allT = model.nextAll(target, new int[][] {read});
+                Tensor bestT = allT.argmax(-1);
+                float[] best = bestT.toArray();
+                bestT.release();
+                allT.release();
+                targetSteps++;
+                int keep = 0;
+                int extra = -1;
+                for (int i = 0; i < lookahead; i++) {
+                    int at = skip + i - 1;
+                    int expected = at < 0 ? firstBest : (int) best[at];
+                    if (guess[i] == expected) {
+                        keep++;
+                    } else {
+                        extra = expected;
+                        break;
+                    }
+                }
+                proposed += lookahead;
+                accepted += keep;
+                if (extra < 0) {
+                    extra = (int) best[skip + lookahead - 1];
+                }
+                for (int i = 0; i < keep && !done; i++) {
+                    done = row.add(guess[i], stops);
+                }
+                if (!done) {
+                    done = row.add(extra, stops);
+                }
+                if (done) {
+                    if (draftSaved != null) {
+                        draftSaved.close();
+                    }
+                    break;
+                }
+                target = target.truncate(base + skip + keep);
+                pending = extra;
+                int draftBase = base + skip;
+                int drafted = Math.min(keep, lookahead - 1);
+                int[] missing;
+                if (draftSaved != null && keep < lookahead - 1) {
+                    small.close();
+                    small = draftSaved;
+                    missing = new int[keep + 1];
+                    System.arraycopy(guess, 0, missing, 0, keep);
+                    missing[keep] = extra;
+                } else {
+                    if (draftSaved != null) {
+                        draftSaved.close();
+                    } else {
+                        small = small.truncate(draftBase + drafted);
+                    }
+                    missing = new int[keep - drafted + 1];
+                    for (int i = drafted; i < keep; i++) {
+                        missing[i - drafted] = guess[i];
+                    }
+                    missing[missing.length - 1] = extra;
+                }
+                Tensor dt = draft.next(small, new int[][] {missing}, null);
+                Tensor da = dt.argmax(-1);
+                qBest = (int) da.toArray()[0];
+                da.release();
+                dt.release();
+            }
+        } else if (options.maxNewTokens() > 0) {
             float[] p = model.next(target, new int[][] {prompt}, null).toArray();
             float[] q = draft.next(small, new int[][] {prompt}, null).toArray();
             targetSteps++;
             int vocab = model.vocabSize();
             int pending = -1;   // the model's last token, which the model has not read yet
             boolean done = false;
+            boolean forkDraft = draft instanceof Qwen35 && lookahead > 1;
             while (!done) {
                 int base = target.length();
+                LanguageModel.State draftSaved = forkDraft ? small.fork() : null;
                 // the draft's guesses, and the distributions it drew them from
                 int[] guess = new int[lookahead];
                 double[][] qs = new double[lookahead][];
@@ -1258,6 +1362,9 @@ public final class Generator {
                     done = row.add(extra, stops);
                 }
                 if (done) {
+                    if (draftSaved != null) {
+                        draftSaved.close();
+                    }
                     break;
                 }
                 // the model keeps its pending token and the accepted guesses; the new token
@@ -1267,12 +1374,25 @@ public final class Generator {
                 // the draft keeps the accepted guesses, then reads the new token
                 int draftBase = base + skip;
                 int drafted = Math.min(keep, lookahead - 1);   // the draft never read its last guess
-                small = small.truncate(draftBase + drafted);
-                int[] missing = new int[keep - drafted + 1];
-                for (int i = drafted; i < keep; i++) {
-                    missing[i - drafted] = guess[i];
+                int[] missing;
+                if (draftSaved != null && keep < lookahead - 1) {
+                    small.close();
+                    small = draftSaved;
+                    missing = new int[keep + 1];
+                    System.arraycopy(guess, 0, missing, 0, keep);
+                    missing[keep] = extra;
+                } else {
+                    if (draftSaved != null) {
+                        draftSaved.close();
+                    } else {
+                        small = small.truncate(draftBase + drafted);
+                    }
+                    missing = new int[keep - drafted + 1];
+                    for (int i = drafted; i < keep; i++) {
+                        missing[i - drafted] = guess[i];
+                    }
+                    missing[missing.length - 1] = extra;
                 }
-                missing[missing.length - 1] = extra;
                 q = draft.next(small, new int[][] {missing}, null).toArray();
             }
         }
@@ -1298,7 +1418,11 @@ public final class Generator {
         int accepted = 0;
         int targetSteps = 0;
         if (options.maxNewTokens() > 0 && sampling.temperature() == 0) {
-            int firstBest = (int) model.next(target, new int[][] {prompt}, null).argmax(-1).toArray()[0];
+            Tensor t0 = model.next(target, new int[][] {prompt}, null);
+            Tensor a0 = t0.argmax(-1);
+            int firstBest = (int) a0.toArray()[0];
+            a0.release();
+            t0.release();
             int g = lookup.draftNext(small, prompt);
             targetSteps++;
             int pending = -1;
@@ -1306,23 +1430,49 @@ public final class Generator {
             int[] guess = new int[lookahead];
             while (!done) {
                 int base = target.length();
-                for (int i = 0; i < lookahead; i++) {
-                    guess[i] = g >= 0 ? g : 0;
-                    if (i + 1 < lookahead) {
-                        g = lookup.draftNext(small, guess[i]);
+                // only draft while an n-gram matches: guessing 0 on misses wastes MoE experts & NVMe I/O
+                int drafted = 0;
+                while (drafted < lookahead && g >= 0) {
+                    guess[drafted++] = g;
+                    if (drafted < lookahead) {
+                        g = lookup.draftNext(small, guess[drafted - 1]);
                     }
                 }
+                if (drafted == 0) {
+                    int extra;
+                    if (pending < 0) {
+                        extra = firstBest;
+                    } else {
+                        Tensor nt = model.next(target, new int[][] {{pending}}, null);
+                        Tensor na = nt.argmax(-1);
+                        extra = (int) na.toArray()[0];
+                        na.release();
+                        nt.release();
+                        targetSteps++;
+                    }
+                    done = row.add(extra, stops);
+                    if (done) {
+                        break;
+                    }
+                    pending = extra;
+                    g = lookup.draftNext(small, extra);
+                    continue;
+                }
                 int skip = pending < 0 ? 0 : 1;
-                int[] read = new int[skip + lookahead];
+                int[] read = new int[skip + drafted];
                 if (skip == 1) {
                     read[0] = pending;
                 }
-                System.arraycopy(guess, 0, read, skip, lookahead);
-                float[] best = model.nextAll(target, new int[][] {read}).argmax(-1).toArray();
+                System.arraycopy(guess, 0, read, skip, drafted);
+                Tensor allT = model.nextAll(target, new int[][] {read});
+                Tensor bestT = allT.argmax(-1);
+                float[] best = bestT.toArray();
+                bestT.release();
+                allT.release();
                 targetSteps++;
                 int keep = 0;
                 int extra = -1;
-                for (int i = 0; i < lookahead; i++) {
+                for (int i = 0; i < drafted; i++) {
                     int at = skip + i - 1;
                     int expected = at < 0 ? firstBest : (int) best[at];
                     if (guess[i] == expected) {
@@ -1332,10 +1482,10 @@ public final class Generator {
                         break;
                     }
                 }
-                proposed += lookahead;
+                proposed += drafted;
                 accepted += keep;
                 if (extra < 0) {
-                    extra = (int) best[skip + lookahead - 1];
+                    extra = (int) best[skip + drafted - 1];
                 }
                 for (int i = 0; i < keep && !done; i++) {
                     done = row.add(guess[i], stops);
@@ -1349,11 +1499,11 @@ public final class Generator {
                 target = target.truncate(base + skip + keep);
                 pending = extra;
                 int draftBase = base + skip;
-                int drafted = Math.min(keep, lookahead - 1);
-                small = small.truncate(draftBase + drafted);
-                int[] missing = new int[keep - drafted + 1];
-                for (int i = drafted; i < keep; i++) {
-                    missing[i - drafted] = guess[i];
+                int pushed = Math.min(keep, drafted - 1);
+                small = small.truncate(draftBase + pushed);
+                int[] missing = new int[keep - pushed + 1];
+                for (int i = pushed; i < keep; i++) {
+                    missing[i - pushed] = guess[i];
                 }
                 missing[missing.length - 1] = extra;
                 g = lookup.draftNext(small, missing);
