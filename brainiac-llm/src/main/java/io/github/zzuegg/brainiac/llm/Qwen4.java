@@ -1,0 +1,1282 @@
+package io.github.zzuegg.brainiac.llm;
+
+import io.github.zzuegg.brainiac.io.Gguf;
+import io.github.zzuegg.brainiac.tensor.DType;
+import io.github.zzuegg.brainiac.tensor.Device;
+import io.github.zzuegg.brainiac.tensor.Shape;
+import io.github.zzuegg.brainiac.tensor.Tensor;
+import io.github.zzuegg.brainiac.tensor.spi.GgmlBlocks;
+
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
+import java.util.Map;
+import java.util.stream.IntStream;
+
+/**
+ * Qwen4 mixtures of experts (llama.cpp's {@code qwen4exp} architecture, such as Qwen4-35B-A3B)
+ * from a GGUF file, for inference. Like Qwen3.5, three of every four blocks are gated delta nets
+ * (linear attention with a recurrent state) and the fourth is full attention with a sigmoid
+ * output gate; every block's feed-forward network is a mixture of experts with a gated shared
+ * expert. Qwen4 adds:
+ *
+ * <ul>
+ *   <li>hyper-connections: the residual is several parallel streams; before each token mixer and
+ *       each feed-forward network a low-rank mixer normalizes them, gates them and averages them
+ *       into the block's input, and the block's output is added back to every stream with a
+ *       weight of its own. The last mixer replaces the output norm;</li>
+ *   <li>per-layer n-gram embeddings: in one early block, rows of a large hashed table chosen by
+ *       the last two and three tokens are gated into the streams, with a short dilated causal
+ *       convolution after them;</li>
+ *   <li>a sigmoid rather than SiLU gate on the delta nets' output.</li>
+ * </ul>
+ *
+ * <p>The attention blocks attend to every earlier position. The reference attends only to the
+ * 2048 or so its indexer picks, so the two agree exactly up to that many positions and differ
+ * slightly beyond. The multi-token-prediction block some files carry is not used.
+ *
+ * <p>The products run on {@code device}: on the CPU the weights are read in place from the
+ * file in its formats (see {@link Gguf#blocks}), so the model takes about its file size in
+ * memory. Everything between them is computed on the host in float32, one sequence at a time,
+ * as llama.cpp's graph for this architecture computes it.
+ */
+public final class Qwen4 implements LanguageModel, AutoCloseable {
+
+    /** The GGUF {@code general.architecture} of these models. */
+    public static final String ARCHITECTURE = "qwen4exp";
+
+    /**
+     * Prompt tokens per product, {@code -Dbrainiac.llm.chunk}: each weight is decoded once per
+     * chunk. Also the most tokens per pass that keeps the logits of every token ({@link #nextAll}).
+     */
+    private static final int CHUNK = Integer.getInteger("brainiac.llm.chunk", 512);
+
+    /**
+     * The hyperparameters, from the file's {@code qwen4exp.*} keys.
+     *
+     * @param layers the blocks (without a multi-token-prediction block)
+     * @param embd the width of a residual stream
+     * @param heads the attention heads
+     * @param kvHeads the key and value heads
+     * @param headDim the width of an attention head
+     * @param ropeDim the rotated values at the front of a head
+     * @param ropeBase the rotary base
+     * @param eps the norms' epsilon
+     * @param convKernel the delta nets' convolution width
+     * @param keyHeads the delta nets' key heads
+     * @param keyDim the width of a delta net key head
+     * @param valueHeads the delta nets' value heads
+     * @param valueDim the width of a delta net value head
+     * @param recurrent which blocks are delta nets
+     * @param vocab the vocabulary size
+     * @param experts the experts per block
+     * @param expertsUsed the experts each token uses
+     * @param expertScale a scale of the experts' weights, or 0 for none
+     * @param streams the hyper-connection streams
+     * @param rank the width of the hyper-connection mixers' low-rank step
+     * @param pleLayer the block with the n-gram embeddings, or -1
+     * @param pleNgram the longest n-gram hashed
+     * @param plePerGram the table rows per n-gram length
+     * @param pleKernel the n-gram embeddings' convolution width
+     * @param pleEos the token that ends an n-gram window
+     * @param pleHeadDim the width of a table row
+     * @param pleMultipliers the hash multipliers per position in the window
+     * @param pleOffsets the first table row of each hashed head
+     * @param pleRows the table rows of each hashed head
+     */
+    public record Config(int layers, int embd, int heads, int kvHeads, int headDim, int ropeDim, double ropeBase,
+            float eps, int convKernel, int keyHeads, int keyDim, int valueHeads, int valueDim, boolean[] recurrent,
+            int vocab, int experts, int expertsUsed, float expertScale, int streams, int rank, int pleLayer,
+            int pleNgram, int plePerGram, int pleKernel, int pleEos, int pleHeadDim, long[] pleMultipliers,
+            long[] pleOffsets, long[] pleRows) {
+
+        /** @return the width of the convolved query, key and value of a delta-net block */
+        public int convDim() {
+            return 2 * keyHeads * keyDim + valueHeads * valueDim;
+        }
+
+        /** @return the width of all residual streams together */
+        public int wide() {
+            return streams * embd;
+        }
+
+        /** @return the hashed heads of the n-gram embeddings, 0 without them */
+        public int pleHeads() {
+            return pleLayer < 0 ? 0 : (pleNgram - 1) * plePerGram;
+        }
+
+        /** @return the positions of n-gram convolution history */
+        int pleHistory() {
+            return (pleKernel - 1) * pleNgram;
+        }
+    }
+
+    private final Gguf gguf;
+    private final Config config;
+    private final GgmlBlocks embed;
+    private final GgmlBlocks pleTable;
+    private final Proj output;
+    private final Mixer head;
+    private final Block[] blocks;
+    private final Ple ple;
+
+    private Qwen4(Gguf gguf, Config config, GgmlBlocks embed, GgmlBlocks pleTable, Proj output, Mixer head,
+            Block[] blocks, Ple ple) {
+        this.gguf = gguf;
+        this.config = config;
+        this.embed = embed;
+        this.pleTable = pleTable;
+        this.output = output;
+        this.head = head;
+        this.blocks = blocks;
+        this.ple = ple;
+    }
+
+    /**
+     * Whether {@link #load} reads this file.
+     *
+     * @param gguf an open GGUF file
+     * @return {@code true} for the {@code qwen4exp} architecture
+     */
+    public static boolean reads(Gguf gguf) {
+        return ARCHITECTURE.equals(gguf.architecture());
+    }
+
+    /**
+     * Whether a path is a {@code .gguf} file (or the first of a split) of this architecture.
+     *
+     * @param path any model path
+     * @return {@code true} for a {@code qwen4exp} GGUF file
+     */
+    public static boolean reads(Path path) {
+        if (!path.getFileName().toString().endsWith(".gguf") || !java.nio.file.Files.isRegularFile(path)) {
+            return false;
+        }
+        try (Gguf g = Gguf.open(path, true)) {
+            return reads(g);
+        }
+    }
+
+    /**
+     * Loads a model. The file stays mapped until {@link #close}.
+     *
+     * @param path the {@code .gguf} file, or the first file of a split
+     * @param device where the products run
+     * @return the model
+     */
+    public static Qwen4 load(Path path, Device device) {
+        Gguf gguf = Gguf.open(path, true);
+        try {
+            return load(gguf, device);
+        } catch (RuntimeException e) {
+            gguf.close();
+            throw e;
+        }
+    }
+
+    /**
+     * Loads a model from an open file, which must stay open while the model is used.
+     *
+     * @param gguf the file
+     * @param device where the products run
+     * @return the model
+     */
+    public static Qwen4 load(Gguf gguf, Device device) {
+        if (!reads(gguf)) {
+            throw new IllegalArgumentException("not a qwen4exp model: " + gguf.architecture());
+        }
+        Config c = config(gguf);
+        GgmlBlocks embed = gguf.mapped("token_embd.weight");
+        String outName = gguf.contains("output.weight") ? "output.weight" : "token_embd.weight";
+        Proj output = new Proj(weight(gguf, outName, device), c.embd(), c.vocab(), device);
+        Mixer head = Mixer.load(gguf, "output_hc_", c, device, false);
+        Block[] blocks = new Block[c.layers()];
+        for (int i = 0; i < c.layers(); i++) {
+            blocks[i] = Block.load(gguf, c, i, device);
+        }
+        GgmlBlocks table = null;
+        Ple ple = null;
+        if (c.pleLayer() >= 0) {
+            table = gguf.mapped("per_layer_token_embd.weight");
+            if (table.rows() != c.pleHeadDim()) {
+                throw new IllegalArgumentException("per_layer_token_embd rows hold " + table.rows() + " values, not "
+                        + c.pleHeadDim());
+            }
+            for (int h = 0; h < c.pleHeads(); h++) {
+                if (c.pleOffsets()[h] + c.pleRows()[h] > table.cols()) {
+                    throw new IllegalArgumentException("n-gram head " + h + " reaches past the table's "
+                            + table.cols() + " rows");
+                }
+            }
+            if (c.pleHeads() * c.pleHeadDim() != c.embd()) {
+                throw new IllegalArgumentException(c.pleHeads() + " n-gram heads of " + c.pleHeadDim()
+                        + " values do not make a width of " + c.embd());
+            }
+            ple = Ple.load(gguf, c, c.pleLayer(), device);
+        }
+        return new Qwen4(gguf, c, embed, table, output, head, blocks, ple);
+    }
+
+    /** @return the hyperparameters */
+    public Config config() {
+        return config;
+    }
+
+    @Override
+    public int vocabSize() {
+        return config.vocab();
+    }
+
+    @Override
+    public State newState(int batch) {
+        return new Cache(config, batch);
+    }
+
+    @Override
+    public Tensor next(State state, int[][] tokens, boolean[][] padding) {
+        Cache cache = (Cache) state;
+        if (tokens.length != cache.rows.length) {
+            throw new IllegalArgumentException(tokens.length + " sequences for a state of " + cache.rows.length);
+        }
+        float[] logits = new float[tokens.length * config.vocab()];
+        for (int b = 0; b < tokens.length; b++) {
+            List<Integer> real = new ArrayList<>();
+            for (int t = 0; t < tokens[b].length; t++) {
+                if (padding == null || !padding[b][t]) {
+                    real.add(tokens[b][t]);
+                }
+            }
+            Row row = cache.rows[b];
+            float[] last = null;
+            for (int from = 0; from < real.size(); from += CHUNK) {
+                int[] ids = real.subList(from, Math.min(real.size(), from + CHUNK)).stream().mapToInt(Integer::intValue)
+                        .toArray();
+                last = forward(row, ids, false);
+            }
+            if (last == null) {
+                last = row.lastLogits == null ? new float[config.vocab()] : row.lastLogits;
+            }
+            row.lastLogits = last;
+            System.arraycopy(last, 0, logits, b * config.vocab(), config.vocab());
+        }
+        cache.length += tokens[0].length;
+        return Tensor.of(Shape.of(tokens.length, config.vocab()), logits, Device.cpu());
+    }
+
+    /**
+     * As {@link #next} without padding, but with the logits after every new token: {@code
+     * [batch, steps, vocab]}, from one pass over the prompt (as scoring a text needs).
+     */
+    @Override
+    public Tensor nextAll(State state, int[][] tokens) {
+        Cache cache = (Cache) state;
+        if (tokens.length != cache.rows.length) {
+            throw new IllegalArgumentException(tokens.length + " sequences for a state of " + cache.rows.length);
+        }
+        int steps = tokens[0].length;
+        int v = config.vocab();
+        float[] logits = new float[tokens.length * steps * v];
+        for (int b = 0; b < tokens.length; b++) {
+            Row row = cache.rows[b];
+            for (int from = 0; from < steps; from += CHUNK) {
+                int[] ids = Arrays.copyOfRange(tokens[b], from, Math.min(steps, from + CHUNK));
+                float[] all = forward(row, ids, true);
+                System.arraycopy(all, 0, logits, (b * steps + from) * v, all.length);
+                row.lastLogits = Arrays.copyOfRange(all, all.length - v, all.length);
+            }
+        }
+        cache.length += steps;
+        return Tensor.of(Shape.of(tokens.length, steps, v), logits, Device.cpu());
+    }
+
+    /** Reads {@code ids} after what {@code row} read; the logits after the last, or after each. */
+    private float[] forward(Row row, int[] ids, boolean each) {
+        Config c = config;
+        int n = ids.length;
+        int d = c.embd();
+        int s = c.streams();
+        // the streams start as copies of the embedding: [n, streams, embd]
+        float[] res = new float[n * s * d];
+        float[] e = new float[d];
+        for (int t = 0; t < n; t++) {
+            embed.decodeRow(ids[t], e);
+            for (int j = 0; j < s; j++) {
+                System.arraycopy(e, 0, res, (t * s + j) * d, d);
+            }
+        }
+        for (int i = 0; i < blocks.length; i++) {
+            if (i == c.pleLayer()) {
+                ple.forward(res, n, ngramRows(row, ids), pleTable, row, c);
+            }
+            blocks[i].forward(res, n, row, i, c);
+        }
+        row.remember(ids, c);
+        int rows = each ? n : 1;
+        float[] last = Arrays.copyOfRange(res, (n - rows) * s * d, n * s * d);
+        float[] h = head.mix(last, rows, c).mixed();
+        float[] out = output.apply(h, rows);
+        row.position += n;
+        return out;
+    }
+
+    /**
+     * The n-gram table rows of each new token, {@code [n, heads]}: for each window length from
+     * two up, the tokens' products with the multipliers combined by exclusive or, modulo each
+     * head's row count (llama.cpp's llm_graph_input_qwen4exp_ple). A missing or end-of-text
+     * token in the window, and every one before it, counts as end of text.
+     */
+    long[] ngramRows(State state, int[] ids) {
+        return ngramRows(((Cache) state).rows[0], ids);
+    }
+
+    private long[] ngramRows(Row row, int[] ids) {
+        Config c = config;
+        int n = ids.length;
+        int g = c.pleNgram();
+        int heads = c.pleHeads();
+        long[] rows = new long[n * heads];
+        long[] ctx = new long[g];
+        for (int i = 0; i < n; i++) {
+            ctx[0] = ids[i];
+            boolean cut = false;
+            for (int back = 1; back < g; back++) {
+                int at = i - back;
+                int tok = cut ? -1 : at >= 0 ? ids[at] : row.before(-at, c);
+                cut = cut || tok < 0 || tok == c.pleEos();
+                ctx[back] = cut ? c.pleEos() : tok;
+            }
+            for (int len = 2; len <= g; len++) {
+                long mixed = ctx[0] * c.pleMultipliers()[0];
+                for (int j = 1; j < len; j++) {
+                    mixed ^= ctx[j] * c.pleMultipliers()[j];
+                }
+                int base = (len - 2) * c.plePerGram();
+                for (int k = 0; k < c.plePerGram(); k++) {
+                    int h = base + k;
+                    rows[i * heads + h] = Long.remainderUnsigned(mixed, c.pleRows()[h]) + c.pleOffsets()[h];
+                }
+            }
+        }
+        return rows;
+    }
+
+    @Override
+    public void close() {
+        gguf.close();
+    }
+
+    @Override
+    public String toString() {
+        int linear = 0;
+        for (boolean r : config.recurrent()) {
+            linear += r ? 1 : 0;
+        }
+        return "Qwen4[" + config.layers() + " blocks (" + linear + " delta net), width " + config.embd() + " x "
+                + config.streams() + " streams, " + config.expertsUsed() + " of " + config.experts() + " experts, "
+                + gguf.format("blk.0.ffn_down_exps.weight") + "]";
+    }
+
+    // ---------------------------------------------------------------- loading
+
+    private static Config config(Gguf g) {
+        Map<String, Object> m = g.metadata();
+        String a = g.architecture() + ".";
+        int all = num(m, a + "block_count");
+        int layers = all - (m.containsKey(a + "nextn_predict_layers") ? num(m, a + "nextn_predict_layers") : 0);
+        int embd = num(m, a + "embedding_length");
+        int heads = num(m, a + "attention.head_count");
+        int kvHeads = m.containsKey(a + "attention.head_count_kv") ? num(m, a + "attention.head_count_kv") : heads;
+        int headDim = m.containsKey(a + "attention.key_length") ? num(m, a + "attention.key_length") : embd / heads;
+        int ropeDim = m.containsKey(a + "rope.dimension_count") ? num(m, a + "rope.dimension_count") : headDim;
+        double base = m.containsKey(a + "rope.freq_base") ? ((Number) m.get(a + "rope.freq_base")).doubleValue() : 1e7;
+        float eps = ((Number) m.get(a + "attention.layer_norm_rms_epsilon")).floatValue();
+        int keyHeads = num(m, a + "ssm.group_count");
+        int keyDim = num(m, a + "ssm.state_size");
+        int valueHeads = num(m, a + "ssm.time_step_rank");
+        int valueDim = num(m, a + "ssm.inner_size") / valueHeads;
+        boolean[] recurrent = new boolean[layers];
+        Object listed = m.get(a + "attention.recurrent_layers");
+        if (listed instanceof List<?> list) {
+            for (int i = 0; i < layers; i++) {
+                Object v = list.get(i);
+                recurrent[i] = v instanceof Boolean bool ? bool : ((Number) v).intValue() != 0;
+            }
+        } else {
+            int interval = m.containsKey(a + "full_attention_interval") ? num(m, a + "full_attention_interval") : 4;
+            for (int i = 0; i < layers; i++) {
+                recurrent[i] = (i + 1) % interval != 0;
+            }
+        }
+        int vocab = g.shape("token_embd.weight").dim(0);
+        int experts = num(m, a + "expert_count");
+        int used = num(m, a + "expert_used_count");
+        float scale = m.get(a + "expert_weights_scale") instanceof Number f ? f.floatValue() : 0;
+        int streams = num(m, a + "hyper_connection.count");
+        if (streams < 2) {
+            throw new IllegalArgumentException(a + "hyper_connection.count must be above 1, got " + streams);
+        }
+        int rank = num(m, a + "hyper_connection.low_rank");
+        int pleLayer = -1;
+        int ngram = 0;
+        int perGram = 0;
+        int kernel = 0;
+        int eos = 0;
+        int pleDim = 0;
+        long[] multipliers = new long[0];
+        long[] offsets = new long[0];
+        long[] sizes = new long[0];
+        if (m.get(a + "ple.layers") instanceof List<?> ples && !ples.isEmpty()) {
+            if (ples.size() != 1) {
+                throw new IllegalArgumentException("only one n-gram embedding block is supported, the file lists "
+                        + ples.size());
+            }
+            pleLayer = ((Number) ples.getFirst()).intValue();
+            if (pleLayer >= layers || !recurrent[pleLayer]) {
+                throw new IllegalArgumentException("the n-gram embeddings' block " + pleLayer
+                        + " is not a delta net block");
+            }
+            ngram = num(m, a + "ple.ngram_size");
+            perGram = num(m, a + "ple.heads_per_ngram");
+            kernel = num(m, a + "ple.conv_kernel");
+            eos = num(m, a + "ple.eos_token_id");
+            pleDim = num(m, a + "embedding_length_per_layer_input");
+            if (ngram < 2 || perGram < 1 || kernel < 1 || pleDim < 1) {
+                throw new IllegalArgumentException("bad n-gram embedding sizes: n-gram " + ngram + ", " + perGram
+                        + " heads each, kernel " + kernel + ", width " + pleDim);
+            }
+            int heads2 = (ngram - 1) * perGram;
+            multipliers = longs(m, a + "ple.layer_multipliers", ngram);
+            offsets = longs(m, a + "ple.head_offsets", heads2);
+            sizes = longs(m, a + "ple.head_vocab_sizes", heads2);
+            for (int h = 0; h < heads2; h++) {
+                if (sizes[h] < 1 || offsets[h] < 0 || offsets[h] + sizes[h] > Integer.MAX_VALUE) {
+                    throw new IllegalArgumentException("n-gram head " + h + " has a bad row range");
+                }
+            }
+        }
+        return new Config(layers, embd, heads, kvHeads, headDim, ropeDim, base, eps, num(m, a + "ssm.conv_kernel"),
+                keyHeads, keyDim, valueHeads, valueDim, recurrent, vocab, experts, used, scale, streams, rank,
+                pleLayer, ngram, perGram, kernel, eos, pleDim, multipliers, offsets, sizes);
+    }
+
+    private static int num(Map<String, Object> m, String key) {
+        Object v = m.get(key);
+        if (v instanceof List<?> list) {
+            v = list.get(0);
+        }
+        if (!(v instanceof Number num)) {
+            throw new IllegalArgumentException("missing " + key);
+        }
+        return num.intValue();
+    }
+
+    private static long[] longs(Map<String, Object> m, String key, int least) {
+        if (!(m.get(key) instanceof List<?> list) || list.size() < least) {
+            throw new IllegalArgumentException(key + " needs at least " + least + " values");
+        }
+        long[] out = new long[least];
+        for (int i = 0; i < least; i++) {
+            out[i] = ((Number) list.get(i)).longValue();
+        }
+        return out;
+    }
+
+    /** A weight as {@code [in, out]} on {@code device}: in place over the file on the CPU. */
+    private static Tensor weight(Gguf g, String name, Device device) {
+        if (device.equals(Device.cpu())) {
+            return g.blocks(name);
+        }
+        if (g.packable(name)) {
+            return g.packedTransposed(name, device);
+        }
+        return g.tensor(name, device, DType.FLOAT32).transpose();
+    }
+
+    private static float[] floats(Gguf g, String name) {
+        return g.tensor(name, Device.cpu(), DType.FLOAT32).toArray();
+    }
+
+    // ---------------------------------------------------------------- products
+
+    /** A projection {@code x W}: {@code x} on the host, the product on the model's device. */
+    private record Proj(Tensor w, int in, int out, Device device) {
+
+        static Proj of(Gguf g, String name, Device device) {
+            Shape s = g.shape(name);
+            return new Proj(weight(g, name, device), s.dim(1), s.dim(0), device);
+        }
+
+        float[] apply(float[] x, int rows) {
+            return Tensor.of(Shape.of(rows, in), x, device).matmul(w).toArray();
+        }
+    }
+
+    // ---------------------------------------------------------------- hyper-connections
+
+    /** What a mixer gives: the block's input {@code [n, embd]} and each stream's weight {@code [n, streams]}. */
+    record Mixed(float[] mixed, float[] inject) {
+    }
+
+    /**
+     * A hyper-connection mixer (llama.cpp's build_hc_mix): each stream RMS-normalized with its own
+     * gains, a low-rank SiLU step to a sigmoid gate per value, and the gated streams averaged;
+     * the same low-rank step also gives the weight each stream adds the block's output with.
+     */
+    private record Mixer(float[] norm, Proj down, Proj up, Proj inject, int rank) {
+
+        /**
+         * Reads a mixer's weights {@code <prefix>norm}, {@code down} (or {@code down_inject}, the
+         * down and inject rows in one matrix), {@code up} and {@code inject}.
+         */
+        static Mixer load(Gguf g, String prefix, Config c, Device device, boolean injects) {
+            float[] norm = floats(g, prefix + "norm.weight");
+            if (norm.length != c.wide()) {
+                throw new IllegalArgumentException(prefix + "norm has " + norm.length + " values, not " + c.wide());
+            }
+            Proj up = Proj.of(g, prefix + "up.weight", device);
+            if (g.contains(prefix + "down_inject.weight")) {
+                Proj both = Proj.of(g, prefix + "down_inject.weight", device);
+                return new Mixer(norm, both, up, null, both.out() - c.streams());
+            }
+            Proj down = Proj.of(g, prefix + "down.weight", device);
+            return new Mixer(norm, down, up, injects ? Proj.of(g, prefix + "inject.weight", device) : null,
+                    down.out());
+        }
+
+        Mixed mix(float[] res, int n, Config c) {
+            int d = c.embd();
+            int s = c.streams();
+            int w = c.wide();
+            float[] xn = res.clone();
+            for (int r = 0; r < n * s; r++) {
+                rmsNorm(xn, r * d, d, norm, r % s * d, c.eps());
+            }
+            float[] lo = down.apply(xn, n);
+            int lw = down.out();
+            float scale = 1f / s;
+            float[] inj = null;
+            if (lw > rank) {
+                inj = new float[n * s];
+                for (int t = 0; t < n; t++) {
+                    for (int j = 0; j < s; j++) {
+                        inj[t * s + j] = lo[t * lw + rank + j] * scale;
+                    }
+                }
+            } else if (inject != null) {
+                inj = inject.apply(xn, n);
+                for (int i = 0; i < inj.length; i++) {
+                    inj[i] *= scale;
+                }
+            }
+            float[] act = new float[n * rank];
+            for (int t = 0; t < n; t++) {
+                for (int i = 0; i < rank; i++) {
+                    act[t * rank + i] = silu(lo[t * lw + i] * scale);
+                }
+            }
+            float[] gate = up.apply(act, n);
+            float[] mixed = new float[n * d];
+            for (int t = 0; t < n; t++) {
+                for (int j = 0; j < s; j++) {
+                    int o = t * w + j * d;
+                    for (int i = 0; i < d; i++) {
+                        mixed[t * d + i] += xn[o + i] * sigmoid(gate[o + i]);
+                    }
+                }
+                for (int i = 0; i < d; i++) {
+                    mixed[t * d + i] *= scale;
+                }
+            }
+            return new Mixed(mixed, inj);
+        }
+    }
+
+    /**
+     * Adds a block's output to every stream, each with weight {@code 2 sigmoid(inject)}
+     * (llama.cpp's build_hc_combine): a zero injection is a plain residual.
+     */
+    private static void combine(float[] res, float[] out, float[] inject, int n, Config c) {
+        int d = c.embd();
+        int s = c.streams();
+        for (int t = 0; t < n; t++) {
+            for (int j = 0; j < s; j++) {
+                float w = 2 * sigmoid(inject[t * s + j]);
+                int o = (t * s + j) * d;
+                for (int i = 0; i < d; i++) {
+                    res[o + i] += w * out[t * d + i];
+                }
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------- n-gram embeddings
+
+    /**
+     * The per-layer n-gram embeddings (llama.cpp's build_ple): the token's hashed table rows,
+     * side by side, give a key per stream and one value; each stream's normalized dot product
+     * with its key gates the value into it, and a depthwise causal convolution (dilated by the
+     * n-gram length) of the normalized gated values, after SiLU, adds to it as well.
+     */
+    private record Ple(Proj key, Proj value, float[] normKey, float[] normQuery, float[] normConv, float[] conv) {
+
+        static Ple load(Gguf g, Config c, int layer, Device device) {
+            String p = "blk." + layer + ".";
+            float[] conv = floats(g, p + "ple_conv1d.weight");
+            if (conv.length != c.pleKernel() * c.wide()) {
+                throw new IllegalArgumentException("ple_conv1d has " + conv.length + " values, not "
+                        + c.pleKernel() * c.wide());
+            }
+            return new Ple(Proj.of(g, p + "ple_key.weight", device), Proj.of(g, p + "ple_value.weight", device),
+                    floats(g, p + "ple_norm_key.weight"), floats(g, p + "ple_norm_query.weight"),
+                    floats(g, p + "ple_norm_conv.weight"), conv);
+        }
+
+        void forward(float[] res, int n, long[] rows, GgmlBlocks table, Row row, Config c) {
+            int d = c.embd();
+            int s = c.streams();
+            int w = c.wide();
+            int heads = c.pleHeads();
+            int hd = c.pleHeadDim();
+            float[] emb = new float[n * heads * hd];
+            float[] r = new float[hd];
+            for (int i = 0; i < n * heads; i++) {
+                table.decodeRow((int) rows[i], r);
+                System.arraycopy(r, 0, emb, i * hd, hd);
+            }
+            float[] k = key.apply(emb, n);
+            float[] v = value.apply(emb, n);
+            float[] q = res.clone();
+            for (int i = 0; i < n * s; i++) {
+                rmsNorm(k, i * d, d, normKey, i % s * d, c.eps());
+                rmsNorm(q, i * d, d, normQuery, i % s * d, c.eps());
+            }
+            float[] gated = new float[n * w];
+            float root = (float) (1 / Math.sqrt(d));
+            for (int t = 0; t < n; t++) {
+                for (int j = 0; j < s; j++) {
+                    int o = (t * s + j) * d;
+                    float dot = 0;
+                    for (int i = 0; i < d; i++) {
+                        dot += k[o + i] * q[o + i];
+                    }
+                    dot *= root;
+                    float mag = (float) Math.sqrt(Math.max(Math.abs(dot), 1e-6f));
+                    float gate = sigmoid(Math.signum(dot) * mag);
+                    for (int i = 0; i < d; i++) {
+                        gated[o + i] = v[t * d + i] * gate;
+                    }
+                }
+            }
+            float[] normed = gated.clone();
+            for (int i = 0; i < n * s; i++) {
+                rmsNorm(normed, i * d, d, normConv, i % s * d, c.eps());
+            }
+            // the convolution reads the history of earlier passes, then this one's inputs
+            int kern = c.pleKernel();
+            int dil = c.pleNgram();
+            int hist = c.pleHistory();
+            float[] past = row.pleHistory(c);
+            float[] all = new float[(hist + n) * w];
+            System.arraycopy(past, 0, all, 0, hist * w);
+            System.arraycopy(normed, 0, all, hist * w, n * w);
+            IntStream channels = IntStream.range(0, Math.ceilDiv(w, 256));
+            (n > 1 ? channels.parallel() : channels).forEach(block -> {
+                for (int ch = 256 * block; ch < Math.min(w, 256 * block + 256); ch++) {
+                    for (int t = 0; t < n; t++) {
+                        float sum = 0;
+                        for (int kk = 0; kk < kern; kk++) {
+                            sum += conv[ch * kern + kk] * all[(hist + t - (kern - 1 - kk) * dil) * w + ch];
+                        }
+                        res[t * w + ch] += gated[t * w + ch] + silu(sum);
+                    }
+                }
+            });
+            System.arraycopy(all, n * w, past, 0, hist * w);
+        }
+    }
+
+    // ---------------------------------------------------------------- blocks
+
+    private record Block(Mixer attnMix, Mixer ffnMix, Attention attention, DeltaNet delta, Experts ffn) {
+
+        static Block load(Gguf g, Config c, int i, Device device) {
+            String p = "blk." + i + ".";
+            return new Block(Mixer.load(g, p + "hc_attn_", c, device, true), Mixer.load(g, p + "hc_ffn_", c, device, true),
+                    c.recurrent()[i] ? null : Attention.load(g, p, device),
+                    c.recurrent()[i] ? DeltaNet.load(g, p, device) : null, Experts.load(g, c, p, device));
+        }
+
+        void forward(float[] res, int n, Row row, int layer, Config c) {
+            Mixed a = attnMix.mix(res, n, c);
+            float[] y = delta != null ? delta.forward(a.mixed(), n, row.delta(layer, c), c)
+                    : attention.forward(a.mixed(), n, row.attention(layer), row.position, c);
+            combine(res, y, a.inject(), n, c);
+            Mixed f = ffnMix.mix(res, n, c);
+            combine(res, ffn.apply(f.mixed(), n, c), f.inject(), n, c);
+        }
+    }
+
+    private static float[] swiglu(float[] gate, float[] up) {
+        if (gate.length < 1 << 16) {
+            for (int i = 0; i < gate.length; i++) {
+                gate[i] = silu(gate[i]) * up[i];
+            }
+            return gate;
+        }
+        IntStream.range(0, Math.ceilDiv(gate.length, 1 << 14)).parallel().forEach(p -> {
+            for (int i = p << 14; i < Math.min(gate.length, (p + 1) << 14); i++) {
+                gate[i] = silu(gate[i]) * up[i];
+            }
+        });
+        return gate;
+    }
+
+    /**
+     * A mixture of SwiGLU experts (llama.cpp's build_moe_ffn): a softmax over the router's
+     * logits picks the top {@code expertsUsed}, whose weights are renormalized to sum to one;
+     * a shared expert, gated per token by {@code sigmoid(x . gate_inp_shexp)}, adds to every token.
+     */
+    private record Experts(Proj router, Proj[] gate, Proj[] up, Proj[] down, Proj sharedGate, Proj sharedUp,
+            Proj sharedDown, float[] sharedWeight) {
+
+        static Experts load(Gguf g, Config c, String p, Device device) {
+            int e = c.experts();
+            if (g.contains(p + "ffn_gate_up_exps.weight")) {
+                throw new IllegalArgumentException("joined gate and up experts are not supported");
+            }
+            Proj[] gate = new Proj[e];
+            Proj[] up = new Proj[e];
+            Proj[] down = new Proj[e];
+            for (int x = 0; x < e; x++) {
+                gate[x] = Proj.of(g, g.slice(p + "ffn_gate_exps.weight", x), device);
+                up[x] = Proj.of(g, g.slice(p + "ffn_up_exps.weight", x), device);
+                down[x] = Proj.of(g, g.slice(p + "ffn_down_exps.weight", x), device);
+            }
+            boolean shared = g.contains(p + "ffn_up_shexp.weight");
+            return new Experts(Proj.of(g, p + "ffn_gate_inp.weight", device), gate, up, down,
+                    shared ? Proj.of(g, p + "ffn_gate_shexp.weight", device) : null,
+                    shared ? Proj.of(g, p + "ffn_up_shexp.weight", device) : null,
+                    shared ? Proj.of(g, p + "ffn_down_shexp.weight", device) : null,
+                    shared ? floats(g, p + "ffn_gate_inp_shexp.weight") : null);
+        }
+
+        float[] apply(float[] h, int n, Config c) {
+            int d = c.embd();
+            int e = c.experts();
+            int k = c.expertsUsed();
+            float[] logits = router.apply(h, n);
+            List<List<Integer>> tokens = new ArrayList<>();
+            List<List<Float>> weights = new ArrayList<>();
+            for (int x = 0; x < e; x++) {
+                tokens.add(new ArrayList<>());
+                weights.add(new ArrayList<>());
+            }
+            float[] p = new float[e];
+            for (int t = 0; t < n; t++) {
+                float max = Float.NEGATIVE_INFINITY;
+                for (int x = 0; x < e; x++) {
+                    max = Math.max(max, logits[t * e + x]);
+                }
+                float sum = 0;
+                for (int x = 0; x < e; x++) {
+                    p[x] = (float) Math.exp(logits[t * e + x] - max);
+                    sum += p[x];
+                }
+                int[] top = new int[k];
+                boolean[] taken = new boolean[e];
+                float chosen = 0;
+                for (int j = 0; j < k; j++) {
+                    int best = -1;
+                    for (int x = 0; x < e; x++) {
+                        if (!taken[x] && (best < 0 || p[x] > p[best])) {
+                            best = x;
+                        }
+                    }
+                    taken[best] = true;
+                    top[j] = best;
+                    chosen += p[best] / sum;
+                }
+                chosen = Math.max(chosen, 6.103515625e-5f);
+                for (int j = 0; j < k; j++) {
+                    float w = p[top[j]] / sum / chosen;
+                    tokens.get(top[j]).add(t);
+                    weights.get(top[j]).add(c.expertScale() != 0 ? w * c.expertScale() : w);
+                }
+            }
+            float[][] each = new float[e][];
+            IntStream.range(0, e).parallel().filter(x -> !tokens.get(x).isEmpty()).forEach(x -> {
+                List<Integer> mine = tokens.get(x);
+                int m = mine.size();
+                float[] rows = new float[m * d];
+                for (int r = 0; r < m; r++) {
+                    System.arraycopy(h, mine.get(r) * d, rows, r * d, d);
+                }
+                each[x] = down[x].apply(swiglu(gate[x].apply(rows, m), up[x].apply(rows, m)), m);
+            });
+            float[] out = new float[n * d];
+            for (int x = 0; x < e; x++) {
+                if (each[x] == null) {
+                    continue;
+                }
+                List<Integer> mine = tokens.get(x);
+                for (int r = 0; r < mine.size(); r++) {
+                    float w = weights.get(x).get(r);
+                    int o = mine.get(r) * d;
+                    for (int i = 0; i < d; i++) {
+                        out[o + i] += w * each[x][r * d + i];
+                    }
+                }
+            }
+            if (sharedUp != null) {
+                float[] s = sharedDown.apply(swiglu(sharedGate.apply(h, n), sharedUp.apply(h, n)), n);
+                for (int t = 0; t < n; t++) {
+                    float dot = 0;
+                    for (int i = 0; i < d; i++) {
+                        dot += h[t * d + i] * sharedWeight[i];
+                    }
+                    float gate = sigmoid(dot);
+                    for (int i = 0; i < d; i++) {
+                        out[t * d + i] += gate * s[t * d + i];
+                    }
+                }
+            }
+            return out;
+        }
+    }
+
+    /**
+     * Full attention with an output gate: the query projection gives each head's query and gate
+     * side by side; queries and keys are RMS-normalized and rotated on their first {@code ropeDim}
+     * values.
+     */
+    private record Attention(Proj q, Proj k, Proj v, Proj o, float[] qNorm, float[] kNorm) {
+
+        static Attention load(Gguf g, String p, Device device) {
+            return new Attention(Proj.of(g, p + "attn_q.weight", device), Proj.of(g, p + "attn_k.weight", device),
+                    Proj.of(g, p + "attn_v.weight", device), Proj.of(g, p + "attn_output.weight", device),
+                    floats(g, p + "attn_q_norm.weight"), floats(g, p + "attn_k_norm.weight"));
+        }
+
+        float[] forward(float[] h, int n, KvCache cache, int position, Config c) {
+            int hd = c.headDim();
+            int heads = c.heads();
+            int kvHeads = c.kvHeads();
+            int qw = 2 * heads * hd;
+            int kw = kvHeads * hd;
+            float[] qg = q.apply(h, n);
+            float[] ks = k.apply(h, n);
+            float[] vs = v.apply(h, n);
+            float[] out = new float[n * heads * hd];
+            float scale = (float) (1 / Math.sqrt(hd));
+            int base = cache.length;
+            for (int t = 0; t < n; t++) {
+                for (int j = 0; j < kvHeads; j++) {
+                    int o = t * kw + j * hd;
+                    rmsNorm(ks, o, hd, kNorm, 0, c.eps());
+                    rope(ks, o, c, position + t);
+                }
+                cache.append(ks, t * kw, vs, t * kw, kw);
+            }
+            int group = heads / kvHeads;
+            float[] keys = cache.keys;
+            float[] values = cache.values;
+            IntStream.range(0, n * heads).parallel().forEach(th -> {
+                int tt = th / heads;
+                int head = th % heads;
+                int pos = position + tt;
+                int len = base + tt + 1;
+                float[] qh = new float[hd];
+                System.arraycopy(qg, tt * qw + head * 2 * hd, qh, 0, hd);
+                rmsNorm(qh, 0, hd, qNorm, 0, c.eps());
+                rope(qh, 0, c, pos);
+                int kvh = head / group;
+                float[] s = new float[len];
+                float max = Float.NEGATIVE_INFINITY;
+                for (int p2 = 0; p2 < len; p2++) {
+                    float dot = 0;
+                    int ko = p2 * kw + kvh * hd;
+                    for (int i = 0; i < hd; i++) {
+                        dot += qh[i] * keys[ko + i];
+                    }
+                    s[p2] = dot * scale;
+                    max = Math.max(max, s[p2]);
+                }
+                double sum = 0;
+                for (int p2 = 0; p2 < len; p2++) {
+                    s[p2] = (float) Math.exp(s[p2] - max);
+                    sum += s[p2];
+                }
+                int oo = tt * heads * hd + head * hd;
+                for (int p2 = 0; p2 < len; p2++) {
+                    float w = (float) (s[p2] / sum);
+                    int vo = p2 * kw + kvh * hd;
+                    for (int i = 0; i < hd; i++) {
+                        out[oo + i] += w * values[vo + i];
+                    }
+                }
+                int go = tt * qw + head * 2 * hd + hd;
+                for (int i = 0; i < hd; i++) {
+                    out[oo + i] *= sigmoid(qg[go + i]);
+                }
+            });
+            return o.apply(out, n);
+        }
+    }
+
+    /**
+     * NEOX rotary positions on the first {@code ropeDim} values of a head (the halves pair up):
+     * for text, llama.cpp's interleaved multi-section rotation, every section at the same position.
+     */
+    private static void rope(float[] x, int o, Config c, int pos) {
+        int half = c.ropeDim() / 2;
+        for (int i = 0; i < half; i++) {
+            double theta = pos * Math.pow(c.ropeBase(), -2.0 * i / c.ropeDim());
+            float cos = (float) Math.cos(theta);
+            float sin = (float) Math.sin(theta);
+            float a = x[o + i];
+            float b = x[o + i + half];
+            x[o + i] = a * cos - b * sin;
+            x[o + i + half] = a * sin + b * cos;
+        }
+    }
+
+    /**
+     * A gated delta net (llama.cpp's build_layer_attn_linear for qwen4exp): as Qwen3.5's, with
+     * the RMS-normalized output gated by {@code sigmoid(z)} instead of {@code silu(z)}.
+     */
+    private record DeltaNet(Proj qkvz, Proj qkv, Proj z, Proj betaAlpha, Proj beta, Proj alpha, float[] conv,
+            float[] dtBias, float[] a, float[] norm, Proj out) {
+
+        static DeltaNet load(Gguf g, String p, Device device) {
+            boolean joined = g.contains(p + "attn_qkv_gate.weight");
+            boolean ba = g.contains(p + "ssm_beta_alpha.weight");
+            return new DeltaNet(joined ? Proj.of(g, p + "attn_qkv_gate.weight", device) : null,
+                    joined ? null : Proj.of(g, p + "attn_qkv.weight", device),
+                    joined ? null : Proj.of(g, p + "attn_gate.weight", device),
+                    ba ? Proj.of(g, p + "ssm_beta_alpha.weight", device) : null,
+                    ba ? null : Proj.of(g, p + "ssm_beta.weight", device),
+                    ba ? null : Proj.of(g, p + "ssm_alpha.weight", device),
+                    floats(g, p + "ssm_conv1d.weight"), floats(g, p + "ssm_dt.bias"), floats(g, p + "ssm_a"),
+                    floats(g, p + "ssm_norm.weight"), Proj.of(g, p + "ssm_out.weight", device));
+        }
+
+        float[] forward(float[] h, int n, Recurrent state, Config c) {
+            int nk = c.keyHeads();
+            int dk = c.keyDim();
+            int nv = c.valueHeads();
+            int dv = c.valueDim();
+            int cd = c.convDim();
+            int vd = nv * dv;
+            int kernel = c.convKernel();
+            float[] mixed;
+            float[] gate;
+            if (qkvz != null) {
+                float[] both = qkvz.apply(h, n);
+                mixed = new float[n * cd];
+                gate = new float[n * vd];
+                for (int t = 0; t < n; t++) {
+                    System.arraycopy(both, t * (cd + vd), mixed, t * cd, cd);
+                    System.arraycopy(both, t * (cd + vd) + cd, gate, t * vd, vd);
+                }
+            } else {
+                mixed = qkv.apply(h, n);
+                gate = z.apply(h, n);
+            }
+            float[] bs;
+            float[] as;
+            if (betaAlpha != null) {
+                float[] both = betaAlpha.apply(h, n);
+                bs = new float[n * nv];
+                as = new float[n * nv];
+                for (int t = 0; t < n; t++) {
+                    System.arraycopy(both, t * 2 * nv, bs, t * nv, nv);
+                    System.arraycopy(both, t * 2 * nv + nv, as, t * nv, nv);
+                }
+            } else {
+                bs = beta.apply(h, n);
+                as = alpha.apply(h, n);
+            }
+            float[] result = new float[n * vd];
+            float qScale = (float) (1 / Math.sqrt(dk));
+            float[] xs = new float[n * cd];
+            float[] conv0 = state.conv;
+            IntStream blocks = IntStream.range(0, Math.ceilDiv(cd, 64));
+            (n > 1 ? blocks.parallel() : blocks).forEach(block -> {
+                float[] window = new float[kernel];
+                for (int ch = 64 * block; ch < Math.min(cd, 64 * block + 64); ch++) {
+                    for (int i = 0; i < kernel - 1; i++) {
+                        window[i] = conv0[i * cd + ch];
+                    }
+                    for (int t = 0; t < n; t++) {
+                        window[kernel - 1] = mixed[t * cd + ch];
+                        float sum = 0;
+                        for (int i = 0; i < kernel; i++) {
+                            sum += conv[ch * kernel + i] * window[i];
+                        }
+                        xs[t * cd + ch] = silu(sum);
+                        System.arraycopy(window, 1, window, 0, kernel - 1);
+                    }
+                    for (int i = 0; i < kernel - 1; i++) {
+                        conv0[i * cd + ch] = window[i];
+                    }
+                }
+            });
+            IntStream tokens = IntStream.range(0, n);
+            (n > 1 ? tokens.parallel() : tokens).forEach(t -> {
+                for (int j = 0; j < 2 * nk; j++) {
+                    l2Norm(xs, t * cd + j * dk, dk, c.eps());
+                }
+            });
+            IntStream.range(0, nv).parallel().forEach(head -> {
+                int kh = head % nk;   // llama.cpp's tiled order of the value heads
+                float[] m = state.ssm;
+                int so = head * dv * dk;
+                for (int tt = 0; tt < n; tt++) {
+                    int qo = tt * cd + kh * dk;
+                    int ko = tt * cd + nk * dk + kh * dk;
+                    int vo = tt * cd + 2 * nk * dk + head * dv;
+                    float b = sigmoid(bs[tt * nv + head]);
+                    float decay = (float) Math.exp(softplus(as[tt * nv + head] + dtBias[head]) * a[head]);
+                    int oo = tt * vd + head * dv;
+                    for (int j = 0; j < dv; j++) {
+                        int r = so + j * dk;
+                        float dot = 0;
+                        for (int i = 0; i < dk; i++) {
+                            m[r + i] *= decay;
+                            dot += m[r + i] * xs[ko + i];
+                        }
+                        float delta = (xs[vo + j] - dot) * b;
+                        float read = 0;
+                        for (int i = 0; i < dk; i++) {
+                            m[r + i] += xs[ko + i] * delta;
+                            read += m[r + i] * xs[qo + i];
+                        }
+                        result[oo + j] = read * qScale;
+                    }
+                    rmsNorm(result, oo, dv, norm, 0, c.eps());
+                    for (int j = 0; j < dv; j++) {
+                        result[oo + j] *= sigmoid(gate[oo + j]);
+                    }
+                }
+            });
+            return out.apply(result, n);
+        }
+    }
+
+    // ---------------------------------------------------------------- state
+
+    private static final class KvCache {
+        float[] keys = new float[0];
+        float[] values = new float[0];
+        int length;
+
+        void append(float[] k, int ko, float[] v, int vo, int width) {
+            if ((length + 1) * width > keys.length) {
+                int grown = Math.max(16, length * 2) * width;
+                keys = Arrays.copyOf(keys, grown);
+                values = Arrays.copyOf(values, grown);
+            }
+            System.arraycopy(k, ko, keys, length * width, width);
+            System.arraycopy(v, vo, values, length * width, width);
+            length++;
+        }
+
+        KvCache copy() {
+            KvCache c = new KvCache();
+            c.keys = keys.clone();
+            c.values = values.clone();
+            c.length = length;
+            return c;
+        }
+    }
+
+    private static final class Recurrent {
+        final float[] conv;
+        final float[] ssm;
+
+        Recurrent(Config c) {
+            conv = new float[(c.convKernel() - 1) * c.convDim()];
+            ssm = new float[c.valueHeads() * c.valueDim() * c.keyDim()];
+        }
+
+        Recurrent(float[] conv, float[] ssm) {
+            this.conv = conv;
+            this.ssm = ssm;
+        }
+    }
+
+    /** One sequence's caches, recurrent states, n-gram convolution history and last tokens. */
+    private static final class Row {
+        final Object[] layers;
+        int position;
+        float[] lastLogits;
+        /** The n-gram embeddings' convolution inputs of the last positions, oldest first. */
+        float[] pleHistory;
+        /** The last tokens read, newest last; -1 before the first. */
+        int[] recent;
+
+        Row(int n) {
+            layers = new Object[n];
+        }
+
+        KvCache attention(int layer) {
+            if (layers[layer] == null) {
+                layers[layer] = new KvCache();
+            }
+            return (KvCache) layers[layer];
+        }
+
+        Recurrent delta(int layer, Config c) {
+            if (layers[layer] == null) {
+                layers[layer] = new Recurrent(c);
+            }
+            return (Recurrent) layers[layer];
+        }
+
+        float[] pleHistory(Config c) {
+            if (pleHistory == null) {
+                pleHistory = new float[c.pleHistory() * c.wide()];
+            }
+            return pleHistory;
+        }
+
+        /** The token {@code back} positions before this pass's first, or -1 if there is none. */
+        int before(int back, Config c) {
+            if (recent == null || back > recent.length) {
+                return -1;
+            }
+            return recent[recent.length - back];
+        }
+
+        /** Keeps the last tokens the n-gram hash looks back over. */
+        void remember(int[] ids, Config c) {
+            int keep = Math.max(0, c.pleNgram() - 1);
+            if (keep == 0) {
+                return;
+            }
+            int[] r = new int[keep];
+            Arrays.fill(r, -1);
+            for (int i = 0; i < keep; i++) {
+                int from = ids.length - keep + i;
+                r[i] = from >= 0 ? ids[from] : before(-from, c);
+            }
+            recent = r;
+        }
+
+        Row copy() {
+            Row r = new Row(layers.length);
+            for (int i = 0; i < layers.length; i++) {
+                if (layers[i] instanceof KvCache k) {
+                    r.layers[i] = k.copy();
+                } else if (layers[i] instanceof Recurrent s) {
+                    r.layers[i] = new Recurrent(s.conv.clone(), s.ssm.clone());
+                }
+            }
+            r.position = position;
+            r.lastLogits = lastLogits;
+            r.pleHistory = pleHistory == null ? null : pleHistory.clone();
+            r.recent = recent == null ? null : recent.clone();
+            return r;
+        }
+
+        long bytes() {
+            long bytes = 0;
+            for (Object layer : layers) {
+                if (layer instanceof KvCache k) {
+                    bytes += 4L * (k.keys.length + k.values.length);
+                } else if (layer instanceof Recurrent s) {
+                    bytes += 4L * (s.conv.length + s.ssm.length);
+                }
+            }
+            return bytes + (pleHistory == null ? 0 : 4L * pleHistory.length);
+        }
+    }
+
+    private static final class Cache implements State {
+        final Row[] rows;
+        int length;
+
+        Cache(Config c, int batch) {
+            rows = new Row[batch];
+            for (int b = 0; b < batch; b++) {
+                rows[b] = new Row(c.layers());
+            }
+        }
+
+        private Cache(Row[] rows, int length) {
+            this.rows = rows;
+            this.length = length;
+        }
+
+        @Override
+        public int length() {
+            return length;
+        }
+
+        @Override
+        public State select(int[] which) {
+            Row[] r = new Row[which.length];
+            for (int i = 0; i < which.length; i++) {
+                r[i] = rows[which[i]].copy();
+            }
+            return new Cache(r, length);
+        }
+
+        @Override
+        public State fork() {
+            Row[] r = new Row[rows.length];
+            for (int i = 0; i < rows.length; i++) {
+                r[i] = rows[i].copy();
+            }
+            return new Cache(r, length);
+        }
+
+        @Override
+        public long bytes() {
+            long bytes = 0;
+            for (Row row : rows) {
+                bytes += row.bytes();
+            }
+            return bytes;
+        }
+    }
+
+    // ---------------------------------------------------------------- arithmetic
+
+    /** RMSNorm of {@code x[o, o + n)} with the gains {@code w[wo, wo + n)}. */
+    private static void rmsNorm(float[] x, int o, int n, float[] w, int wo, float eps) {
+        double ss = 0;
+        for (int i = 0; i < n; i++) {
+            ss += (double) x[o + i] * x[o + i];
+        }
+        float r = (float) (1 / Math.sqrt(ss / n + eps));
+        for (int i = 0; i < n; i++) {
+            x[o + i] = x[o + i] * r * w[wo + i];
+        }
+    }
+
+    /** {@code x / sqrt(sum x^2 + eps)}, as llama.cpp's build_gdn_l2_norm. */
+    private static void l2Norm(float[] x, int o, int n, float eps) {
+        double ss = 0;
+        for (int i = 0; i < n; i++) {
+            ss += (double) x[o + i] * x[o + i];
+        }
+        float r = (float) (1 / Math.sqrt(ss + eps));
+        for (int i = 0; i < n; i++) {
+            x[o + i] *= r;
+        }
+    }
+
+    private static float silu(float v) {
+        return v / (1 + (float) Math.exp(-v));
+    }
+
+    private static float sigmoid(float v) {
+        return 1 / (1 + (float) Math.exp(-v));
+    }
+
+    private static float softplus(float v) {
+        return v > 20 ? v : (float) Math.log1p(Math.exp(v));
+    }
+}

@@ -1,0 +1,113 @@
+package io.github.zzuegg.brainiac.llm;
+
+import static io.github.zzuegg.brainiac.llm.LlamaTest.resource;
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import io.github.zzuegg.brainiac.tensor.Device;
+
+import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.nio.file.Files;
+import java.util.Arrays;
+
+import org.junit.jupiter.api.Test;
+
+/**
+ * Qwen4 against a tiny random model (qwen4/make_qwen4.py): transformers' logits for the GGUF
+ * llama.cpp's converter writes. It covers three gated delta net layers with two value heads per
+ * key head and a sigmoid output gate, the gated attention layer with partial rotary positions,
+ * four hyper-connection streams with merged down and inject matrices, the n-gram embeddings
+ * (reset by an end of text in the middle of the tokens), and top-2 of 8 experts with a gated
+ * shared expert.
+ */
+class Qwen4Test {
+
+    static final int[] TOKENS = {3, 17, 42, 5, 9, 60, 1, 33, 33, 12};
+    static final String FILE = "qwen4/model.gguf";
+    static final float TOLERANCE = 2e-4f;
+
+    static float[] expected() throws IOException {
+        byte[] b = Files.readAllBytes(resource("qwen4/logits.f32"));
+        float[] f = new float[b.length / 4];
+        ByteBuffer.wrap(b).order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer().get(f);
+        return f;
+    }
+
+    @Test
+    void readsOnlyItsArchitecture() {
+        assertTrue(Qwen4.reads(resource(FILE)));
+        assertFalse(Qwen4.reads(resource("qwen35/model.gguf")));
+        assertFalse(Qwen35.reads(resource(FILE)));
+    }
+
+    @Test
+    void readsTheHyperparameters() {
+        try (Qwen4 model = Qwen4.load(resource(FILE), Device.cpu())) {
+            Qwen4.Config c = model.config();
+            assertEquals(4, c.layers());
+            assertEquals(4, c.streams());
+            assertEquals(8, c.rank());
+            assertEquals(1, c.pleLayer());
+            assertEquals(4, c.pleHeads());
+            assertEquals(8, c.pleHeadDim());
+            assertEquals(1, c.pleEos());
+            assertEquals(8, c.experts());
+            assertEquals(2, c.expertsUsed());
+            assertArrayEquals(new boolean[] {true, true, true, false}, c.recurrent());
+        }
+    }
+
+    @Test
+    void stepByStepMatchesTransformers() throws IOException {
+        float[] expected = expected();
+        try (Qwen4 model = Qwen4.load(resource(FILE), Device.cpu())) {
+            assertEquals(64, model.vocabSize());
+            float[] logits = model.nextAll(model.newState(1), new int[][] {TOKENS}).toArray();
+            assertArrayEquals(expected, logits, TOLERANCE);
+        }
+    }
+
+    @Test
+    void aWholePromptThenOneAtATimeMatchesTransformers() throws IOException {
+        float[] expected = expected();
+        try (Qwen4 model = Qwen4.load(resource(FILE), Device.cpu())) {
+            int v = model.vocabSize();
+            LanguageModel.State state = model.newState(1);
+            float[] last = model.next(state, new int[][] {Arrays.copyOf(TOKENS, 6)}, null).toArray();
+            assertArrayEquals(Arrays.copyOfRange(expected, 5 * v, 6 * v), last, TOLERANCE, "prompt");
+            // the rest one at a time, from a copy of the state: the n-gram windows and the
+            // convolutions read back across the passes
+            LanguageModel.State copy = state.fork();
+            for (int t = 6; t < TOKENS.length; t++) {
+                float[] next = model.next(copy, new int[][] {{TOKENS[t]}}, null).toArray();
+                assertArrayEquals(Arrays.copyOfRange(expected, t * v, (t + 1) * v), next, TOLERANCE, "token " + t);
+            }
+            assertEquals(6, state.length());
+            assertEquals(TOKENS.length, copy.length());
+            // the fork left the original where it was
+            float[] again = model.next(state, new int[][] {{TOKENS[6]}}, null).toArray();
+            assertArrayEquals(Arrays.copyOfRange(expected, 6 * v, 7 * v), again, TOLERANCE, "original");
+        }
+    }
+
+    @Test
+    void theNgramHashResetsAtTheEndOfText() {
+        try (Qwen4 model = Qwen4.load(resource(FILE), Device.cpu())) {
+            Qwen4.Config c = model.config();
+            LanguageModel.State state = model.newState(1);
+            // after the end of text (token 1), the window holds it in place of everything older
+            long[] afterEos = rowsOf(model, state, new int[] {7, 1, 9});
+            long[] fresh = rowsOf(model, model.newState(1), new int[] {9});
+            int heads = c.pleHeads();
+            assertArrayEquals(Arrays.copyOfRange(fresh, 0, heads), Arrays.copyOfRange(afterEos, 2 * heads, 3 * heads));
+        }
+    }
+
+    private static long[] rowsOf(Qwen4 model, LanguageModel.State state, int[] ids) {
+        return model.ngramRows(state, ids);
+    }
+}

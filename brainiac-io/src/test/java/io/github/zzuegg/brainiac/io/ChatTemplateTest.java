@@ -53,6 +53,21 @@ class ChatTemplateTest {
         assertEquals(42, checked);
     }
 
+    /** Jinja's sort: stable, by value or attribute, numbers as numbers, case-insensitive unless asked. */
+    @Test
+    void sortsAsJinjaDoes() {
+        Map<String, Object> vars = new HashMap<>();
+        vars.put("xs", List.of(10L, 9L, 100L));
+        vars.put("ws", List.of("b", "A", "c"));
+        vars.put("ps", List.of(Map.of("p", 2L, "n", "x"), Map.of("p", 1L, "n", "y"), Map.of("p", 2L, "n", "z")));
+        String src = "{{ xs | sort | join(',') }}|{{ xs | sort(reverse=true) | join(',') }}|{{ ws | sort | join }}"
+                + "|{{ ws | sort(case_sensitive=true) | join }}|{{ ps | sort(attribute='p') | map(attribute='n') | join }}";
+        assertEquals("9,10,100|100,10,9|Abc|Abc|yxz", ChatTemplate.of(src).render(List.of(), false, vars));
+        vars.put("ws", List.of("b", "a", "C"));
+        assertEquals("abC|Cab", ChatTemplate.of("{{ ws | sort | join }}|{{ ws | sort(case_sensitive=true) | join }}")
+                .render(List.of(), false, vars));
+    }
+
     @Test
     void tokenizerAppliesItsTemplate() throws IOException {
         Map<String, Object> config = Map.of("chat_template", resource("chatml.jinja"), "eos_token", "<|im_end|>");
