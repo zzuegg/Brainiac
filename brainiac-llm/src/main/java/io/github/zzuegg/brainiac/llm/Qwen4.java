@@ -748,10 +748,12 @@ public final class Qwen4 implements LanguageModel, AutoCloseable {
             Proj[] gate = new Proj[e];
             Proj[] up = new Proj[e];
             Proj[] down = new Proj[e];
+            // the routed experts are most of the model: they stay on the CPU, read in place
+            Device host = Device.cpu();
             for (int x = 0; x < e; x++) {
-                gate[x] = Proj.of(g, g.slice(p + "ffn_gate_exps.weight", x), device);
-                up[x] = Proj.of(g, g.slice(p + "ffn_up_exps.weight", x), device);
-                down[x] = Proj.of(g, g.slice(p + "ffn_down_exps.weight", x), device);
+                gate[x] = Proj.of(g, g.slice(p + "ffn_gate_exps.weight", x), host);
+                up[x] = Proj.of(g, g.slice(p + "ffn_up_exps.weight", x), host);
+                down[x] = Proj.of(g, g.slice(p + "ffn_down_exps.weight", x), host);
             }
             boolean shared = g.contains(p + "ffn_up_shexp.weight");
             return new Experts(Proj.of(g, p + "ffn_gate_inp.weight", device), gate, up, down,
