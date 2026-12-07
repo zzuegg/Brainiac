@@ -6,6 +6,7 @@ import io.github.zzuegg.brainiac.llm.Generator;
 import io.github.zzuegg.brainiac.llm.LanguageModel;
 import io.github.zzuegg.brainiac.llm.Llama;
 import io.github.zzuegg.brainiac.llm.Qwen35;
+import io.github.zzuegg.brainiac.llm.Qwen4;
 import io.github.zzuegg.brainiac.llm.Sampling;
 import io.github.zzuegg.brainiac.tensor.DType;
 import io.github.zzuegg.brainiac.tensor.Device;
@@ -107,6 +108,8 @@ public final class ChatExample {
         Llama model = null;
         if (Qwen35.reads(path)) {
             language = Qwen35.load(path, device);   // Qwen3.5 and PrismML's Bonsai: delta net layers
+        } else if (Qwen4.reads(path)) {
+            language = Qwen4.load(path, device);   // Qwen4: delta nets, hyper-connections, n-gram embeddings
         } else if (cpuExperts) {
             model = Llama.loadExpertsOnCpu(path, device, dtype, gpuExpertLayers);
             if (expertCacheGb > 0) {

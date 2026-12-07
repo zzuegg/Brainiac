@@ -572,7 +572,8 @@ public final class PretrainedTokenizer implements Tokenizer {
                 }
                 String pre = String.valueOf(meta.get("tokenizer.ggml.pre"));
                 List<String> regexes = switch (pre) {
-                    case "qwen2", "deepseek-r1-qwen", "qwen35" -> List.of(TokenizerParts.QWEN2_PATTERN);
+                    case "qwen2", "deepseek-r1-qwen" -> List.of(TokenizerParts.QWEN2_PATTERN);
+                    case "qwen35", "qwen4" -> List.of(TokenizerParts.QWEN35_PATTERN);
                     case "gpt-4o" -> List.of(TokenizerParts.GPT4O_PATTERN);
                     case "gpt-2", "gpt2", "starcoder", "refact", "olmo", "phi-2", "stablelm2" ->
                             List.of(TokenizerParts.GPT2_PATTERN);
@@ -585,7 +586,7 @@ public final class PretrainedTokenizer implements Tokenizer {
                 model.put("type", "BPE");
                 model.put("vocab", vocab);
                 model.put("merges", meta.getOrDefault("tokenizer.ggml.merges", List.of()));
-                model.put("ignore_merges", pre.equals("llama-bpe") || pre.equals("llama3"));
+                model.put("ignore_merges", pre.equals("llama-bpe") || pre.equals("llama3") || pre.equals("qwen4"));
                 root.put("added_tokens", addedTokens);
                 List<Object> pretokenizers = new ArrayList<>();
                 for (String regex : regexes) {

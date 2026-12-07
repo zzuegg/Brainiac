@@ -43,6 +43,9 @@ final class TokenizerParts {
     /** Qwen 2's pre-tokenizer pattern: Llama 3's with single digits. */
     static final String QWEN2_PATTERN = "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}"
             + "| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
+    /** Qwen 3.5's and Qwen 4's pre-tokenizer pattern: Qwen 2's with combining marks counted as letters. */
+    static final String QWEN35_PATTERN = "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?[\\p{L}\\p{M}]+|\\p{N}"
+            + "| ?[^\\s\\p{L}\\p{M}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
 
     /**
      * DeepSeek LLM's (and DeepSeek-V2's) pre-tokenizer: splits applied one after another, as

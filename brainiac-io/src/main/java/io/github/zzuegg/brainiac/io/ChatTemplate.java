@@ -1261,6 +1261,25 @@ public final class ChatTemplate {
                 yield out;
             }
             case "unique" -> new ArrayList<>(new java.util.LinkedHashSet<>(iterate(v)));
+            case "sort" -> {
+                // Jinja's sort(reverse=false, case_sensitive=false, attribute=none): stable, as Python's sorted
+                boolean reverse = truthy(kwargs.getOrDefault("reverse", args.isEmpty() ? false : args.getFirst()));
+                boolean cased = truthy(kwargs.getOrDefault("case_sensitive", args.size() > 1 ? args.get(1) : false));
+                Object attr = kwargs.getOrDefault("attribute", args.size() > 2 ? args.get(2) : null);
+                List<Object> out = new ArrayList<>(iterate(v));
+                java.util.Comparator<Object> order = (a, b) -> {
+                    Object x = attr == null ? a : path(a, str(attr));
+                    Object y = attr == null ? b : path(b, str(attr));
+                    if (x instanceof Number nx && y instanceof Number ny && !(x instanceof Boolean)) {
+                        return Double.compare(nx.doubleValue(), ny.doubleValue());
+                    }
+                    String sx = str(x);
+                    String sy = str(y);
+                    return cased ? sx.compareTo(sy) : sx.toLowerCase(Locale.ROOT).compareTo(sy.toLowerCase(Locale.ROOT));
+                };
+                out.sort(reverse ? order.reversed() : order);
+                yield out;
+            }
             case "dictsort" -> {
                 List<Object> items = (List<Object>) method(v, "items", List.of());
                 items.sort((a, b) -> str(((List<Object>) a).getFirst()).compareTo(str(((List<Object>) b).getFirst())));
@@ -1270,6 +1289,15 @@ public final class ChatTemplate {
             case "round" -> (double) Math.round(num(v));
             default -> throw new IllegalArgumentException("unsupported filter " + f.name);
         };
+    }
+
+    /** An attribute by a dotted path, as Jinja's {@code attribute=} arguments take it. */
+    private static Object path(Object v, String dotted) {
+        Object x = v;
+        for (String part : dotted.split("\\.")) {
+            x = attribute(x, part);
+        }
+        return x;
     }
 
     private static Object applySimpleFilter(String name, Object v) {
