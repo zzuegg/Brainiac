@@ -1272,6 +1272,45 @@ public final class Tensor {
         return new Tensor(outShape, device, out);
     }
 
+    /** @return whether this tensor's device supports {@link #matmulPackedGated} natively */
+    public boolean hasMatmulPackedGated() {
+        return backend().hasMatmulPackedGated();
+    }
+
+    /**
+     * Fused {@code gate} + {@code up} packed projection with optional biases and SiLU / clipped
+     * SwiGLU activation in a single backend pass.
+     *
+     * @param gateW packed gate weight {@code [k, n]}
+     * @param gateBias optional bias {@code [n]}, or {@code null}
+     * @param upW packed up weight {@code [k, n]}
+     * @param upBias optional bias {@code [n]}, or {@code null}
+     * @param swigluLimit positive clip limit for clipped SwiGLU, or {@code <= 0} for standard SiLU
+     * @return {@code [m, n]} activated hidden tensor
+     */
+    public Tensor matmulPackedGated(Tensor gateW, Tensor gateBias, Tensor upW, Tensor upBias, float swigluLimit) {
+        if (rank() != 2 || !(gateW.storage instanceof PackedStorage gp) || !(upW.storage instanceof PackedStorage up)
+                || gateW.rank() != 2 || upW.rank() != 2) {
+            throw new IllegalArgumentException("expected 2D input and packed 2D gate/up weights");
+        }
+        int m = shape.dim(0);
+        int k = shape.dim(1);
+        int n = gateW.shape.dim(1);
+        if (gateW.shape.dim(0) != k || upW.shape.dim(0) != k || upW.shape.dim(1) != n) {
+            throw new IllegalArgumentException("shape mismatch: x=" + shape + ", gate=" + gateW.shape + ", up=" + upW.shape);
+        }
+        if (!device.equals(gateW.device) || !device.equals(upW.device)
+                || (gateBias != null && !device.equals(gateBias.device))
+                || (upBias != null && !device.equals(upBias.device))) {
+            throw new IllegalArgumentException("tensors must be on the same device");
+        }
+        Shape outShape = Shape.of(m, n);
+        Storage out = backend().allocateUninitialized(outShape.size(), dtype());
+        backend().matmulPackedGated(storage(), gp, gateBias == null ? null : gateBias.storage(),
+                up, upBias == null ? null : upBias.storage(), m, k, n, swigluLimit, out);
+        return new Tensor(outShape, device, out);
+    }
+
     /**
      * Overwrites part of this tensor in place: along {@code axis}, positions {@code start} to
      * {@code start + values.dim(axis)} take {@code values}. Tensors are otherwise never

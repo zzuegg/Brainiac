@@ -556,20 +556,228 @@ final class VectorBlockKernels {
     private static float mxfp4wide(MemorySegment m, long row, float[] x, int at, int k) {
         byte[] q = row(m, row, 17 * (k / 32));
         ByteVector table = ByteVector.fromArray(B16, MXFP4, 0);
-        FloatVector acc = FloatVector.zero(F16);
-        for (int b = 0; b < k / 32; b++) {
-            int o = 17 * b;
+        return mxfp4WideRow1(q, 0, x, at, k, table);
+    }
+
+    /** Whether {@link #mxfp4Chunk} handles MXFP4 chunks directly on this CPU (512-bit AVX-512). */
+    static boolean hasMxfp4Chunk() {
+        return LANES >= 16;
+    }
+
+    /**
+     * Multiplies {@code x[m, k]} by MXFP4 rows {@code [j0, j1)} using one bulk segment copy per
+     * chunk, paired-row / multi-row fused AVX-512 kernels for {@code m <= 4}, and AVX-512 SIMD
+     * row decoding + tiled GEMM for {@code m >= 5}, writing to {@code z[i * zStride + zCol + r]}.
+     */
+    static void mxfp4Chunk(MemorySegment data, long rowBytes, float[] x, float[] z, int zStride, int zCol,
+            int m, int k, int j0, int j1, float[] decodeBuf) {
+        int count = j1 - j0;
+        int rb = Math.toIntExact(rowBytes);
+        byte[] q = row(data, j0 * rowBytes, count * rb);
+        ByteVector table = ByteVector.fromArray(B16, MXFP4, 0);
+        if (m == 1) {
+            int r = 0;
+            for (; r + 2 <= count; r += 2) {
+                mxfp4WidePair1(q, r * rb, (r + 1) * rb, x, k, table, z, zCol + r);
+            }
+            for (; r < count; r++) {
+                z[zCol + r] = mxfp4WideRow1(q, r * rb, x, 0, k, table);
+            }
+            return;
+        }
+        if (m == 2) {
+            for (int r = 0; r < count; r++) {
+                mxfp4WideRow2(q, r * rb, x, k, table, z, zStride, zCol + r);
+            }
+            return;
+        }
+        if (m == 3) {
+            for (int r = 0; r < count; r++) {
+                mxfp4WideRow3(q, r * rb, x, k, table, z, zStride, zCol + r);
+            }
+            return;
+        }
+        if (m == 4) {
+            for (int r = 0; r < count; r++) {
+                mxfp4WideRow4(q, r * rb, x, k, table, z, zStride, zCol + r);
+            }
+            return;
+        }
+        // m >= 5: SIMD-decode the whole chunk into decodeBuf and run register-tiled GEMM
+        int blocks = k / 32;
+        for (int r = 0; r < count; r++) {
+            int srcBase = r * rb;
+            int dstBase = r * k;
+            for (int b = 0; b < blocks; b++) {
+                int o = srcBase + 17 * b;
+                FloatVector dv = FloatVector.broadcast(F16, E8M0[q[o] & 0xFF]);
+                ByteVector qv = ByteVector.fromArray(B16, q, o + 1);
+                FloatVector w0 = (FloatVector) qv.and((byte) 0xF).selectFrom(table)
+                        .convertShape(VectorOperators.B2F, F16, 0);
+                FloatVector w1 = (FloatVector) qv.lanewise(VectorOperators.LSHR, 4).and((byte) 0xF).selectFrom(table)
+                        .convertShape(VectorOperators.B2F, F16, 0);
+                w0.mul(dv).intoArray(decodeBuf, dstBase + 32 * b);
+                w1.mul(dv).intoArray(decodeBuf, dstBase + 32 * b + 16);
+            }
+        }
+        tiles(x, m, k, decodeBuf, count, z, zStride, zCol);
+    }
+
+    /** Single-row AVX-512 MXFP4 dot product, 2x block-unrolled. */
+    private static float mxfp4WideRow1(byte[] q, int base, float[] x, int at, int k, ByteVector table) {
+        FloatVector acc0 = FloatVector.zero(F16);
+        FloatVector acc1 = FloatVector.zero(F16);
+        int blocks = k / 32;
+        int b = 0;
+        for (; b + 2 <= blocks; b += 2) {
+            int o0 = base + 17 * b;
+            int o1 = o0 + 17;
             int xo = at + 32 * b;
-            float d = E8M0[q[o] & 0xFF];
+            ByteVector qv0 = ByteVector.fromArray(B16, q, o0 + 1);
+            FloatVector w00 = (FloatVector) qv0.and((byte) 0xF).selectFrom(table)
+                    .convertShape(VectorOperators.B2F, F16, 0);
+            FloatVector w01 = (FloatVector) qv0.lanewise(VectorOperators.LSHR, 4).and((byte) 0xF).selectFrom(table)
+                    .convertShape(VectorOperators.B2F, F16, 0);
+            FloatVector s0 = w00.mul(FloatVector.fromArray(F16, x, xo));
+            s0 = w01.fma(FloatVector.fromArray(F16, x, xo + 16), s0);
+            acc0 = s0.fma(FloatVector.broadcast(F16, E8M0[q[o0] & 0xFF]), acc0);
+
+            ByteVector qv1 = ByteVector.fromArray(B16, q, o1 + 1);
+            FloatVector w10 = (FloatVector) qv1.and((byte) 0xF).selectFrom(table)
+                    .convertShape(VectorOperators.B2F, F16, 0);
+            FloatVector w11 = (FloatVector) qv1.lanewise(VectorOperators.LSHR, 4).and((byte) 0xF).selectFrom(table)
+                    .convertShape(VectorOperators.B2F, F16, 0);
+            FloatVector s1 = w10.mul(FloatVector.fromArray(F16, x, xo + 32));
+            s1 = w11.fma(FloatVector.fromArray(F16, x, xo + 48), s1);
+            acc1 = s1.fma(FloatVector.broadcast(F16, E8M0[q[o1] & 0xFF]), acc1);
+        }
+        for (; b < blocks; b++) {
+            int o = base + 17 * b;
+            int xo = at + 32 * b;
             ByteVector qv = ByteVector.fromArray(B16, q, o + 1);
-            FloatVector w0 = (FloatVector) qv.and((byte) 0xF).selectFrom(table).convertShape(VectorOperators.B2F, F16, 0);
+            FloatVector w0 = (FloatVector) qv.and((byte) 0xF).selectFrom(table)
+                    .convertShape(VectorOperators.B2F, F16, 0);
             FloatVector w1 = (FloatVector) qv.lanewise(VectorOperators.LSHR, 4).and((byte) 0xF).selectFrom(table)
                     .convertShape(VectorOperators.B2F, F16, 0);
             FloatVector s = w0.mul(FloatVector.fromArray(F16, x, xo));
             s = w1.fma(FloatVector.fromArray(F16, x, xo + 16), s);
-            acc = s.fma(FloatVector.broadcast(F16, d), acc);
+            acc0 = s.fma(FloatVector.broadcast(F16, E8M0[q[o] & 0xFF]), acc0);
         }
-        return acc.reduceLanes(VectorOperators.ADD);
+        return acc0.add(acc1).reduceLanes(VectorOperators.ADD);
+    }
+
+    /** Two output rows at once for m=1: shares x loads and interleaves two independent FMA chains. */
+    private static void mxfp4WidePair1(byte[] q, int base0, int base1, float[] x, int k, ByteVector table, float[] z,
+            int j) {
+        FloatVector acc0 = FloatVector.zero(F16);
+        FloatVector acc1 = FloatVector.zero(F16);
+        int blocks = k / 32;
+        for (int b = 0; b < blocks; b++) {
+            int xo = 32 * b;
+            FloatVector x0 = FloatVector.fromArray(F16, x, xo);
+            FloatVector x1 = FloatVector.fromArray(F16, x, xo + 16);
+
+            int o0 = base0 + 17 * b;
+            ByteVector qv0 = ByteVector.fromArray(B16, q, o0 + 1);
+            FloatVector w00 = (FloatVector) qv0.and((byte) 0xF).selectFrom(table)
+                    .convertShape(VectorOperators.B2F, F16, 0);
+            FloatVector w01 = (FloatVector) qv0.lanewise(VectorOperators.LSHR, 4).and((byte) 0xF).selectFrom(table)
+                    .convertShape(VectorOperators.B2F, F16, 0);
+            FloatVector s0 = w01.fma(x1, w00.mul(x0));
+            acc0 = s0.fma(FloatVector.broadcast(F16, E8M0[q[o0] & 0xFF]), acc0);
+
+            int o1 = base1 + 17 * b;
+            ByteVector qv1 = ByteVector.fromArray(B16, q, o1 + 1);
+            FloatVector w10 = (FloatVector) qv1.and((byte) 0xF).selectFrom(table)
+                    .convertShape(VectorOperators.B2F, F16, 0);
+            FloatVector w11 = (FloatVector) qv1.lanewise(VectorOperators.LSHR, 4).and((byte) 0xF).selectFrom(table)
+                    .convertShape(VectorOperators.B2F, F16, 0);
+            FloatVector s1 = w11.fma(x1, w10.mul(x0));
+            acc1 = s1.fma(FloatVector.broadcast(F16, E8M0[q[o1] & 0xFF]), acc1);
+        }
+        z[j] = acc0.reduceLanes(VectorOperators.ADD);
+        z[j + 1] = acc1.reduceLanes(VectorOperators.ADD);
+    }
+
+    /** Multi-row AVX-512 MXFP4 dot product for m=2: decodes each weight block once. */
+    private static void mxfp4WideRow2(byte[] q, int base, float[] x, int k, ByteVector table, float[] z, int n, int j) {
+        FloatVector a0 = FloatVector.zero(F16);
+        FloatVector a1 = FloatVector.zero(F16);
+        int blocks = k / 32;
+        for (int b = 0; b < blocks; b++) {
+            int o = base + 17 * b;
+            int xo = 32 * b;
+            FloatVector dv = FloatVector.broadcast(F16, E8M0[q[o] & 0xFF]);
+            ByteVector qv = ByteVector.fromArray(B16, q, o + 1);
+            FloatVector w0 = (FloatVector) qv.and((byte) 0xF).selectFrom(table)
+                    .convertShape(VectorOperators.B2F, F16, 0);
+            FloatVector w1 = (FloatVector) qv.lanewise(VectorOperators.LSHR, 4).and((byte) 0xF).selectFrom(table)
+                    .convertShape(VectorOperators.B2F, F16, 0);
+            a0 = w1.fma(FloatVector.fromArray(F16, x, xo + 16), w0.mul(FloatVector.fromArray(F16, x, xo))).fma(dv, a0);
+            a1 = w1.fma(FloatVector.fromArray(F16, x, k + xo + 16), w0.mul(FloatVector.fromArray(F16, x, k + xo)))
+                    .fma(dv, a1);
+        }
+        z[j] = a0.reduceLanes(VectorOperators.ADD);
+        z[n + j] = a1.reduceLanes(VectorOperators.ADD);
+    }
+
+    /** Multi-row AVX-512 MXFP4 dot product for m=3: decodes each weight block once. */
+    private static void mxfp4WideRow3(byte[] q, int base, float[] x, int k, ByteVector table, float[] z, int n, int j) {
+        FloatVector a0 = FloatVector.zero(F16);
+        FloatVector a1 = FloatVector.zero(F16);
+        FloatVector a2 = FloatVector.zero(F16);
+        int k2 = 2 * k;
+        int blocks = k / 32;
+        for (int b = 0; b < blocks; b++) {
+            int o = base + 17 * b;
+            int xo = 32 * b;
+            FloatVector dv = FloatVector.broadcast(F16, E8M0[q[o] & 0xFF]);
+            ByteVector qv = ByteVector.fromArray(B16, q, o + 1);
+            FloatVector w0 = (FloatVector) qv.and((byte) 0xF).selectFrom(table)
+                    .convertShape(VectorOperators.B2F, F16, 0);
+            FloatVector w1 = (FloatVector) qv.lanewise(VectorOperators.LSHR, 4).and((byte) 0xF).selectFrom(table)
+                    .convertShape(VectorOperators.B2F, F16, 0);
+            a0 = w1.fma(FloatVector.fromArray(F16, x, xo + 16), w0.mul(FloatVector.fromArray(F16, x, xo))).fma(dv, a0);
+            a1 = w1.fma(FloatVector.fromArray(F16, x, k + xo + 16), w0.mul(FloatVector.fromArray(F16, x, k + xo)))
+                    .fma(dv, a1);
+            a2 = w1.fma(FloatVector.fromArray(F16, x, k2 + xo + 16), w0.mul(FloatVector.fromArray(F16, x, k2 + xo)))
+                    .fma(dv, a2);
+        }
+        z[j] = a0.reduceLanes(VectorOperators.ADD);
+        z[n + j] = a1.reduceLanes(VectorOperators.ADD);
+        z[2 * n + j] = a2.reduceLanes(VectorOperators.ADD);
+    }
+
+    /** Multi-row AVX-512 MXFP4 dot product for m=4: decodes each weight block once. */
+    private static void mxfp4WideRow4(byte[] q, int base, float[] x, int k, ByteVector table, float[] z, int n, int j) {
+        FloatVector a0 = FloatVector.zero(F16);
+        FloatVector a1 = FloatVector.zero(F16);
+        FloatVector a2 = FloatVector.zero(F16);
+        FloatVector a3 = FloatVector.zero(F16);
+        int k2 = 2 * k;
+        int k3 = 3 * k;
+        int blocks = k / 32;
+        for (int b = 0; b < blocks; b++) {
+            int o = base + 17 * b;
+            int xo = 32 * b;
+            FloatVector dv = FloatVector.broadcast(F16, E8M0[q[o] & 0xFF]);
+            ByteVector qv = ByteVector.fromArray(B16, q, o + 1);
+            FloatVector w0 = (FloatVector) qv.and((byte) 0xF).selectFrom(table)
+                    .convertShape(VectorOperators.B2F, F16, 0);
+            FloatVector w1 = (FloatVector) qv.lanewise(VectorOperators.LSHR, 4).and((byte) 0xF).selectFrom(table)
+                    .convertShape(VectorOperators.B2F, F16, 0);
+            a0 = w1.fma(FloatVector.fromArray(F16, x, xo + 16), w0.mul(FloatVector.fromArray(F16, x, xo))).fma(dv, a0);
+            a1 = w1.fma(FloatVector.fromArray(F16, x, k + xo + 16), w0.mul(FloatVector.fromArray(F16, x, k + xo)))
+                    .fma(dv, a1);
+            a2 = w1.fma(FloatVector.fromArray(F16, x, k2 + xo + 16), w0.mul(FloatVector.fromArray(F16, x, k2 + xo)))
+                    .fma(dv, a2);
+            a3 = w1.fma(FloatVector.fromArray(F16, x, k3 + xo + 16), w0.mul(FloatVector.fromArray(F16, x, k3 + xo)))
+                    .fma(dv, a3);
+        }
+        z[j] = a0.reduceLanes(VectorOperators.ADD);
+        z[n + j] = a1.reduceLanes(VectorOperators.ADD);
+        z[2 * n + j] = a2.reduceLanes(VectorOperators.ADD);
+        z[3 * n + j] = a3.reduceLanes(VectorOperators.ADD);
     }
 
     /**

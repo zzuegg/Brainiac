@@ -393,6 +393,94 @@ public final class CpuBackend implements Backend {
     }
 
     @Override
+    public boolean hasMatmulPackedGated() {
+        return true;
+    }
+
+    private static float[] biasData(Storage s) {
+        if (s == null) {
+            return null;
+        }
+        CpuStorage c = cpu(s);
+        if (c.data != null) {
+            return c.data;
+        }
+        double[] d = c.read();
+        float[] f = new float[d.length];
+        for (int i = 0; i < d.length; i++) {
+            f[i] = (float) d[i];
+        }
+        return f;
+    }
+
+    @Override
+    public void matmulPackedGated(Storage a, PackedStorage gateW, Storage gateBias, PackedStorage upW,
+            Storage upBias, int m, int k, int n, float swigluLimit, Storage out) {
+        if (gateW instanceof GgmlBlocks gb && upW instanceof GgmlBlocks ub && m <= BLOCK_ROWS && !wide(a, out)) {
+            float[] rawX = data(a);
+            float[] xGate = BlockKernels.inputs(rawX, gb, m, SIMD);
+            float[] xUp = gb.format().equals(ub.format()) ? xGate : BlockKernels.inputs(rawX, ub, m, SIMD);
+            float[] gBias = biasData(gateBias);
+            float[] uBias = biasData(upBias);
+            float[] z = data(out);
+            int chunks = Math.ceilDiv(n, BlockKernels.CHUNK);
+            Parallel.forRange(chunks, 4L * (m + 16) * k * BlockKernels.CHUNK, (from, to) -> {
+                for (int c = from; c < to; c++) {
+                    int j0 = c * BlockKernels.CHUNK;
+                    BlockKernels.matmulGated(xGate, gb, gBias, xUp, ub, uBias, z, m, j0,
+                            Math.min(n, j0 + BlockKernels.CHUNK), swigluLimit, SIMD);
+                }
+            });
+            return;
+        }
+        // Fallback for non-GgmlBlocks or large/wide matrices
+        Storage gs = allocateUninitialized((long) m * n, out.dtype());
+        Storage us = allocateUninitialized((long) m * n, out.dtype());
+        matmulPacked(a, gateW, m, k, n, gs);
+        matmulPacked(a, upW, m, k, n, us);
+        float[] g = biasData(gs);
+        float[] u = biasData(us);
+        float[] gb = biasData(gateBias);
+        float[] ub = biasData(upBias);
+        float[] z = wide(a, out) ? new float[m * n] : data(out);
+        if (swigluLimit > 0f) {
+            for (int r = 0; r < m; r++) {
+                int base = r * n;
+                for (int i = 0; i < n; i++) {
+                    float gv = g[base + i] + (gb == null ? 0f : gb[i]);
+                    if (gv > swigluLimit) {
+                        gv = swigluLimit;
+                    }
+                    float uv = u[base + i] + (ub == null ? 0f : ub[i]);
+                    if (uv < -swigluLimit) {
+                        uv = -swigluLimit;
+                    } else if (uv > swigluLimit) {
+                        uv = swigluLimit;
+                    }
+                    z[base + i] = (uv + 1f) * (gv / (1f + (float) Math.exp(-1.702f * gv)));
+                }
+            }
+        } else {
+            for (int r = 0; r < m; r++) {
+                int base = r * n;
+                for (int i = 0; i < n; i++) {
+                    float gv = g[base + i] + (gb == null ? 0f : gb[i]);
+                    float uv = u[base + i] + (ub == null ? 0f : ub[i]);
+                    z[base + i] = (gv / (1f + (float) Math.exp(-gv))) * uv;
+                }
+            }
+        }
+        if (wide(a, out)) {
+            CpuStorage co = cpu(out);
+            double[] dst = co.target();
+            for (int i = 0; i < z.length; i++) {
+                dst[i] = z[i];
+            }
+            co.write(dst);
+        }
+    }
+
+    @Override
     public void matmulBatched(Storage a, Storage b, int batch, int m, int k, int n, Storage out) {
         if (wide(a, b, out)) {
             CpuStorage o = cpu(out);

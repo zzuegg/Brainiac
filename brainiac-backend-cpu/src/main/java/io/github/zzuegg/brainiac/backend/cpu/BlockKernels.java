@@ -19,6 +19,7 @@ final class BlockKernels {
     static final int CHUNK = 16;
 
     private static final ThreadLocal<float[]> ROW = ThreadLocal.withInitial(() -> new float[0]);
+    private static final ThreadLocal<float[]> UP_TILE = ThreadLocal.withInitial(() -> new float[0]);
 
     private BlockKernels() {
     }
@@ -45,8 +46,29 @@ final class BlockKernels {
      * #inputs} gives it) and {@code z} {@code [m, n]}, row-major.
      */
     static void matmul(float[] x, GgmlBlocks w, float[] z, int m, int j0, int j1, boolean simd) {
+        matmulInto(x, w, z, w.cols(), j0, m, j0, j1, simd);
+    }
+
+    /**
+     * Outputs {@code [j0, j1)} of {@code x * w} into {@code z} with row stride {@code zStride}
+     * starting at column {@code zCol}.
+     */
+    private static void matmulInto(float[] x, GgmlBlocks w, float[] z, int zStride, int zCol, int m, int j0, int j1,
+            boolean simd) {
         int k = w.rows();
-        int n = w.cols();
+        if (simd && w.format().equals("MXFP4") && VectorBlockKernels.hasMxfp4Chunk()) {
+            float[] decodeBuf = null;
+            if (m >= TILED_ROWS) {
+                decodeBuf = ROW.get();
+                int count = j1 - j0;
+                if (decodeBuf.length < count * k) {
+                    decodeBuf = new float[Math.max(count, CHUNK) * k];
+                    ROW.set(decodeBuf);
+                }
+            }
+            VectorBlockKernels.mxfp4Chunk(w.data(), w.rowBytes(), x, z, zStride, zCol, m, k, j0, j1, decodeBuf);
+            return;
+        }
         if (fused(w, m, simd)) {
             // multiplied straight from the blocks: no row of floats written and read back
             // (x as inputs(..) gives it)
@@ -54,8 +76,9 @@ final class BlockKernels {
             long rowBytes = w.rowBytes();
             String format = w.format();
             for (int j = j0; j < j1; j++) {
+                int col = zCol + (j - j0);
                 for (int i = 0; i < m; i++) {
-                    z[i * n + j] = VectorBlockKernels.dot(format, data, j * rowBytes, x, i * k, k);
+                    z[i * zStride + col] = VectorBlockKernels.dot(format, data, j * rowBytes, x, i * k, k);
                 }
             }
             return;
@@ -71,7 +94,7 @@ final class BlockKernels {
             for (int j = j0; j < j1; j++) {
                 w.decodeRow(j, rows, (j - j0) * k);
             }
-            VectorBlockKernels.tiles(x, m, k, rows, count, z, n, j0);
+            VectorBlockKernels.tiles(x, m, k, rows, count, z, zStride, zCol);
             return;
         }
         float[] row = ROW.get();
@@ -81,8 +104,58 @@ final class BlockKernels {
         }
         for (int j = j0; j < j1; j++) {
             w.decodeRow(j, row);
+            int col = zCol + (j - j0);
             for (int i = 0; i < m; i++) {
-                z[i * n + j] = simd ? VectorBlockKernels.dot(x, i * k, row, k) : dot(x, i * k, row, k);
+                z[i * zStride + col] = simd ? VectorBlockKernels.dot(x, i * k, row, k) : dot(x, i * k, row, k);
+            }
+        }
+    }
+
+    /**
+     * Fused outputs {@code [j0, j1)} of {@code gate} and {@code up} with optional biases and
+     * SiLU / clipped SwiGLU activation, writing straight into {@code z[m, n]} inside one
+     * parallel worker chunk.
+     */
+    static void matmulGated(float[] xGate, GgmlBlocks gate, float[] gBias, float[] xUp, GgmlBlocks up, float[] uBias,
+            float[] z, int m, int j0, int j1, float swigluLimit, boolean simd) {
+        int n = gate.cols();
+        int count = j1 - j0;
+        matmulInto(xGate, gate, z, n, j0, m, j0, j1, simd);
+        float[] upBuf = UP_TILE.get();
+        if (upBuf.length < m * count) {
+            upBuf = new float[m * Math.max(count, CHUNK)];
+            UP_TILE.set(upBuf);
+        }
+        matmulInto(xUp, up, upBuf, count, 0, m, j0, j1, simd);
+        if (swigluLimit > 0f) {
+            for (int i = 0; i < m; i++) {
+                int zb = i * n + j0;
+                int ub = i * count;
+                for (int r = 0; r < count; r++) {
+                    int col = j0 + r;
+                    float gv = z[zb + r] + (gBias == null ? 0f : gBias[col]);
+                    if (gv > swigluLimit) {
+                        gv = swigluLimit;
+                    }
+                    float uv = upBuf[ub + r] + (uBias == null ? 0f : uBias[col]);
+                    if (uv < -swigluLimit) {
+                        uv = -swigluLimit;
+                    } else if (uv > swigluLimit) {
+                        uv = swigluLimit;
+                    }
+                    z[zb + r] = (uv + 1f) * (gv / (1f + (float) Math.exp(-1.702f * gv)));
+                }
+            }
+        } else {
+            for (int i = 0; i < m; i++) {
+                int zb = i * n + j0;
+                int ub = i * count;
+                for (int r = 0; r < count; r++) {
+                    int col = j0 + r;
+                    float gv = z[zb + r] + (gBias == null ? 0f : gBias[col]);
+                    float uv = upBuf[ub + r] + (uBias == null ? 0f : uBias[col]);
+                    z[zb + r] = (gv / (1f + (float) Math.exp(-gv))) * uv;
+                }
             }
         }
     }

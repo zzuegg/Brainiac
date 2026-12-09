@@ -569,6 +569,34 @@ public interface Backend {
         throw new UnsupportedOperationException(name() + " does not implement matmulPackedIndexed");
     }
 
+    /** @return whether this backend implements {@link #matmulPackedGated} natively */
+    default boolean hasMatmulPackedGated() {
+        return false;
+    }
+
+    /**
+     * Fused gated feed-forward projection on packed weights: computes
+     * {@code gate = a * gateW + gateBias}, {@code up = a * upW + upBias}, and writes either
+     * standard SiLU-gated {@code silu(gate) * up} ({@code swigluLimit <= 0}) or clipped
+     * {@code (clamp(up, -L, L) + 1) * (min(gate, L) * sigmoid(1.702 * min(gate, L)))}
+     * ({@code swigluLimit > 0}) into {@code out} in one parallel pass.
+     *
+     * @param a input {@code [m, k]}
+     * @param gateW packed gate weight {@code [k, n]}
+     * @param gateBias optional bias {@code [n]}, or {@code null}
+     * @param upW packed up weight {@code [k, n]}
+     * @param upBias optional bias {@code [n]}, or {@code null}
+     * @param m input rows
+     * @param k inner width
+     * @param n output width
+     * @param swigluLimit positive clip limit for clipped SwiGLU, or {@code <= 0} for standard SiLU
+     * @param out output storage {@code [m, n]}
+     */
+    default void matmulPackedGated(Storage a, PackedStorage gateW, Storage gateBias, PackedStorage upW,
+            Storage upBias, int m, int k, int n, float swigluLimit, Storage out) {
+        throw new UnsupportedOperationException(name() + " does not implement matmulPackedGated");
+    }
+
     // ---------------------------------------------------------------- rows quantized to 8 bits
 
     /**

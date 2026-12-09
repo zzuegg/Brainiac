@@ -2767,18 +2767,83 @@ public final class Llama implements LanguageModel {
      * back. One wait for the GPU per block, where routing there and copying the tokens took
      * two. The shared expert stays on the model's device, queued first.
      */
+    private static final boolean MOE_PROFILE = Boolean.getBoolean("brainiac.llm.moeProfile");
+    private static final long[] MOE_NS = new long[16];
+    static {
+        if (MOE_PROFILE) {
+            Runtime.getRuntime().addShutdownHook(new Thread(() -> {
+                System.err.printf(java.util.Locale.ROOT,
+                        "MOE_PROFILE (ms):%n"
+                        + "  prefill (n>1): calls=%d toHome=%.1f router=%.1f gpuCache=%.1f readAhead=%.1f prefetch=%.1f cpuExperts=%.1f toDev=%.1f%n"
+                        + "  decode  (n=1): calls=%d toHome=%.1f router=%.1f gpuCache=%.1f readAhead=%.1f prefetch=%.1f cpuExperts=%.1f toDev=%.1f%n",
+                        MOE_NS[0], MOE_NS[1] / 1e6, MOE_NS[2] / 1e6, MOE_NS[3] / 1e6, MOE_NS[4] / 1e6,
+                        MOE_NS[5] / 1e6, MOE_NS[6] / 1e6, MOE_NS[7] / 1e6,
+                        MOE_NS[8], MOE_NS[9] / 1e6, MOE_NS[10] / 1e6, MOE_NS[11] / 1e6, MOE_NS[12] / 1e6,
+                        MOE_NS[13] / 1e6, MOE_NS[14] / 1e6, MOE_NS[15] / 1e6);
+            }));
+        }
+    }
+
     private Var expertsAtHome(Experts m, Var flat, Device home) {
         LlamaConfig.Moe moe = config.extras().moe();
         LlamaConfig.Routing routing = moe.routing();
         int n = flat.shape().dim(0);
+        int pOff = n == 1 ? 8 : 0;
+        long t0 = MOE_PROFILE ? System.nanoTime() : 0;
+        if (MOE_PROFILE) MOE_NS[pOff]++;
         int count = moe.experts();
         int k = moe.perToken();
         Device dev = flat.value().device();
         Var shared = m.sharedGate() == null ? null : sharedExpert(m, flat);
-        Tensor x = flat.value().to(home).to(DType.FLOAT32);
-        Router r = routers.computeIfAbsent(m, e -> new Router(e.router(), home, e.choiceBias()));
-        float[] p = scores(apply(r.linear, x).to(DType.FLOAT32).toArray(), n, count, routing.sigmoid());
-        int[] chosen = Functional.chooseExperts(p, r.choiceBias, n, count, k, groups(routing));
+        boolean gpuRoute = home.equals(Device.cpu()) && m.router().weight.value().device().equals(dev);
+        Experts next = READ_AHEAD && n <= 4 ? nextExperts(m) : null;
+        boolean gpuNextRoute = gpuRoute && next != null && next.gate()[0].mapped != null
+                && next.router().weight.value().device().equals(dev);
+        Tensor x;
+        float[] p;
+        float[] nextP = null;
+        long t1;
+        if (gpuRoute) {
+            int hidden = flat.shape().dim(1);
+            Tensor xF32 = flat.value().dtype() == DType.FLOAT32 ? flat.value() : flat.value().to(DType.FLOAT32);
+            Tensor rLogits = apply(m.router(), flat.value()).to(DType.FLOAT32);
+            Tensor packed;
+            if (gpuNextRoute) {
+                Tensor nLogits = apply(next.router(), flat.value()).to(DType.FLOAT32);
+                packed = Tensor.concat(-1, xF32, rLogits, nLogits);
+            } else {
+                packed = Tensor.concat(-1, xF32, rLogits);
+            }
+            float[] all = packed.to(home).toArray();
+            t1 = MOE_PROFILE ? System.nanoTime() : 0;
+            if (MOE_PROFILE) MOE_NS[pOff + 1] += t1 - t0;
+            int stride = hidden + count + (gpuNextRoute ? count : 0);
+            float[] xArr = new float[n * hidden];
+            float[] rArr = new float[n * count];
+            float[] nArr = gpuNextRoute ? new float[n * count] : null;
+            for (int t = 0; t < n; t++) {
+                int base = t * stride;
+                System.arraycopy(all, base, xArr, t * hidden, hidden);
+                System.arraycopy(all, base + hidden, rArr, t * count, count);
+                if (nArr != null) {
+                    System.arraycopy(all, base + hidden + count, nArr, t * count, count);
+                }
+            }
+            x = Tensor.of(Shape.of(n, hidden), xArr, home);
+            p = scores(rArr, n, count, routing.sigmoid());
+            if (nArr != null) {
+                nextP = scores(nArr, n, count, routing.sigmoid());
+            }
+        } else {
+            x = flat.value().to(home).to(DType.FLOAT32);
+            t1 = MOE_PROFILE ? System.nanoTime() : 0;
+            if (MOE_PROFILE) MOE_NS[pOff + 1] += t1 - t0;
+            Router r = routers.computeIfAbsent(m, e -> new Router(e.router(), home, e.choiceBias()));
+            p = scores(apply(r.linear, x).to(DType.FLOAT32).toArray(), n, count, routing.sigmoid());
+        }
+        float[] choiceBias = m.choiceBias() == null ? null
+                : choiceBiases.computeIfAbsent(m.choiceBias().value(), Tensor::toArray);
+        int[] chosen = Functional.chooseExperts(p, choiceBias, n, count, k, groups(routing));
         float[] w = new float[n * k];
         for (int t = 0; t < n; t++) {
             double total = 0;
@@ -2794,6 +2859,8 @@ public final class Llama implements LanguageModel {
                 w[t * k + j] *= routing.scale();
             }
         }
+        long t2 = MOE_PROFILE ? System.nanoTime() : 0;
+        if (MOE_PROFILE) MOE_NS[pOff + 2] += t2 - t1;
         // experts with a copy here run here, queued and flushed BEFORE readAhead/prefetch/CPU work
         int[] rest = chosen;
         Tensor near = null;
@@ -2847,16 +2914,58 @@ public final class Llama implements LanguageModel {
             Tensor.evaluate(List.of(near));
             dev.flush();
         }
-        readAhead(m, x, chosen, home);
+        long t3 = MOE_PROFILE ? System.nanoTime() : 0;
+        if (MOE_PROFILE) MOE_NS[pOff + 3] += t3 - t2;
+        readAhead(m, x, nextP, chosen, home);
+        long t4 = MOE_PROFILE ? System.nanoTime() : 0;
+        if (MOE_PROFILE) MOE_NS[pOff + 4] += t4 - t3;
         Var out = null;
         if (anyCold) {
             prefetch(m, rest);
+            long t5 = MOE_PROFILE ? System.nanoTime() : 0;
+            if (MOE_PROFILE) MOE_NS[pOff + 5] += t5 - t4;
             boolean fuseCpu = home.equals(Device.cpu())
                     && (moe.swigluLimit() > 0 || config.extras().activation() == ActivationOp.SILU);
-            Tensor y = Functional.routedExpertsAtOnce(x, rest, w, k, e -> xe -> apply(m.down()[e],
-                    fuseCpu ? gatedLinearCpu(xe, m.gate()[e], m.up()[e])
-                            : gated(apply(m.gate()[e], xe), apply(m.up()[e], xe))));
+            Tensor y;
+            if (n == 1 && fuseCpu) {
+                float[] sum = null;
+                int outDim = 0;
+                for (int s = 0; s < k; s++) {
+                    int e = rest[s];
+                    if (e < 0) {
+                        continue;
+                    }
+                    Tensor h = gatedLinearCpu(x, m.gate()[e], m.up()[e]);
+                    Linear down = m.down()[e];
+                    float[] vals = h.matmul(down.weight.value()).toArray();
+                    float[] db = down.bias == null ? null
+                            : cpuBiases.computeIfAbsent(down.bias.value(), Tensor::toArray);
+                    float ws = w[s];
+                    if (sum == null) {
+                        outDim = vals.length;
+                        sum = new float[outDim];
+                    }
+                    if (db != null) {
+                        for (int c = 0; c < outDim; c++) {
+                            sum[c] = Math.fma(ws, vals[c] + db[c], sum[c]);
+                        }
+                    } else {
+                        for (int c = 0; c < outDim; c++) {
+                            sum[c] = Math.fma(ws, vals[c], sum[c]);
+                        }
+                    }
+                }
+                y = Tensor.of(Shape.of(1, outDim), sum, home);
+            } else {
+                y = Functional.routedExpertsAtOnce(x, rest, w, k, e -> xe -> fuseCpu
+                        ? downLinearCpu(gatedLinearCpu(xe, m.gate()[e], m.up()[e]), m.down()[e])
+                        : apply(m.down()[e], gated(apply(m.gate()[e], xe), apply(m.up()[e], xe))));
+            }
+            long t6 = MOE_PROFILE ? System.nanoTime() : 0;
+            if (MOE_PROFILE) MOE_NS[pOff + 6] += t6 - t5;
             out = Var.of(y.to(dev).to(flat.value().dtype()));
+            long t7 = MOE_PROFILE ? System.nanoTime() : 0;
+            if (MOE_PROFILE) MOE_NS[pOff + 7] += t7 - t6;
         }
         if (near != null) {
             Var v = Var.of(near.to(flat.value().dtype()));
@@ -3030,17 +3139,29 @@ public final class Llama implements LanguageModel {
     /** Cached host copies of CPU expert bias vectors, keyed by their tensor. */
     private final Map<Tensor, float[]> cpuBiases = new java.util.concurrent.ConcurrentHashMap<>();
 
-    /** Fuses gate/up bias addition and SwiGLU/clipped-SwiGLU into one CPU pass (eliminates 2 add dispatches/expert). */
+    /** Cached float32 CPU bias tensors for fused packed gated matmul. */
+    private final Map<Tensor, Tensor> cpuBiasTensors = new java.util.concurrent.ConcurrentHashMap<>();
+
+    /** Fuses gate/up projections, bias addition, and SwiGLU/clipped-SwiGLU into one parallel CPU pass. */
     private Tensor gatedLinearCpu(Tensor xe, Linear gate, Linear up) {
-        Tensor gt = xe.matmul(gate.weight.value());
-        Tensor ut = xe.matmul(up.weight.value());
+        float limit = config.extras().moe().swigluLimit();
+        Tensor gw = gate.weight.value();
+        Tensor uw = up.weight.value();
+        if (xe.hasMatmulPackedGated() && gw.isPacked() && uw.isPacked()) {
+            Tensor gb = gate.bias == null ? null : cpuBiasTensors.computeIfAbsent(gate.bias.value(),
+                    t -> t.dtype() == DType.FLOAT32 ? t : t.to(DType.FLOAT32));
+            Tensor ub = up.bias == null ? null : cpuBiasTensors.computeIfAbsent(up.bias.value(),
+                    t -> t.dtype() == DType.FLOAT32 ? t : t.to(DType.FLOAT32));
+            return xe.matmulPackedGated(gw, gb, uw, ub, limit);
+        }
+        Tensor gt = xe.matmul(gw);
+        Tensor ut = xe.matmul(uw);
         float[] g = gt.toArray();
         float[] u = ut.toArray();
         float[] gb = gate.bias == null ? null : cpuBiases.computeIfAbsent(gate.bias.value(), Tensor::toArray);
         float[] ub = up.bias == null ? null : cpuBiases.computeIfAbsent(up.bias.value(), Tensor::toArray);
         int cols = gt.shape().dim(1);
         int rows = gt.shape().dim(0);
-        float limit = config.extras().moe().swigluLimit();
         float[] out = new float[g.length];
         if (limit > 0) {
             for (int r = 0; r < rows; r++) {
@@ -3070,6 +3191,25 @@ public final class Llama implements LanguageModel {
             }
         }
         return Tensor.of(gt.shape(), out, Device.cpu());
+    }
+
+    /** Down projection on CPU with bias fused directly into a single pass without a separate Tensor.add dispatch. */
+    private Tensor downLinearCpu(Tensor xe, Linear down) {
+        Tensor y = xe.matmul(down.weight.value());
+        if (down.bias == null) {
+            return y;
+        }
+        float[] vals = y.toArray();
+        float[] db = cpuBiases.computeIfAbsent(down.bias.value(), Tensor::toArray);
+        int cols = db.length;
+        int rows = vals.length / cols;
+        for (int r = 0; r < rows; r++) {
+            int base = r * cols;
+            for (int c = 0; c < cols; c++) {
+                vals[base + c] += db[c];
+            }
+        }
+        return Tensor.of(y.shape(), vals, Device.cpu());
     }
 
     /** As {@link #gated(Var, Var)}, on plain tensors. */
@@ -3125,7 +3265,7 @@ public final class Llama implements LanguageModel {
      * for experts read when chosen. Only while decoding a few tokens at once, where a step
      * waits on a few experts; {@code -Dbrainiac.expertReadAhead=false} turns it off.
      */
-    private void readAhead(Experts m, Tensor x, int[] chosen, Device home) {
+    private void readAhead(Experts m, Tensor x, float[] nextP, int[] chosen, Device home) {
         int[] guess = guessed.remove(m);
         if (guess != null) {
             boolean[] was = new boolean[m.gate().length];
@@ -3147,9 +3287,18 @@ public final class Llama implements LanguageModel {
         LlamaConfig.Moe moe = config.extras().moe();
         LlamaConfig.Routing routing = moe.routing();
         int count = moe.experts();
-        Router r = routers.computeIfAbsent(next, e -> new Router(e.router(), home, e.choiceBias()));
-        float[] p = scores(apply(r.linear, x).to(DType.FLOAT32).toArray(), n, count, routing.sigmoid());
-        int[] g = Functional.chooseExperts(p, r.choiceBias, n, count, moe.perToken(), groups(routing));
+        float[] p;
+        float[] nextBias;
+        if (nextP != null) {
+            p = nextP;
+            nextBias = next.choiceBias() == null ? null
+                    : choiceBiases.computeIfAbsent(next.choiceBias().value(), Tensor::toArray);
+        } else {
+            Router r = routers.computeIfAbsent(next, e -> new Router(e.router(), home, e.choiceBias()));
+            p = scores(apply(r.linear, x).to(DType.FLOAT32).toArray(), n, count, routing.sigmoid());
+            nextBias = r.choiceBias;
+        }
+        int[] g = Functional.chooseExperts(p, nextBias, n, count, moe.perToken(), groups(routing));
         guessed.put(next, g);
         List<GgmlBlocks> used = new ArrayList<>();
         boolean[] seen = new boolean[count];
