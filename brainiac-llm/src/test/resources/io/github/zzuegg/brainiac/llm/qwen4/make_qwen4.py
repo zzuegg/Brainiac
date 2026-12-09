@@ -5,10 +5,15 @@
 # The indexer's budget covers every token, so its attention is dense; token 1 is the end of text,
 # which resets the n-gram windows.
 #   python make_qwen4.py <llama.cpp checkout> <out dir>
+#
+# model-q8.gguf, for the experts on a GPU (their widths a multiple of Q8_0's block), is the model
+# written with the argument experts32 and then llama-quantize's: llama-quantize model.gguf
+# model-q8.gguf q8_0
 import os, sys, tempfile
 import torch
 
 LLAMA, OUT = sys.argv[1], sys.argv[2]
+EXPERT_WIDTH = 32 if sys.argv[3:] == ["experts32"] else 16
 sys.path[:0] = [LLAMA, os.path.join(LLAMA, "gguf-py")]
 import gguf
 from transformers import Qwen4ExpForCausalLM, Qwen4ExpTextConfig
@@ -20,7 +25,7 @@ torch.manual_seed(7)
 cfg = Qwen4ExpTextConfig(vocab_size=VOCAB, hidden_size=32, num_hidden_layers=4,
     num_attention_heads=2, num_key_value_heads=1, head_dim=16, linear_conv_kernel_dim=4,
     linear_key_head_dim=8, linear_value_head_dim=8, linear_num_key_heads=2, linear_num_value_heads=4,
-    moe_intermediate_size=16, shared_expert_intermediate_size=32, num_experts=8, num_experts_per_tok=2,
+    moe_intermediate_size=EXPERT_WIDTH, shared_expert_intermediate_size=32, num_experts=8, num_experts_per_tok=2,
     layer_types=["linear_attention"] * 3 + ["indexed_attention"], tie_word_embeddings=False,
     rms_norm_eps=1e-6, max_position_embeddings=128, hidden_act="silu", output_gate_type="sigmoid",
     hc_count=4, hc_lowrank=8, ple_layer_ids=[2], ple_embed_dim=32, ple_conv_kernel_size=4, ngram_size=3,

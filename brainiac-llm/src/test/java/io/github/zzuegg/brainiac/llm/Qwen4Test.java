@@ -5,6 +5,8 @@ import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assumptions.assumeFalse;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 import io.github.zzuegg.brainiac.tensor.Device;
 
@@ -22,8 +24,8 @@ import org.junit.jupiter.api.Test;
  * key head and a sigmoid output gate, the gated attention layer with partial rotary positions,
  * four hyper-connection streams with merged down and inject matrices, the n-gram embeddings
  * (reset by an end of text in the middle of the tokens), and top-2 of 8 experts with a gated
- * shared expert. With {@code -PtestDevice} the products run on that device and the routed experts
- * stay on the CPU.
+ * shared expert. With {@code -PtestDevice} the products run on that device; the float model's
+ * routed experts stay on the CPU, the quantized one's go to the device too.
  */
 class Qwen4Test {
 
@@ -93,6 +95,31 @@ class Qwen4Test {
             // the fork left the original where it was
             float[] again = model.next(state, new int[][] {{TOKENS[6]}}, null).toArray();
             assertArrayEquals(Arrays.copyOfRange(expected, 6 * v, 7 * v), again, TOLERANCE, "original");
+        }
+    }
+
+    @Test
+    void expertsOnTheGpuGiveWhatExpertsOnTheCpuGive() {
+        assumeFalse(DEVICE.equals(Device.cpu()), "needs -PtestDevice with a GPU");
+        float[] onCpu = quantized(0);
+        float[] onGpu = quantized(4);
+        assertArrayEquals(onCpu, onGpu, 0.05f);
+    }
+
+    /** The quantized model's logits, with the experts of {@code blocks} blocks on the test device. */
+    private static float[] quantized(int blocks) {
+        String key = "brainiac.llm.gpuExpertLayers";
+        String before = System.getProperty(key);
+        System.setProperty(key, Integer.toString(blocks));
+        try (Qwen4 model = Qwen4.load(resource("qwen4/model-q8.gguf"), DEVICE)) {
+            assumeTrue(blocks == 0 || model.expertBlocksOnDevice() == blocks, "no indexed products on this device");
+            return model.nextAll(model.newState(1), new int[][] {TOKENS}).toArray();
+        } finally {
+            if (before == null) {
+                System.clearProperty(key);
+            } else {
+                System.setProperty(key, before);
+            }
         }
     }
 

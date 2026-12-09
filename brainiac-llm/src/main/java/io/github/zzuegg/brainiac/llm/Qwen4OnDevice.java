@@ -11,9 +11,9 @@ import java.util.List;
 
 /**
  * {@link Qwen4}'s blocks on a GPU: everything between two products is recorded for the device
- * instead of being computed on the host, so a block waits for the device once, to hand its
- * expert input to the routed experts on the CPU. The n-gram embeddings' block is the exception:
- * they are computed on the host.
+ * instead of being computed on the host. A block whose routed experts fit the GPU runs without
+ * waiting for it; the others wait once, to hand their expert input to the experts on the CPU.
+ * The n-gram embeddings are computed on the host.
  */
 final class Qwen4OnDevice {
 
@@ -104,7 +104,6 @@ final class Qwen4OnDevice {
         Tensor x = Tensor.of(Shape.of(n, wide), embedded, device);
         Tensor[] rope = null;
         List<Tensor> dead = new ArrayList<>();      // what the block being recorded made
-        List<Tensor> done = new ArrayList<>();      // the same, once the device has computed it
         Qwen4.Block[] blocks = model.blocks();
         for (int i = 0; i < blocks.length; i++) {
             if (i == c.pleLayer()) {
@@ -130,9 +129,16 @@ final class Qwen4OnDevice {
             x = combine(x, y, mixed[1], n, dead);
 
             Tensor[] f = mix(b.ffnMix(), x, w.ffnGain(), n, dead);
-            Tensor out = experts(b.ffn(), f[0], n, w, done, dead);
+            Tensor out = experts(b.ffn(), f[0], n, w, dead);
             dead.add(x);
             x = combine(x, out, f[1], n, dead);
+
+            // the block's results are recorded, so what led to them can go
+            List<Tensor> kept = new ArrayList<>(row.deviceTensors());
+            kept.add(x);
+            Tensor.evaluate(kept);
+            Tensor.release(dead, kept);
+            dead.clear();
         }
         int rows = each ? n : 1;
         Tensor last = rows == n ? x : dead(dead, x.slice(0, n - rows, n));
@@ -144,8 +150,7 @@ final class Qwen4OnDevice {
         if (rope != null) {
             dead.addAll(Arrays.asList(rope));
         }
-        done.addAll(dead);
-        Tensor.release(done, row.deviceTensors());
+        Tensor.release(dead, row.deviceTensors());
         return result;
     }
 
@@ -280,34 +285,29 @@ final class Qwen4OnDevice {
     }
 
     /**
-     * The experts: the shared one on the device, the routed ones on the CPU, which wait for the
-     * expert input and the router's logits. What was recorded before that wait moves from {@code
-     * dead} to {@code done} and the previous block's is released.
+     * The experts. With the routed ones on the device too, nothing is read back; else they run on
+     * the CPU, which waits for the expert input and the router's logits.
      */
-    private Tensor experts(Qwen4.Experts ffn, Tensor h, int n, Weights w, List<Tensor> done, List<Tensor> dead) {
+    private Tensor experts(Qwen4.Experts ffn, Tensor h, int n, Weights w, List<Tensor> dead) {
         int d = c.embd();
         int e = c.experts();
+        int k = c.expertsUsed();
         Tensor logits = dead(dead, h.matmul(ffn.router().w()));
-        Tensor both = dead(dead, Tensor.concat(1, h, logits));
-        float[] host = both.toArray();
-        Tensor.release(done, List.of());
-        done.clear();
-        done.addAll(dead);
-        dead.clear();
-
-        Tensor shared = null;
-        if (ffn.sharedUp() != null) {
-            Tensor gate = dead(dead, h.matmul(ffn.sharedGate().w()));
-            Tensor up = dead(dead, h.matmul(ffn.sharedUp().w()));
-            Tensor silu = dead(dead, gate.activation(ActivationOp.SILU, 0));
-            Tensor act = dead(dead, silu.mul(up));
-            Tensor down = dead(dead, act.matmul(ffn.sharedDown().w()));
-            Tensor scale = dead(dead, dead(dead, h.matmul(w.shared())).sigmoid());
-            shared = dead(dead, down.mul(scale));
+        if (ffn.stackedGateUp() != null) {
+            Tensor routed = dead(dead, Qwen35Kernels.moeRoute(logits, n, e, k, c.expertScale()));
+            Tensor shared = shared(ffn, h, w, dead);
+            int ff = ffn.down()[0].in();
+            Tensor gateUp = dead(dead, h.matmulPackedIndexed(ffn.stackedGateUp(), routed, n * k, d));
+            Tensor act = dead(dead, Qwen35Kernels.swiglu(gateUp, ff));
+            Tensor each = dead(dead, act.matmulPackedIndexed(ffn.stackedDown(), routed, n * k, ff));
+            return dead(dead, Qwen35Kernels.moeCombine(each, routed, shared, n, k, d));
+        }
+        float[] host = dead(dead, Tensor.concat(1, h, logits)).toArray();
+        Tensor shared = shared(ffn, h, w, dead);
+        if (shared != null) {
             Tensor.evaluate(List.of(shared));
             device.flush();   // the device works on it while the CPU runs the routed experts
         }
-
         float[] input = new float[n * d];
         float[] scores = new float[n * e];
         for (int t = 0; t < n; t++) {
@@ -316,5 +316,19 @@ final class Qwen4OnDevice {
         }
         Tensor routed = dead(dead, Tensor.of(Shape.of(n, d), ffn.routed(input, scores, n, c), device));
         return shared == null ? routed : dead(dead, routed.add(shared));
+    }
+
+    /** The shared expert's gated output, or {@code null} without one. */
+    private Tensor shared(Qwen4.Experts ffn, Tensor h, Weights w, List<Tensor> dead) {
+        if (ffn.sharedUp() == null) {
+            return null;
+        }
+        Tensor gate = dead(dead, h.matmul(ffn.sharedGate().w()));
+        Tensor up = dead(dead, h.matmul(ffn.sharedUp().w()));
+        Tensor silu = dead(dead, gate.activation(ActivationOp.SILU, 0));
+        Tensor act = dead(dead, silu.mul(up));
+        Tensor down = dead(dead, act.matmul(ffn.sharedDown().w()));
+        Tensor scale = dead(dead, dead(dead, h.matmul(w.shared())).sigmoid());
+        return dead(dead, down.mul(scale));
     }
 }

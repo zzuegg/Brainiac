@@ -359,7 +359,7 @@ public final class Qwen35 implements LanguageModel, SelfDrafting, AutoCloseable 
         return suffix;
     }
 
-    private static long estimateLayerExperts(Gguf gguf, int layer) {
+    static long estimateLayerExperts(Gguf gguf, int layer) {
         String p = "blk." + layer + ".";
         long total = 0;
         for (String name : gguf.names()) {
@@ -371,7 +371,7 @@ public final class Qwen35 implements LanguageModel, SelfDrafting, AutoCloseable 
     }
 
     /** Conservative estimate of a tensor's packed/float size on a GPU. */
-    private static long estimatedGpuBytes(Gguf gguf, String name) {
+    static long estimatedGpuBytes(Gguf gguf, String name) {
         long elems = gguf.shape(name).size();
         return switch (gguf.format(name)) {
             case "Q2_K", "Q3_K", "Q4_0", "Q4_1", "Q4_K", "TQ1_0", "TQ2_0", "Q1_0", "Q2_0", "PQ2_0", "PTQ1_0",

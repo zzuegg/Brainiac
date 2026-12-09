@@ -12,6 +12,8 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
+import java.util.function.IntFunction;
 import java.util.stream.IntStream;
 
 /**
@@ -39,8 +41,9 @@ import java.util.stream.IntStream;
  * <p>The model runs on {@code device}, one sequence at a time, as llama.cpp's graph for this
  * architecture computes it. On the CPU the weights are read in place from the file in its
  * formats (see {@link Gguf#blocks}), so the model takes about its file size in memory. On a
- * GPU the routed experts, most of the model, stay on the CPU and everything else runs on the
- * device, which a block waits for once, to hand its expert input over.
+ * GPU everything but the routed experts runs on the device, and the routed experts of as many
+ * blocks as its memory holds ({@code -Dbrainiac.llm.gpuExpertLayers} sets the number); a block
+ * with the others on the CPU waits for the device once, to hand its expert input over.
  */
 public final class Qwen4 implements LanguageModel, AutoCloseable {
 
@@ -53,6 +56,11 @@ public final class Qwen4 implements LanguageModel, AutoCloseable {
      */
     private static final int CHUNK = Integer.getInteger("brainiac.llm.chunk", 512);
 
+    /** The share of a GPU's memory budget the model fills. */
+    private static final double GPU_SHARE = 0.9;
+
+    /** Left free on a GPU for the passes' states and intermediate values. */
+    private static final long WORKSPACE = 3L << 29;
     /**
      * The hyperparameters, from the file's {@code qwen4exp.*} keys.
      *
@@ -196,8 +204,9 @@ public final class Qwen4 implements LanguageModel, AutoCloseable {
         Proj output = new Proj(weight(gguf, outName, device), c.embd(), c.vocab(), device);
         Mixer head = Mixer.load(gguf, "output_hc_", c, device, false);
         Block[] blocks = new Block[c.layers()];
+        int onGpu = gpuExpertLayers(gguf, c, device);
         for (int i = 0; i < c.layers(); i++) {
-            blocks[i] = Block.load(gguf, c, i, device);
+            blocks[i] = Block.load(gguf, c, i, device, i < onGpu);
         }
         GgmlBlocks table = null;
         Ple ple = null;
@@ -220,6 +229,48 @@ public final class Qwen4 implements LanguageModel, AutoCloseable {
             ple = Ple.load(gguf, c, c.pleLayer(), device);
         }
         return new Qwen4(gguf, c, embed, table, output, head, blocks, ple, device);
+    }
+
+    /**
+     * How many blocks' routed experts, from the first on, go to the GPU: as many as its memory
+     * holds beside everything else, or {@code -Dbrainiac.llm.gpuExpertLayers}.
+     */
+    private static int gpuExpertLayers(Gguf g, Config c, Device device) {
+        Device.Memory memory = device.equals(Device.cpu()) ? null : device.memory().orElse(null);
+        String asked = System.getProperty("brainiac.llm.gpuExpertLayers");
+        if (device.equals(Device.cpu()) || !Tensor.zeros(Shape.of(1, 1), device).hasMatmulPackedIndexed()) {
+            return 0;
+        }
+        if (asked != null) {
+            return Math.clamp(Integer.parseInt(asked), 0, c.layers());
+        }
+        if (memory == null || memory.budget() <= 0) {
+            return 0;
+        }
+        long free = (long) (memory.budget() * GPU_SHARE) - memory.inUse() - WORKSPACE;
+        for (String name : g.names()) {
+            if (!name.contains("_exps.") && !name.startsWith("per_layer_token_embd") && !name.startsWith("token_embd")) {
+                free -= Qwen35.estimatedGpuBytes(g, name);
+            }
+        }
+        int layers = 0;
+        while (layers < c.layers()) {
+            free -= Qwen35.estimateLayerExperts(g, layers);
+            if (free < 0) {
+                break;
+            }
+            layers++;
+        }
+        return layers;
+    }
+
+    /** The blocks whose routed experts run on the GPU. */
+    int expertBlocksOnDevice() {
+        int n = 0;
+        for (Block b : blocks) {
+            n += b.ffn().stackedGateUp() != null ? 1 : 0;
+        }
+        return n;
     }
 
     /** @return the hyperparameters */
@@ -401,7 +452,8 @@ public final class Qwen4 implements LanguageModel, AutoCloseable {
         }
         return "Qwen4[" + config.layers() + " blocks (" + linear + " delta net), width " + config.embd() + " x "
                 + config.streams() + " streams, " + config.expertsUsed() + " of " + config.experts() + " experts, "
-                + gguf.format("blk.0.ffn_down_exps.weight") + "]";
+                + gguf.format("blk.0.ffn_down_exps.weight")
+                + (onDevice == null ? "" : ", experts of " + expertBlocksOnDevice() + " blocks on the GPU") + "]";
     }
 
     // ---------------------------------------------------------------- loading
@@ -727,11 +779,11 @@ public final class Qwen4 implements LanguageModel, AutoCloseable {
 
     record Block(Mixer attnMix, Mixer ffnMix, Attention attention, DeltaNet delta, Experts ffn) {
 
-        static Block load(Gguf g, Config c, int i, Device device) {
+        static Block load(Gguf g, Config c, int i, Device device, boolean expertsOnDevice) {
             String p = "blk." + i + ".";
             return new Block(Mixer.load(g, p + "hc_attn_", c, device, true), Mixer.load(g, p + "hc_ffn_", c, device, true),
                     c.recurrent()[i] ? null : Attention.load(g, p, device),
-                    c.recurrent()[i] ? DeltaNet.load(g, p, device) : null, Experts.load(g, c, p, device));
+                    c.recurrent()[i] ? DeltaNet.load(g, p, device) : null, Experts.load(g, c, p, device, expertsOnDevice));
         }
 
         void forward(float[] res, int n, Row row, int layer, Config c) {
@@ -765,9 +817,9 @@ public final class Qwen4 implements LanguageModel, AutoCloseable {
      * a shared expert, gated per token by {@code sigmoid(x . gate_inp_shexp)}, adds to every token.
      */
     record Experts(Proj router, Proj[] gate, Proj[] up, Proj[] down, Proj sharedGate, Proj sharedUp,
-            Proj sharedDown, float[] sharedWeight) {
+            Proj sharedDown, float[] sharedWeight, Tensor stackedGateUp, Tensor stackedDown) {
 
-        static Experts load(Gguf g, Config c, String p, Device device) {
+        static Experts load(Gguf g, Config c, String p, Device device, boolean onDevice) {
             int e = c.experts();
             if (g.contains(p + "ffn_gate_up_exps.weight")) {
                 throw new IllegalArgumentException("joined gate and up experts are not supported");
@@ -775,19 +827,62 @@ public final class Qwen4 implements LanguageModel, AutoCloseable {
             Proj[] gate = new Proj[e];
             Proj[] up = new Proj[e];
             Proj[] down = new Proj[e];
-            // the routed experts are most of the model: they stay on the CPU, read in place
+            // the routed experts are most of the model: those that do not fit the GPU are read in place
             Device host = Device.cpu();
             for (int x = 0; x < e; x++) {
                 gate[x] = Proj.of(g, g.slice(p + "ffn_gate_exps.weight", x), host);
                 up[x] = Proj.of(g, g.slice(p + "ffn_up_exps.weight", x), host);
                 down[x] = Proj.of(g, g.slice(p + "ffn_down_exps.weight", x), host);
             }
+            Tensor gateUps = null;
+            Tensor downs = null;
+            if (onDevice) {
+                gateUps = stacked(c, x -> join(g, g.slice(p + "ffn_gate_exps.weight", x),
+                        g.slice(p + "ffn_up_exps.weight", x), device));
+                downs = gateUps == null ? null : stacked(c, x -> {
+                    String name = g.slice(p + "ffn_down_exps.weight", x);
+                    return g.packable(name) ? g.packedTransposed(name, device, null, true) : null;
+                });
+                if (downs == null && gateUps != null) {
+                    gateUps.release();
+                    gateUps = null;
+                }
+            }
             boolean shared = g.contains(p + "ffn_up_shexp.weight");
             return new Experts(Proj.of(g, p + "ffn_gate_inp.weight", device), gate, up, down,
                     shared ? Proj.of(g, p + "ffn_gate_shexp.weight", device) : null,
                     shared ? Proj.of(g, p + "ffn_up_shexp.weight", device) : null,
                     shared ? Proj.of(g, p + "ffn_down_shexp.weight", device) : null,
-                    shared ? floats(g, p + "ffn_gate_inp_shexp.weight") : null);
+                    shared ? floats(g, p + "ffn_gate_inp_shexp.weight") : null, gateUps, downs);
+        }
+
+        /** Expert {@code gate | up} side by side, to be one product; null when they cannot be. */
+        private static Tensor join(Gguf g, String gate, String up, Device device) {
+            if (!g.packable(gate) || !g.packable(up)) {
+                return null;
+            }
+            Tensor a = g.packedTransposed(gate, device, null, true);
+            Tensor b = g.packedTransposed(up, device, null, true);
+            Tensor joined = Tensor.concatPacked(true, a, b);
+            a.release();
+            b.release();
+            return joined;
+        }
+
+        /** One matrix per expert, stacked into one on the GPU for a product that picks them by index. */
+        private static Tensor stacked(Config c, IntFunction<Tensor> expert) {
+            Tensor[] parts = IntStream.range(0, c.experts()).parallel().mapToObj(expert).toArray(Tensor[]::new);
+            if (Arrays.stream(parts).anyMatch(Objects::isNull)) {
+                return null;
+            }
+            Tensor all = Tensor.stackPacked(parts);
+            for (Tensor part : parts) {
+                part.release();
+            }
+            if (all != null) {
+                Tensor.prefetchNow(List.of(all));
+            }
+            return all;
         }
 
         float[] apply(float[] h, int n, Config c) {
