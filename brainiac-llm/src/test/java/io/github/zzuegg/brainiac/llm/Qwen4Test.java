@@ -22,13 +22,15 @@ import org.junit.jupiter.api.Test;
  * key head and a sigmoid output gate, the gated attention layer with partial rotary positions,
  * four hyper-connection streams with merged down and inject matrices, the n-gram embeddings
  * (reset by an end of text in the middle of the tokens), and top-2 of 8 experts with a gated
- * shared expert.
+ * shared expert. With {@code -PtestDevice} the products run on that device and the routed experts
+ * stay on the CPU.
  */
 class Qwen4Test {
 
     static final int[] TOKENS = {3, 17, 42, 5, 9, 60, 1, 33, 33, 12};
     static final String FILE = "qwen4/model.gguf";
-    static final float TOLERANCE = 2e-4f;
+    static final Device DEVICE = TestDevice.get();
+    static final float TOLERANCE = DEVICE.equals(Device.cpu()) ? 2e-4f : 2e-3f;
 
     static float[] expected() throws IOException {
         byte[] b = Files.readAllBytes(resource("qwen4/logits.f32"));
@@ -64,7 +66,7 @@ class Qwen4Test {
     @Test
     void stepByStepMatchesTransformers() throws IOException {
         float[] expected = expected();
-        try (Qwen4 model = Qwen4.load(resource(FILE), Device.cpu())) {
+        try (Qwen4 model = Qwen4.load(resource(FILE), DEVICE)) {
             assertEquals(64, model.vocabSize());
             float[] logits = model.nextAll(model.newState(1), new int[][] {TOKENS}).toArray();
             assertArrayEquals(expected, logits, TOLERANCE);
@@ -74,7 +76,7 @@ class Qwen4Test {
     @Test
     void aWholePromptThenOneAtATimeMatchesTransformers() throws IOException {
         float[] expected = expected();
-        try (Qwen4 model = Qwen4.load(resource(FILE), Device.cpu())) {
+        try (Qwen4 model = Qwen4.load(resource(FILE), DEVICE)) {
             int v = model.vocabSize();
             LanguageModel.State state = model.newState(1);
             float[] last = model.next(state, new int[][] {Arrays.copyOf(TOKENS, 6)}, null).toArray();
