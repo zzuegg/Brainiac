@@ -809,6 +809,15 @@ public final class Qwen4 implements LanguageModel, AutoCloseable {
             return out;
         }
 
+        /** {@code silu(gate) * up} of expert {@code x}, in one pass over its weights where the CPU can. */
+        private float[] raised(int x, float[] rows, int m) {
+            Tensor input = Tensor.of(Shape.of(m, gate[x].in()), rows, Device.cpu());
+            if (input.hasMatmulPackedGated() && gate[x].w().isPacked() && up[x].w().isPacked()) {
+                return input.matmulPackedGated(gate[x].w(), null, up[x].w(), null, 0).toArray();
+            }
+            return swiglu(gate[x].apply(rows, m), up[x].apply(rows, m));
+        }
+
         /** The routed experts' weighted outputs for the rows of {@code h}, chosen by the router's logits. */
         float[] routed(float[] h, float[] logits, int n, Config c) {
             int d = c.embd();
@@ -863,7 +872,7 @@ public final class Qwen4 implements LanguageModel, AutoCloseable {
                 for (int r = 0; r < m; r++) {
                     System.arraycopy(h, mine.get(r) * d, rows, r * d, d);
                 }
-                each[x] = down[x].apply(swiglu(gate[x].apply(rows, m), up[x].apply(rows, m)), m);
+                each[x] = down[x].apply(raised(x, rows, m), m);
             });
             float[] out = new float[n * d];
             for (int x = 0; x < e; x++) {
