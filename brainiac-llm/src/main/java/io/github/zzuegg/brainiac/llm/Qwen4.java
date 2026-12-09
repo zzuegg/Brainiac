@@ -36,10 +36,11 @@ import java.util.stream.IntStream;
  * 2048 or so its indexer picks, so the two agree exactly up to that many positions and differ
  * slightly beyond. The multi-token-prediction block some files carry is not used.
  *
- * <p>The products run on {@code device}: on the CPU the weights are read in place from the
- * file in its formats (see {@link Gguf#blocks}), so the model takes about its file size in
- * memory. Everything between them is computed on the host in float32, one sequence at a time,
- * as llama.cpp's graph for this architecture computes it.
+ * <p>The model runs on {@code device}, one sequence at a time, as llama.cpp's graph for this
+ * architecture computes it. On the CPU the weights are read in place from the file in its
+ * formats (see {@link Gguf#blocks}), so the model takes about its file size in memory. On a
+ * GPU the routed experts, most of the model, stay on the CPU and everything else runs on the
+ * device, which a block waits for once, to hand its expert input over.
  */
 public final class Qwen4 implements LanguageModel, AutoCloseable {
 
@@ -120,9 +121,11 @@ public final class Qwen4 implements LanguageModel, AutoCloseable {
     private final Mixer head;
     private final Block[] blocks;
     private final Ple ple;
+    /** The blocks' path on a GPU, or {@code null} on the CPU. */
+    private final Qwen4OnDevice onDevice;
 
     private Qwen4(Gguf gguf, Config config, GgmlBlocks embed, GgmlBlocks pleTable, Proj output, Mixer head,
-            Block[] blocks, Ple ple) {
+            Block[] blocks, Ple ple, Device device) {
         this.gguf = gguf;
         this.config = config;
         this.embed = embed;
@@ -131,6 +134,7 @@ public final class Qwen4 implements LanguageModel, AutoCloseable {
         this.head = head;
         this.blocks = blocks;
         this.ple = ple;
+        this.onDevice = device.equals(Device.cpu()) ? null : new Qwen4OnDevice(config, device, blocks, head);
     }
 
     /**
@@ -215,7 +219,7 @@ public final class Qwen4 implements LanguageModel, AutoCloseable {
             }
             ple = Ple.load(gguf, c, c.pleLayer(), device);
         }
-        return new Qwen4(gguf, c, embed, table, output, head, blocks, ple);
+        return new Qwen4(gguf, c, embed, table, output, head, blocks, ple, device);
     }
 
     /** @return the hyperparameters */
@@ -305,9 +309,15 @@ public final class Qwen4 implements LanguageModel, AutoCloseable {
                 System.arraycopy(e, 0, res, (t * s + j) * d, d);
             }
         }
+        if (onDevice != null) {
+            float[] out = onDevice.forward(this, row, res, ids, each);
+            row.remember(ids, c);
+            row.position += n;
+            return out;
+        }
         for (int i = 0; i < blocks.length; i++) {
             if (i == c.pleLayer()) {
-                ple.forward(res, n, ngramRows(row, ids), pleTable, row, c);
+                addNgrams(res, ids, row);
             }
             blocks[i].forward(res, n, row, i, c);
         }
@@ -318,6 +328,23 @@ public final class Qwen4 implements LanguageModel, AutoCloseable {
         float[] out = output.apply(h, rows);
         row.position += n;
         return out;
+    }
+
+    /** Adds the n-gram embeddings of {@code ids} to the streams {@code res}. */
+    void addNgrams(float[] res, int[] ids, Row row) {
+        ple.forward(res, ids.length, ngramRows(row, ids), pleTable, row, config);
+    }
+
+    Block[] blocks() {
+        return blocks;
+    }
+
+    Mixer head() {
+        return head;
+    }
+
+    Proj output() {
+        return output;
     }
 
     /**
@@ -500,7 +527,7 @@ public final class Qwen4 implements LanguageModel, AutoCloseable {
     // ---------------------------------------------------------------- products
 
     /** A projection {@code x W}: {@code x} on the host, the product on the model's device. */
-    private record Proj(Tensor w, int in, int out, Device device) {
+    record Proj(Tensor w, int in, int out, Device device) {
 
         static Proj of(Gguf g, String name, Device device) {
             Shape s = g.shape(name);
@@ -523,7 +550,7 @@ public final class Qwen4 implements LanguageModel, AutoCloseable {
      * gains, a low-rank SiLU step to a sigmoid gate per value, and the gated streams averaged;
      * the same low-rank step also gives the weight each stream adds the block's output with.
      */
-    private record Mixer(float[] norm, Proj down, Proj up, Proj inject, int rank) {
+    record Mixer(float[] norm, Proj down, Proj up, Proj inject, int rank) {
 
         /**
          * Reads a mixer's weights {@code <prefix>norm}, {@code down} (or {@code down_inject}, the
@@ -698,7 +725,7 @@ public final class Qwen4 implements LanguageModel, AutoCloseable {
 
     // ---------------------------------------------------------------- blocks
 
-    private record Block(Mixer attnMix, Mixer ffnMix, Attention attention, DeltaNet delta, Experts ffn) {
+    record Block(Mixer attnMix, Mixer ffnMix, Attention attention, DeltaNet delta, Experts ffn) {
 
         static Block load(Gguf g, Config c, int i, Device device) {
             String p = "blk." + i + ".";
@@ -737,7 +764,7 @@ public final class Qwen4 implements LanguageModel, AutoCloseable {
      * logits picks the top {@code expertsUsed}, whose weights are renormalized to sum to one;
      * a shared expert, gated per token by {@code sigmoid(x . gate_inp_shexp)}, adds to every token.
      */
-    private record Experts(Proj router, Proj[] gate, Proj[] up, Proj[] down, Proj sharedGate, Proj sharedUp,
+    record Experts(Proj router, Proj[] gate, Proj[] up, Proj[] down, Proj sharedGate, Proj sharedUp,
             Proj sharedDown, float[] sharedWeight) {
 
         static Experts load(Gguf g, Config c, String p, Device device) {
@@ -765,9 +792,28 @@ public final class Qwen4 implements LanguageModel, AutoCloseable {
 
         float[] apply(float[] h, int n, Config c) {
             int d = c.embd();
+            float[] out = routed(h, router.apply(h, n), n, c);
+            if (sharedUp != null) {
+                float[] s = sharedDown.apply(swiglu(sharedGate.apply(h, n), sharedUp.apply(h, n)), n);
+                for (int t = 0; t < n; t++) {
+                    float dot = 0;
+                    for (int i = 0; i < d; i++) {
+                        dot += h[t * d + i] * sharedWeight[i];
+                    }
+                    float gate = sigmoid(dot);
+                    for (int i = 0; i < d; i++) {
+                        out[t * d + i] += gate * s[t * d + i];
+                    }
+                }
+            }
+            return out;
+        }
+
+        /** The routed experts' weighted outputs for the rows of {@code h}, chosen by the router's logits. */
+        float[] routed(float[] h, float[] logits, int n, Config c) {
+            int d = c.embd();
             int e = c.experts();
             int k = c.expertsUsed();
-            float[] logits = router.apply(h, n);
             List<List<Integer>> tokens = new ArrayList<>();
             List<List<Float>> weights = new ArrayList<>();
             for (int x = 0; x < e; x++) {
@@ -807,7 +853,10 @@ public final class Qwen4 implements LanguageModel, AutoCloseable {
                 }
             }
             float[][] each = new float[e][];
-            IntStream.range(0, e).parallel().filter(x -> !tokens.get(x).isEmpty()).forEach(x -> {
+            // one token: the experts one after another, each product split over the CPU's threads,
+            // which is faster than a thread per expert; more tokens: the experts side by side
+            IntStream used = IntStream.range(0, e).filter(x -> !tokens.get(x).isEmpty());
+            (n > 1 ? used.parallel() : used).forEach(x -> {
                 List<Integer> mine = tokens.get(x);
                 int m = mine.size();
                 float[] rows = new float[m * d];
@@ -830,19 +879,6 @@ public final class Qwen4 implements LanguageModel, AutoCloseable {
                     }
                 }
             }
-            if (sharedUp != null) {
-                float[] s = sharedDown.apply(swiglu(sharedGate.apply(h, n), sharedUp.apply(h, n)), n);
-                for (int t = 0; t < n; t++) {
-                    float dot = 0;
-                    for (int i = 0; i < d; i++) {
-                        dot += h[t * d + i] * sharedWeight[i];
-                    }
-                    float gate = sigmoid(dot);
-                    for (int i = 0; i < d; i++) {
-                        out[t * d + i] += gate * s[t * d + i];
-                    }
-                }
-            }
             return out;
         }
     }
@@ -852,7 +888,7 @@ public final class Qwen4 implements LanguageModel, AutoCloseable {
      * side by side; queries and keys are RMS-normalized and rotated on their first {@code ropeDim}
      * values.
      */
-    private record Attention(Proj q, Proj k, Proj v, Proj o, float[] qNorm, float[] kNorm) {
+    record Attention(Proj q, Proj k, Proj v, Proj o, float[] qNorm, float[] kNorm) {
 
         static Attention load(Gguf g, String p, Device device) {
             return new Attention(Proj.of(g, p + "attn_q.weight", device), Proj.of(g, p + "attn_k.weight", device),
@@ -947,7 +983,7 @@ public final class Qwen4 implements LanguageModel, AutoCloseable {
      * A gated delta net (llama.cpp's build_layer_attn_linear for qwen4exp): as Qwen3.5's, with
      * the RMS-normalized output gated by {@code sigmoid(z)} instead of {@code silu(z)}.
      */
-    private record DeltaNet(Proj qkvz, Proj qkv, Proj z, Proj betaAlpha, Proj beta, Proj alpha, float[] conv,
+    record DeltaNet(Proj qkvz, Proj qkv, Proj z, Proj betaAlpha, Proj beta, Proj alpha, float[] conv,
             float[] dtBias, float[] a, float[] norm, Proj out) {
 
         static DeltaNet load(Gguf g, String p, Device device) {
@@ -1109,7 +1145,7 @@ public final class Qwen4 implements LanguageModel, AutoCloseable {
     }
 
     /** One sequence's caches, recurrent states, n-gram convolution history and last tokens. */
-    private static final class Row {
+    static final class Row {
         final Object[] layers;
         int position;
         float[] lastLogits;
@@ -1120,6 +1156,35 @@ public final class Qwen4 implements LanguageModel, AutoCloseable {
 
         Row(int n) {
             layers = new Object[n];
+        }
+
+        Qwen35.KvOnDevice attentionOnDevice(int layer) {
+            if (layers[layer] == null) {
+                layers[layer] = new Qwen35.KvOnDevice(new Qwen35.KvSpec(false, 0));
+            }
+            return (Qwen35.KvOnDevice) layers[layer];
+        }
+
+        Qwen4OnDevice.Recurrent deltaOnDevice(int layer, Config c, Device device) {
+            if (layers[layer] == null) {
+                layers[layer] = new Qwen4OnDevice.Recurrent(c, device);
+            }
+            return (Qwen4OnDevice.Recurrent) layers[layer];
+        }
+
+        /** The tensors the next pass reads. */
+        List<Tensor> deviceTensors() {
+            List<Tensor> kept = new ArrayList<>();
+            for (Object layer : layers) {
+                if (layer instanceof Qwen35.KvOnDevice k && k.keys != null) {
+                    kept.add(k.keys);
+                    kept.add(k.values);
+                } else if (layer instanceof Qwen4OnDevice.Recurrent s) {
+                    kept.add(s.conv);
+                    kept.add(s.ssm);
+                }
+            }
+            return kept;
         }
 
         KvCache attention(int layer) {
@@ -1166,13 +1231,17 @@ public final class Qwen4 implements LanguageModel, AutoCloseable {
             recent = r;
         }
 
-        Row copy() {
+        Row copy(Config c) {
             Row r = new Row(layers.length);
             for (int i = 0; i < layers.length; i++) {
                 if (layers[i] instanceof KvCache k) {
                     r.layers[i] = k.copy();
                 } else if (layers[i] instanceof Recurrent s) {
                     r.layers[i] = new Recurrent(s.conv.clone(), s.ssm.clone());
+                } else if (layers[i] instanceof Qwen35.KvOnDevice k) {
+                    r.layers[i] = k.copy();
+                } else if (layers[i] instanceof Qwen4OnDevice.Recurrent s) {
+                    r.layers[i] = s.copy(c);
                 }
             }
             r.position = position;
@@ -1189,6 +1258,10 @@ public final class Qwen4 implements LanguageModel, AutoCloseable {
                     bytes += 4L * (k.keys.length + k.values.length);
                 } else if (layer instanceof Recurrent s) {
                     bytes += 4L * (s.conv.length + s.ssm.length);
+                } else if (layer instanceof Qwen35.KvOnDevice k && k.keys != null) {
+                    bytes += k.keys.bytes() + k.values.bytes();
+                } else if (layer instanceof Qwen4OnDevice.Recurrent s) {
+                    bytes += s.conv.bytes() + s.ssm.bytes();
                 }
             }
             return bytes + (pleHistory == null ? 0 : 4L * pleHistory.length);
@@ -1197,16 +1270,19 @@ public final class Qwen4 implements LanguageModel, AutoCloseable {
 
     private static final class Cache implements State {
         final Row[] rows;
+        final Config config;
         int length;
 
         Cache(Config c, int batch) {
+            config = c;
             rows = new Row[batch];
             for (int b = 0; b < batch; b++) {
                 rows[b] = new Row(c.layers());
             }
         }
 
-        private Cache(Row[] rows, int length) {
+        private Cache(Config config, Row[] rows, int length) {
+            this.config = config;
             this.rows = rows;
             this.length = length;
         }
@@ -1220,18 +1296,18 @@ public final class Qwen4 implements LanguageModel, AutoCloseable {
         public State select(int[] which) {
             Row[] r = new Row[which.length];
             for (int i = 0; i < which.length; i++) {
-                r[i] = rows[which[i]].copy();
+                r[i] = rows[which[i]].copy(config);
             }
-            return new Cache(r, length);
+            return new Cache(config, r, length);
         }
 
         @Override
         public State fork() {
             Row[] r = new Row[rows.length];
             for (int i = 0; i < rows.length; i++) {
-                r[i] = rows[i].copy();
+                r[i] = rows[i].copy(config);
             }
-            return new Cache(r, length);
+            return new Cache(config, r, length);
         }
 
         @Override

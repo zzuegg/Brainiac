@@ -1372,7 +1372,7 @@ public final class Qwen35 implements LanguageModel, SelfDrafting, AutoCloseable 
     }
 
     /** RMSNorm over the rows, in one kernel where the device has it. */
-    private static Tensor rmsNorm(Tensor x, Tensor w, float eps) {
+    static Tensor rmsNorm(Tensor x, Tensor w, float eps) {
         if (x.hasRmsNorm()) {
             return x.rmsNorm(w, eps);
         }
@@ -3018,7 +3018,7 @@ public final class Qwen35 implements LanguageModel, SelfDrafting, AutoCloseable 
     }
 
     /** How attention caches on the device keep their keys and values. */
-    private record KvSpec(boolean quantized, int reserve) {
+    record KvSpec(boolean quantized, int reserve) {
     }
 
     /**
@@ -3027,7 +3027,7 @@ public final class Qwen35 implements LanguageModel, SelfDrafting, AutoCloseable 
      * buffers grow (doubling, or to {@link KvSpec#reserve} at once) only when full. Going back
      * is shortening {@code length}.
      */
-    private static final class KvOnDevice {
+    static final class KvOnDevice {
         /** From how many positions a cache grows by an eighth instead of doubling ({@code -Dbrainiac.llm.gentleFrom}). */
         static final int GENTLE_FROM = Integer.getInteger("brainiac.llm.gentleFrom", 16384);
 

@@ -1,0 +1,320 @@
+package io.github.zzuegg.brainiac.llm;
+
+import io.github.zzuegg.brainiac.tensor.Device;
+import io.github.zzuegg.brainiac.tensor.Shape;
+import io.github.zzuegg.brainiac.tensor.Tensor;
+import io.github.zzuegg.brainiac.tensor.spi.ActivationOp;
+
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
+
+/**
+ * {@link Qwen4}'s blocks on a GPU: everything between two products is recorded for the device
+ * instead of being computed on the host, so a block waits for the device once, to hand its
+ * expert input to the routed experts on the CPU. The n-gram embeddings' block is the exception:
+ * they are computed on the host.
+ */
+final class Qwen4OnDevice {
+
+    /** A delta net's states on the device: the convolution's last inputs and the delta rule's state. */
+    static final class Recurrent {
+        Tensor conv;
+        /** The state at the front; the buffer may hold the last pass's reads after it. */
+        Tensor ssm;
+
+        private Recurrent(Tensor conv, Tensor ssm) {
+            this.conv = conv;
+            this.ssm = ssm;
+        }
+
+        Recurrent(Qwen4.Config c, Device device) {
+            this(Tensor.zeros(Shape.of((c.convKernel() - 1) * c.convDim()), device),
+                    Tensor.zeros(Shape.of(states(c)), device));
+        }
+
+        Recurrent copy(Qwen4.Config c) {
+            Tensor kept = conv.slice(0, 0, (c.convKernel() - 1) * c.convDim());
+            Tensor state = ssm.slice(0, 0, states(c));
+            Recurrent r = new Recurrent(kept.copy(), state.copy());
+            Tensor.evaluate(List.of(r.conv, r.ssm));
+            return r;
+        }
+
+        private static int states(Qwen4.Config c) {
+            return c.valueHeads() * c.valueDim() * c.keyDim();
+        }
+    }
+
+    /** One block's vectors on the device. */
+    private record Weights(Tensor attnGain, Tensor ffnGain, Tensor qNorm, Tensor kNorm, Tensor conv, Tensor dtBias,
+            Tensor a, Tensor norm, Tensor shared) {
+    }
+
+    private final Qwen4.Config c;
+    private final Device device;
+    private final Weights[] weights;
+    private final Tensor headGain;
+    private final Tensor ones;
+
+    Qwen4OnDevice(Qwen4.Config c, Device device, Qwen4.Block[] blocks, Qwen4.Mixer head) {
+        this.c = c;
+        this.device = device;
+        this.weights = new Weights[blocks.length];
+        for (int i = 0; i < blocks.length; i++) {
+            Qwen4.Block b = blocks[i];
+            Qwen4.Attention att = b.attention();
+            Qwen4.DeltaNet delta = b.delta();
+            Qwen4.Experts ffn = b.ffn();
+            weights[i] = new Weights(row(b.attnMix().norm()), row(b.ffnMix().norm()),
+                    att == null ? null : vector(att.qNorm()), att == null ? null : vector(att.kNorm()),
+                    delta == null ? null : vector(delta.conv()), delta == null ? null : vector(delta.dtBias()),
+                    delta == null ? null : vector(delta.a()), delta == null ? null : vector(delta.norm()),
+                    ffn.sharedWeight() == null ? null
+                            : Tensor.of(Shape.of(c.embd(), 1), ffn.sharedWeight(), device));
+        }
+        this.headGain = row(head.norm());
+        float[] one = new float[c.embd()];
+        Arrays.fill(one, 1);
+        this.ones = vector(one);
+    }
+
+    /** A vector as one row, to scale rows by. */
+    private Tensor row(float[] v) {
+        return Tensor.of(Shape.of(1, v.length), v, device);
+    }
+
+    private Tensor vector(float[] v) {
+        return Tensor.of(Shape.of(v.length), v, device);
+    }
+
+    /** {@code t}, noted as one to release. */
+    private static Tensor dead(List<Tensor> dead, Tensor t) {
+        dead.add(t);
+        return t;
+    }
+
+    /**
+     * Reads {@code embedded}, the streams {@code [n, streams * embd]} of {@code ids}, and returns
+     * the logits after the last token, or after each.
+     */
+    float[] forward(Qwen4 model, Qwen4.Row row, float[] embedded, int[] ids, boolean each) {
+        int n = ids.length;
+        int wide = c.wide();
+        Tensor x = Tensor.of(Shape.of(n, wide), embedded, device);
+        Tensor[] rope = null;
+        List<Tensor> dead = new ArrayList<>();      // what the block being recorded made
+        List<Tensor> done = new ArrayList<>();      // the same, once the device has computed it
+        Qwen4.Block[] blocks = model.blocks();
+        for (int i = 0; i < blocks.length; i++) {
+            if (i == c.pleLayer()) {
+                float[] res = x.toArray();
+                x.release();
+                model.addNgrams(res, ids, row);
+                x = Tensor.of(Shape.of(n, wide), res, device);
+            }
+            Qwen4.Block b = blocks[i];
+            Weights w = weights[i];
+
+            Tensor[] mixed = mix(b.attnMix(), x, w.attnGain(), n, dead);
+            Tensor y;
+            if (b.delta() != null) {
+                y = delta(b.delta(), mixed[0], n, row.deltaOnDevice(i, c, device), w, dead);
+            } else {
+                if (rope == null) {
+                    rope = rope(row.position, n);
+                }
+                y = attention(b.attention(), mixed[0], n, row.attentionOnDevice(i), rope, w, dead);
+            }
+            dead.add(x);
+            x = combine(x, y, mixed[1], n, dead);
+
+            Tensor[] f = mix(b.ffnMix(), x, w.ffnGain(), n, dead);
+            Tensor out = experts(b.ffn(), f[0], n, w, done, dead);
+            dead.add(x);
+            x = combine(x, out, f[1], n, dead);
+        }
+        int rows = each ? n : 1;
+        Tensor last = rows == n ? x : dead(dead, x.slice(0, n - rows, n));
+        Tensor[] h = mix(model.head(), last, headGain, rows, dead);
+        Tensor logits = h[0].matmul(model.output().w());
+        float[] result = logits.toArray();
+        dead.add(logits);
+        dead.add(x);
+        if (rope != null) {
+            dead.addAll(Arrays.asList(rope));
+        }
+        done.addAll(dead);
+        Tensor.release(done, row.deviceTensors());
+        return result;
+    }
+
+    /** A mixer: the block's input {@code [n, embd]} and each stream's injection {@code [n, streams]}. */
+    private Tensor[] mix(Qwen4.Mixer m, Tensor res, Tensor gain, int n, List<Tensor> dead) {
+        int d = c.embd();
+        int s = c.streams();
+        float scale = 1f / s;
+        Tensor flat = dead(dead, res.reshape(n * s, d));
+        Tensor unit = dead(dead, Qwen35.rmsNorm(flat, ones, c.eps()));
+        Tensor wide = dead(dead, unit.reshape(n, c.wide()));
+        Tensor xn = dead(dead, wide.mul(gain));
+        Tensor lo = dead(dead, xn.matmul(m.down().w()));
+        Tensor inject = null;
+        int lw = m.down().out();
+        if (lw > m.rank()) {
+            inject = dead(dead, dead(dead, lo.slice(1, m.rank(), m.rank() + s)).mul(scale));
+        } else if (m.inject() != null) {
+            inject = dead(dead, dead(dead, xn.matmul(m.inject().w())).mul(scale));
+        }
+        Tensor low = lw == m.rank() ? lo : dead(dead, lo.slice(1, 0, m.rank()));
+        Tensor act = dead(dead, dead(dead, low.mul(scale)).activation(ActivationOp.SILU, 0));
+        Tensor gate = dead(dead, dead(dead, act.matmul(m.up().w())).sigmoid());
+        Tensor gated = dead(dead, xn.mul(gate));
+        Tensor streams = dead(dead, gated.reshape(n, s, d));
+        Tensor mixed = dead(dead, dead(dead, streams.sum(1)).mul(scale));
+        return new Tensor[] {mixed, inject};
+    }
+
+    /** Adds a block's output to every stream, each with weight {@code 2 sigmoid(inject)}. */
+    private Tensor combine(Tensor res, Tensor out, Tensor inject, int n, List<Tensor> dead) {
+        int s = c.streams();
+        Tensor w = dead(dead, dead(dead, inject.sigmoid()).mul(2f));
+        Tensor each = dead(dead, w.reshape(n, s, 1));
+        Tensor one = dead(dead, out.reshape(n, 1, c.embd()));
+        Tensor added = dead(dead, one.mul(each));
+        return res.add(dead(dead, added.reshape(n, c.wide())));
+    }
+
+    /** The cosines and sines of {@code n} positions' rotations, each {@code [n * half]}. */
+    private Tensor[] rope(int position, int n) {
+        int half = c.ropeDim() / 2;
+        float[] cos = new float[n * half];
+        float[] sin = new float[n * half];
+        for (int i = 0; i < half; i++) {
+            double inv = Math.pow(c.ropeBase(), -2.0 * i / c.ropeDim());
+            for (int t = 0; t < n; t++) {
+                double theta = (position + t) * inv;
+                cos[t * half + i] = (float) Math.cos(theta);
+                sin[t * half + i] = (float) Math.sin(theta);
+            }
+        }
+        return new Tensor[] {Tensor.of(Shape.of(n * half), cos, device), Tensor.of(Shape.of(n * half), sin, device)};
+    }
+
+    private Tensor attention(Qwen4.Attention att, Tensor h, int n, Qwen35.KvOnDevice cache, Tensor[] rope, Weights w,
+            List<Tensor> dead) {
+        int hd = c.headDim();
+        int heads = c.heads();
+        int kvHeads = c.kvHeads();
+        int qw = 2 * heads * hd;
+        int kw = kvHeads * hd;
+        int half = c.ropeDim() / 2;
+        Tensor qs = dead(dead, h.matmul(att.q().w()));
+        Tensor ks = dead(dead, h.matmul(att.k().w()));
+        Tensor vs = dead(dead, h.matmul(att.v().w()));
+        Tensor qh = dead(dead, Qwen35Kernels.heads(qs, qw, 0, 2 * hd, w.qNorm(), rope[0], rope[1], n, heads, hd, half,
+                c.eps(), false));
+        Tensor kh = Qwen35Kernels.heads(ks, kw, 0, hd, w.kNorm(), rope[0], rope[1], n, kvHeads, hd, half, c.eps(),
+                false);
+        Tensor vh = Qwen35Kernels.heads(vs, kw, 0, hd, w.kNorm(), rope[0], rope[1], n, kvHeads, hd, half, c.eps(),
+                true);
+        cache.append(kh, vh, false, dead);
+        Tensor[] out = Tensor.attention(qh, cache.keys, cache.values, (float) (1 / Math.sqrt(hd)), true,
+                cache.length());
+        dead.addAll(Arrays.asList(out));
+        Tensor gated = dead(dead, Qwen35Kernels.gate(out[0], qs, qw, 0, n, heads, hd));
+        return dead(dead, gated.matmul(att.o().w()));
+    }
+
+    private Tensor delta(Qwen4.DeltaNet net, Tensor h, int n, Recurrent state, Weights w, List<Tensor> dead) {
+        int nk = c.keyHeads();
+        int dk = c.keyDim();
+        int nv = c.valueHeads();
+        int dv = c.valueDim();
+        int cd = c.convDim();
+        int vd = nv * dv;
+        int kernel = c.convKernel();
+        int states = nv * dv * dk;
+        Tensor mixed;
+        Tensor gate;
+        int mixedStride;
+        int gateAt;
+        if (net.qkvz() != null) {
+            mixed = gate = dead(dead, h.matmul(net.qkvz().w()));
+            mixedStride = cd + vd;
+            gateAt = cd;
+        } else {
+            mixed = dead(dead, h.matmul(net.qkv().w()));
+            gate = dead(dead, h.matmul(net.z().w()));
+            mixedStride = cd;
+            gateAt = 0;
+        }
+        Tensor bs;
+        Tensor as;
+        int baStride;
+        int alphaAt;
+        if (net.betaAlpha() != null) {
+            bs = as = dead(dead, h.matmul(net.betaAlpha().w()));
+            baStride = 2 * nv;
+            alphaAt = nv;
+        } else {
+            bs = dead(dead, h.matmul(net.beta().w()));
+            as = dead(dead, h.matmul(net.alpha().w()));
+            baStride = nv;
+            alphaAt = 0;
+        }
+        Tensor xs = Qwen35Kernels.conv(state.conv, mixed, mixedStride, w.conv(), n, cd, kernel);
+        Tensor out = Qwen35Kernels.delta(xs, (kernel - 1) * cd, state.ssm, 0, false, bs, as, baStride, alphaAt,
+                w.dtBias(), w.a(), n, nk, nv, dk, dv, c.eps());
+        dead.add(state.conv);
+        dead.add(state.ssm);
+        state.conv = xs;
+        state.ssm = out;
+        Tensor reads = dead(dead, out.slice(0, states, states + n * vd));
+        Tensor perHead = dead(dead, reads.reshape(n * nv, dv));
+        Tensor normed = dead(dead, Qwen35.rmsNorm(perHead, w.norm(), c.eps()));
+        Tensor rows = dead(dead, normed.reshape(n, vd));
+        Tensor z = gate.shape().dim(1) == vd ? gate : dead(dead, gate.slice(1, gateAt, gateAt + vd));
+        Tensor gated = dead(dead, rows.mul(dead(dead, z.sigmoid())));
+        return dead(dead, gated.matmul(net.out().w()));
+    }
+
+    /**
+     * The experts: the shared one on the device, the routed ones on the CPU, which wait for the
+     * expert input and the router's logits. What was recorded before that wait moves from {@code
+     * dead} to {@code done} and the previous block's is released.
+     */
+    private Tensor experts(Qwen4.Experts ffn, Tensor h, int n, Weights w, List<Tensor> done, List<Tensor> dead) {
+        int d = c.embd();
+        int e = c.experts();
+        Tensor logits = dead(dead, h.matmul(ffn.router().w()));
+        Tensor both = dead(dead, Tensor.concat(1, h, logits));
+        float[] host = both.toArray();
+        Tensor.release(done, List.of());
+        done.clear();
+        done.addAll(dead);
+        dead.clear();
+
+        Tensor shared = null;
+        if (ffn.sharedUp() != null) {
+            Tensor gate = dead(dead, h.matmul(ffn.sharedGate().w()));
+            Tensor up = dead(dead, h.matmul(ffn.sharedUp().w()));
+            Tensor silu = dead(dead, gate.activation(ActivationOp.SILU, 0));
+            Tensor act = dead(dead, silu.mul(up));
+            Tensor down = dead(dead, act.matmul(ffn.sharedDown().w()));
+            Tensor scale = dead(dead, dead(dead, h.matmul(w.shared())).sigmoid());
+            shared = dead(dead, down.mul(scale));
+            Tensor.evaluate(List.of(shared));
+            device.flush();   // the device works on it while the CPU runs the routed experts
+        }
+
+        float[] input = new float[n * d];
+        float[] scores = new float[n * e];
+        for (int t = 0; t < n; t++) {
+            System.arraycopy(host, t * (d + e), input, t * d, d);
+            System.arraycopy(host, t * (d + e) + d, scores, t * e, e);
+        }
+        Tensor routed = dead(dead, Tensor.of(Shape.of(n, d), ffn.routed(input, scores, n, c), device));
+        return shared == null ? routed : dead(dead, routed.add(shared));
+    }
+}
