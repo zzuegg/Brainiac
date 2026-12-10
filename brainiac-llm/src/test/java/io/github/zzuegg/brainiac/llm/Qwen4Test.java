@@ -101,25 +101,53 @@ class Qwen4Test {
     @Test
     void expertsOnTheGpuGiveWhatExpertsOnTheCpuGive() {
         assumeFalse(DEVICE.equals(Device.cpu()), "needs -PtestDevice with a GPU");
-        float[] onCpu = quantized(0);
-        float[] onGpu = quantized(4);
+        float[] onCpu = quantized(0, "false");
+        float[] onGpu = quantized(4, "false");
         assertArrayEquals(onCpu, onGpu, 0.05f);
     }
 
+    @Test
+    void cachedExpertsOnTheGpuGiveWhatExpertsOnTheCpuGive() throws InterruptedException {
+        assumeFalse(DEVICE.equals(Device.cpu()), "needs -PtestDevice with a GPU");
+        float[] onCpu = quantized(0, "false");
+        String key = "brainiac.llm.gpuExpertLayers";
+        String before = System.getProperty(key);
+        System.setProperty(key, "0");
+        try (Qwen4 model = Qwen4.load(resource("qwen4/model-q8.gguf"), DEVICE)) {
+            assumeTrue(model.cachedExperts() != null, "no cache on this device");
+            // the cache fills after the first pass, on another thread
+            for (int pass = 0; pass < 20 && model.cachedExperts().hitRate() == 0; pass++) {
+                assertArrayEquals(onCpu, model.nextAll(model.newState(1), new int[][] {TOKENS}).toArray(), 0.05f);
+                Thread.sleep(100);
+            }
+            assertTrue(model.cachedExperts().hitRate() > 0, "no expert came from the cache");
+            assertArrayEquals(onCpu, model.nextAll(model.newState(1), new int[][] {TOKENS}).toArray(), 0.05f);
+        } finally {
+            restore(key, before);
+        }
+    }
+
+    private static void restore(String key, String value) {
+        if (value == null) {
+            System.clearProperty(key);
+        } else {
+            System.setProperty(key, value);
+        }
+    }
+
     /** The quantized model's logits, with the experts of {@code blocks} blocks on the test device. */
-    private static float[] quantized(int blocks) {
+    private static float[] quantized(int blocks, String cache) {
         String key = "brainiac.llm.gpuExpertLayers";
         String before = System.getProperty(key);
         System.setProperty(key, Integer.toString(blocks));
+        String cached = System.getProperty("brainiac.llm.expertCache");
+        System.setProperty("brainiac.llm.expertCache", cache);
         try (Qwen4 model = Qwen4.load(resource("qwen4/model-q8.gguf"), DEVICE)) {
             assumeTrue(blocks == 0 || model.expertBlocksOnDevice() == blocks, "no indexed products on this device");
             return model.nextAll(model.newState(1), new int[][] {TOKENS}).toArray();
         } finally {
-            if (before == null) {
-                System.clearProperty(key);
-            } else {
-                System.setProperty(key, before);
-            }
+            restore(key, before);
+            restore("brainiac.llm.expertCache", cached);
         }
     }
 

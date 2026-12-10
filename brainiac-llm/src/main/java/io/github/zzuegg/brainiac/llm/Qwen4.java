@@ -1,6 +1,7 @@
 package io.github.zzuegg.brainiac.llm;
 
 import io.github.zzuegg.brainiac.io.Gguf;
+import io.github.zzuegg.brainiac.nn.HotCache;
 import io.github.zzuegg.brainiac.tensor.DType;
 import io.github.zzuegg.brainiac.tensor.Device;
 import io.github.zzuegg.brainiac.tensor.Shape;
@@ -13,6 +14,8 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.function.IntFunction;
 import java.util.stream.IntStream;
 
@@ -42,8 +45,9 @@ import java.util.stream.IntStream;
  * architecture computes it. On the CPU the weights are read in place from the file in its
  * formats (see {@link Gguf#blocks}), so the model takes about its file size in memory. On a
  * GPU everything but the routed experts runs on the device, and the routed experts of as many
- * blocks as its memory holds ({@code -Dbrainiac.llm.gpuExpertLayers} sets the number); a block
- * with the others on the CPU waits for the device once, to hand its expert input over.
+ * blocks as fit; when not all do, part of that memory instead holds the most used experts of the
+ * other blocks. Such a block waits for the device once, to hand its expert input to the CPU,
+ * which runs the experts the device does not hold.
  */
 public final class Qwen4 implements LanguageModel, AutoCloseable {
 
@@ -61,7 +65,16 @@ public final class Qwen4 implements LanguageModel, AutoCloseable {
 
     /** Left free on a GPU for the passes' states and intermediate values. */
     private static final long WORKSPACE = 3L << 29;
-    /**
+
+    /** The share of the experts' GPU memory that goes to whole blocks when not all fit. */
+    private static final double WHOLE_BLOCKS_SHARE = 0.78;
+
+    /** Makes cached experts' copies beside the passes. */
+    private static final ExecutorService EXPERT_LOADER = Executors.newFixedThreadPool(2, r -> {
+        Thread t = new Thread(r, "brainiac-qwen4-expert-loader");
+        t.setDaemon(true);
+        return t;
+    });    /**
      * The hyperparameters, from the file's {@code qwen4exp.*} keys.
      *
      * @param layers the blocks (without a multi-token-prediction block)
@@ -133,7 +146,7 @@ public final class Qwen4 implements LanguageModel, AutoCloseable {
     private final Qwen4OnDevice onDevice;
 
     private Qwen4(Gguf gguf, Config config, GgmlBlocks embed, GgmlBlocks pleTable, Proj output, Mixer head,
-            Block[] blocks, Ple ple, Device device) {
+            Block[] blocks, Ple ple, Device device, long cacheBytes) {
         this.gguf = gguf;
         this.config = config;
         this.embed = embed;
@@ -142,7 +155,8 @@ public final class Qwen4 implements LanguageModel, AutoCloseable {
         this.head = head;
         this.blocks = blocks;
         this.ple = ple;
-        this.onDevice = device.equals(Device.cpu()) ? null : new Qwen4OnDevice(config, device, blocks, head);
+        this.onDevice = device.equals(Device.cpu()) ? null : new Qwen4OnDevice(config, device, blocks, head,
+                expertCache(cacheBytes, expertBlocksOnDevice(), device));
     }
 
     /**
@@ -204,9 +218,9 @@ public final class Qwen4 implements LanguageModel, AutoCloseable {
         Proj output = new Proj(weight(gguf, outName, device), c.embd(), c.vocab(), device);
         Mixer head = Mixer.load(gguf, "output_hc_", c, device, false);
         Block[] blocks = new Block[c.layers()];
-        int onGpu = gpuExpertLayers(gguf, c, device);
+        Placement placed = placeExperts(gguf, c, device);
         for (int i = 0; i < c.layers(); i++) {
-            blocks[i] = Block.load(gguf, c, i, device, i < onGpu);
+            blocks[i] = Block.load(gguf, c, i, device, i < placed.blocks());
         }
         GgmlBlocks table = null;
         Ple ple = null;
@@ -228,24 +242,27 @@ public final class Qwen4 implements LanguageModel, AutoCloseable {
             }
             ple = Ple.load(gguf, c, c.pleLayer(), device);
         }
-        return new Qwen4(gguf, c, embed, table, output, head, blocks, ple, device);
+        return new Qwen4(gguf, c, embed, table, output, head, blocks, ple, device, placed.cacheBytes());
+    }
+
+    /** The routed experts on the GPU: whole blocks, from the first on, and the bytes of a cache for the others. */
+    private record Placement(int blocks, long cacheBytes) {
     }
 
     /**
-     * How many blocks' routed experts, from the first on, go to the GPU: as many as its memory
-     * holds beside everything else, or {@code -Dbrainiac.llm.gpuExpertLayers}.
+     * Where the routed experts go. All of them on the GPU if they fit; else whole blocks in most
+     * of what is free ({@code -Dbrainiac.llm.gpuExpertLayers} sets the number) and a cache of the
+     * most used experts of the other blocks in the rest ({@code -Dbrainiac.llm.expertCache=false}
+     * for none).
      */
-    private static int gpuExpertLayers(Gguf g, Config c, Device device) {
-        Device.Memory memory = device.equals(Device.cpu()) ? null : device.memory().orElse(null);
-        String asked = System.getProperty("brainiac.llm.gpuExpertLayers");
+    private static Placement placeExperts(Gguf g, Config c, Device device) {
         if (device.equals(Device.cpu()) || !Tensor.zeros(Shape.of(1, 1), device).hasMatmulPackedIndexed()) {
-            return 0;
+            return new Placement(0, 0);
         }
-        if (asked != null) {
-            return Math.clamp(Integer.parseInt(asked), 0, c.layers());
-        }
+        Device.Memory memory = device.memory().orElse(null);
+        Integer asked = Integer.getInteger("brainiac.llm.gpuExpertLayers");
         if (memory == null || memory.budget() <= 0) {
-            return 0;
+            return new Placement(asked == null ? 0 : Math.clamp(asked, 0, c.layers()), 0);
         }
         long free = (long) (memory.budget() * GPU_SHARE) - memory.inUse() - WORKSPACE;
         for (String name : g.names()) {
@@ -253,15 +270,63 @@ public final class Qwen4 implements LanguageModel, AutoCloseable {
                 free -= Qwen35.estimatedGpuBytes(g, name);
             }
         }
+        long experts = 0;
+        for (int i = 0; i < c.layers(); i++) {
+            experts += Qwen35.estimateLayerExperts(g, i);
+        }
+        boolean cached = !"false".equals(System.getProperty("brainiac.llm.expertCache")) && experts > free;
+        long whole = cached ? (long) (free * WHOLE_BLOCKS_SHARE) : free;
+        int most = asked == null ? c.layers() : Math.clamp(asked, 0, c.layers());
+        long room = asked == null ? whole : free;
         int layers = 0;
-        while (layers < c.layers()) {
+        while (layers < most && room >= Qwen35.estimateLayerExperts(g, layers)) {
+            room -= Qwen35.estimateLayerExperts(g, layers);
             free -= Qwen35.estimateLayerExperts(g, layers);
-            if (free < 0) {
-                break;
-            }
             layers++;
         }
-        return layers;
+        boolean rest = !"false".equals(System.getProperty("brainiac.llm.expertCache")) && layers < c.layers();
+        return new Placement(layers, rest ? Math.max(0, free) : 0);
+    }
+
+    /** A copy on the GPU of expert {@code key}, numbered {@code block * experts + expert}; null if unpackable. */
+    private ExpertCopy copyExpert(int key, Device device) {
+        String p = "blk." + key / config.experts() + ".";
+        int x = key % config.experts();
+        Tensor gateUp = Experts.join(gguf, gguf.slice(p + "ffn_gate_exps.weight", x),
+                gguf.slice(p + "ffn_up_exps.weight", x), device);
+        String down = gguf.slice(p + "ffn_down_exps.weight", x);
+        if (gateUp == null || !gguf.packable(down)) {
+            throw new UnsupportedOperationException("expert " + x + " of " + p + " cannot be packed");
+        }
+        ExpertCopy copy = new ExpertCopy(gateUp, gguf.packedTransposed(down, device, null, true));
+        Tensor.prefetchNow(List.of(copy.gateUp(), copy.down()));
+        return copy;
+    }
+
+    /** The cache of the most used experts, or null when there is no memory for one. */
+    private HotCache<Integer, ExpertCopy> expertCache(long bytes, int fullBlocks, Device device) {
+        long cachedBlocks = config.layers() - fullBlocks;
+        if (bytes <= 0 || cachedBlocks <= 0) {
+            return null;
+        }
+        long[] size = new long[config.layers()];
+        for (int i = 0; i < size.length; i++) {
+            size[i] = Qwen35.estimateLayerExperts(gguf, i) * 11 / 10 / config.experts();
+        }
+        // refreshed between passes only (see Qwen4OnDevice), never by a use
+        return new HotCache<>(bytes, key -> size[key / config.experts()], key -> copyExpert(key, device),
+                ExpertCopy::release, Long.MAX_VALUE, Long.MAX_VALUE, Math.max(1, bytes / 8), EXPERT_LOADER);
+    }
+
+    /** The cache of experts on the GPU, or null. */
+    HotCache<Integer, ExpertCopy> cachedExperts() {
+        return onDevice == null ? null : onDevice.cache();
+    }
+
+    /** What the GPU holds of the routed experts. */
+    String expertPlacement() {
+        HotCache<Integer, ExpertCopy> cache = cachedExperts();
+        return "experts of " + expertBlocksOnDevice() + " blocks on the GPU" + (cache == null ? "" : ", " + cache);
     }
 
     /** The blocks whose routed experts run on the GPU. */
@@ -441,6 +506,9 @@ public final class Qwen4 implements LanguageModel, AutoCloseable {
 
     @Override
     public void close() {
+        if (cachedExperts() != null) {
+            cachedExperts().clear();
+        }
         gguf.close();
     }
 
@@ -453,7 +521,7 @@ public final class Qwen4 implements LanguageModel, AutoCloseable {
         return "Qwen4[" + config.layers() + " blocks (" + linear + " delta net), width " + config.embd() + " x "
                 + config.streams() + " streams, " + config.expertsUsed() + " of " + config.experts() + " experts, "
                 + gguf.format("blk.0.ffn_down_exps.weight")
-                + (onDevice == null ? "" : ", experts of " + expertBlocksOnDevice() + " blocks on the GPU") + "]";
+                + (onDevice == null ? "" : ", " + expertPlacement()) + "]";
     }
 
     // ---------------------------------------------------------------- loading
@@ -857,7 +925,7 @@ public final class Qwen4 implements LanguageModel, AutoCloseable {
         }
 
         /** Expert {@code gate | up} side by side, to be one product; null when they cannot be. */
-        private static Tensor join(Gguf g, String gate, String up, Device device) {
+        static Tensor join(Gguf g, String gate, String up, Device device) {
             if (!g.packable(gate) || !g.packable(up)) {
                 return null;
             }
@@ -915,7 +983,11 @@ public final class Qwen4 implements LanguageModel, AutoCloseable {
 
         /** The routed experts' weighted outputs for the rows of {@code h}, chosen by the router's logits. */
         float[] routed(float[] h, float[] logits, int n, Config c) {
-            int d = c.embd();
+            return run(h, n, route(logits, n, c), null, c);
+        }
+
+        /** Which tokens each expert reads, and with what weight, by the router's logits {@code [n, experts]}. */
+        static Picks route(float[] logits, int n, Config c) {
             int e = c.experts();
             int k = c.expertsUsed();
             List<List<Integer>> tokens = new ArrayList<>();
@@ -956,10 +1028,23 @@ public final class Qwen4 implements LanguageModel, AutoCloseable {
                     weights.get(top[j]).add(c.expertScale() != 0 ? w * c.expertScale() : w);
                 }
             }
+            return new Picks(tokens, weights);
+        }
+
+        /**
+         * The weighted outputs of the picked experts for the rows of {@code h}; those marked in
+         * {@code skip} (which may be null) are left out.
+         */
+        float[] run(float[] h, int n, Picks picks, boolean[] skip, Config c) {
+            int d = c.embd();
+            int e = c.experts();
+            List<List<Integer>> tokens = picks.tokens();
+            List<List<Float>> weights = picks.weights();
             float[][] each = new float[e][];
             // one token: the experts one after another, each product split over the CPU's threads,
             // which is faster than a thread per expert; more tokens: the experts side by side
-            IntStream used = IntStream.range(0, e).filter(x -> !tokens.get(x).isEmpty());
+            IntStream used = IntStream.range(0, e)
+                    .filter(x -> !tokens.get(x).isEmpty() && (skip == null || !skip[x]));
             (n > 1 ? used.parallel() : used).forEach(x -> {
                 List<Integer> mine = tokens.get(x);
                 int m = mine.size();
@@ -984,6 +1069,18 @@ public final class Qwen4 implements LanguageModel, AutoCloseable {
                 }
             }
             return out;
+        }
+    }
+
+    /** Each expert's tokens of a pass and their weights. */
+    record Picks(List<List<Integer>> tokens, List<List<Float>> weights) {
+    }
+
+    /** A cached expert's weights on the GPU: gate and up side by side, and down. */
+    record ExpertCopy(Tensor gateUp, Tensor down) {
+        void release() {
+            gateUp.release();
+            down.release();
         }
     }
 
