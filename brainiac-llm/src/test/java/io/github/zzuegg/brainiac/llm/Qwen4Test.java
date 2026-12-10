@@ -21,6 +21,7 @@ import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Set;
 
 import org.junit.jupiter.api.Test;
 
@@ -155,6 +156,66 @@ class Qwen4Test {
             restore(key, before);
             restore("brainiac.llm.expertCache", cached);
         }
+    }
+
+    @Test
+    void goingBackOverAPassLeavesAStateThatNeverReadWhatWasDropped() {
+        try (Qwen4 model = drafting()) {
+            int[] prompt = Arrays.copyOf(TOKENS, 4);
+            int[] guesses = Arrays.copyOfRange(TOKENS, 4, TOKENS.length);
+            int[] rest = {7, 1, 25, 8};
+            for (int kept = 0; kept <= guesses.length; kept++) {
+                LanguageModel.State state = model.draftingState();
+                model.next(state, new int[][] {prompt}, null);
+                model.draftStart(state, guesses(prompt.length));
+                model.nextAll(state, new int[][] {guesses});
+                state = state.truncate(prompt.length + kept);
+                assertEquals(prompt.length + kept, state.length());
+                if (kept > 0) {
+                    model.draftStart(state, guesses(kept));   // the states that stayed
+                }
+                float[] after = model.nextAll(state, new int[][] {rest}).toArray();
+
+                LanguageModel.State fresh = model.newState(1);
+                model.next(fresh, new int[][] {prompt}, null);
+                if (kept > 0) {
+                    model.nextAll(fresh, new int[][] {Arrays.copyOf(guesses, kept)});
+                }
+                float[] expected = model.nextAll(fresh, new int[][] {rest}).toArray();
+                assertArrayEquals(expected, after, TOLERANCE, "kept " + kept);
+            }
+        }
+    }
+
+    @Test
+    void speculativeGreedyDecodingWritesWhatGreedyDecodingWrites() {
+        try (Qwen4 model = drafting()) {
+            Generator gen = new Generator(model, null);
+            Generator.Options o = Generator.Options.greedy(24).withStopTokens(Set.of());
+            int[] prompt = Arrays.copyOf(TOKENS, 6);
+            int[] expected = gen.generate(new int[][] {prompt}, o, null).getFirst().tokens();
+            for (int lookahead = 1; lookahead <= 3; lookahead++) {
+                Generator.Speculation s = gen.speculative(prompt, lookahead, o, null);
+                assertArrayEquals(expected, s.output().tokens(), s.toString());
+            }
+        }
+    }
+
+    @Test
+    void draftsOnlyWithADraftBlock() {
+        try (Qwen4 model = Qwen4.load(resource(FILE), Device.cpu())) {
+            assertFalse(model.drafts());
+        }
+    }
+
+    /** The quantized model with the random draft block, its experts on the test device. */
+    private static Qwen4 drafting() {
+        return Qwen4.load(resource("qwen4/model-q8.gguf"), resource("qwen4/draft.gguf"), DEVICE);
+    }
+
+    /** Any {@code n} tokens to pair states with. */
+    private static int[] guesses(int n) {
+        return Arrays.copyOf(TOKENS, n);
     }
 
     @Test

@@ -29,6 +29,9 @@ final class Qwen4OnDevice {
         /** The state at the front; the buffer may hold the last pass's reads after it. */
         Tensor ssm;
 
+        /** The last pass's way back, or null. */
+        private Past past;
+
         private Recurrent(Tensor conv, Tensor ssm) {
             this.conv = conv;
             this.ssm = ssm;
@@ -50,6 +53,39 @@ final class Qwen4OnDevice {
         private static int states(Qwen4.Config c) {
             return c.valueHeads() * c.valueDim() * c.keyDim();
         }
+
+        /** Adds what the next pass, or going back, reads. */
+        void tensors(List<Tensor> into) {
+            into.add(conv);
+            into.add(ssm);
+            if (past != null) {
+                into.add(past.window);
+                into.add(past.ssm);
+                into.add(past.beta);
+                into.add(past.alpha);
+            }
+        }
+
+        /** Gives the way back up: what it holds goes with the pass's other dead tensors. */
+        private void forget(List<Tensor> dead) {
+            if (past == null) {
+                return;
+            }
+            dead.add(past.window);
+            dead.add(past.ssm);
+            dead.add(past.beta);
+            if (past.alpha != past.beta) {
+                dead.add(past.alpha);
+            }
+            past = null;
+        }
+    }
+
+    /**
+     * A pass's convolution inputs, the delta state before it and what the delta rule read; the
+     * convolution's outputs are the front of the state's own tensor.
+     */
+    private record Past(Tensor window, Tensor ssm, Tensor beta, int stride, Tensor alpha, int alphaAt, int n) {
     }
 
     /** One block's vectors on the device. */
@@ -62,6 +98,11 @@ final class Qwen4OnDevice {
     private final Weights[] weights;
     private final Tensor headGain;
     private final Tensor ones;
+    /** The draft block and its vectors, or nulls. */
+    private final Qwen4Draft draft;
+    private final Weights draftWeights;
+    private final Tensor draftNorm;
+    private final Tensor draftGain;
 
     /** The most used experts of the blocks whose experts are not all on the device; null without. */
     private final HotCache<Integer, Qwen4.ExpertCopy> cache;
@@ -71,23 +112,18 @@ final class Qwen4OnDevice {
     private int untilRefresh = FIRST_REFRESH;
 
     Qwen4OnDevice(Qwen4.Config c, Device device, Qwen4.Block[] blocks, Qwen4.Mixer head,
-            HotCache<Integer, Qwen4.ExpertCopy> cache) {
+            HotCache<Integer, Qwen4.ExpertCopy> cache, Qwen4Draft draft) {
         this.cache = cache;
         this.c = c;
         this.device = device;
         this.weights = new Weights[blocks.length];
         for (int i = 0; i < blocks.length; i++) {
-            Qwen4.Block b = blocks[i];
-            Qwen4.Attention att = b.attention();
-            Qwen4.DeltaNet delta = b.delta();
-            Qwen4.Experts ffn = b.ffn();
-            weights[i] = new Weights(row(b.attnMix().norm()), row(b.ffnMix().norm()),
-                    att == null ? null : vector(att.qNorm()), att == null ? null : vector(att.kNorm()),
-                    delta == null ? null : vector(delta.conv()), delta == null ? null : vector(delta.dtBias()),
-                    delta == null ? null : vector(delta.a()), delta == null ? null : vector(delta.norm()),
-                    ffn.sharedWeight() == null ? null
-                            : Tensor.of(Shape.of(c.embd(), 1), ffn.sharedWeight(), device));
+            weights[i] = weights(blocks[i]);
         }
+        this.draft = draft;
+        this.draftWeights = draft == null ? null : weights(draft.block());
+        this.draftNorm = draft == null ? null : vector(draft.hnorm());
+        this.draftGain = draft == null ? null : row(draft.head().norm());
         this.headGain = row(head.norm());
         float[] one = new float[c.embd()];
         Arrays.fill(one, 1);
@@ -96,6 +132,17 @@ final class Qwen4OnDevice {
 
     HotCache<Integer, Qwen4.ExpertCopy> cache() {
         return cache;
+    }
+
+    private Weights weights(Qwen4.Block b) {
+        Qwen4.Attention att = b.attention();
+        Qwen4.DeltaNet delta = b.delta();
+        Qwen4.Experts ffn = b.ffn();
+        return new Weights(row(b.attnMix().norm()), row(b.ffnMix().norm()),
+                att == null ? null : vector(att.qNorm()), att == null ? null : vector(att.kNorm()),
+                delta == null ? null : vector(delta.conv()), delta == null ? null : vector(delta.dtBias()),
+                delta == null ? null : vector(delta.a()), delta == null ? null : vector(delta.norm()),
+                ffn.sharedWeight() == null ? null : Tensor.of(Shape.of(c.embd(), 1), ffn.sharedWeight(), device));
     }
 
     /** A vector as one row, to scale rows by. */
@@ -137,7 +184,7 @@ final class Qwen4OnDevice {
             Tensor[] mixed = mix(b.attnMix(), x, w.attnGain(), n, dead);
             Tensor y;
             if (b.delta() != null) {
-                y = delta(b.delta(), mixed[0], n, row.deltaOnDevice(i, c, device), w, dead);
+                y = delta(b.delta(), mixed[0], n, row.deltaOnDevice(i, c, device), row.keeps(n), w, dead);
             } else {
                 if (rope == null) {
                     rope = rope(row.position, n);
@@ -158,6 +205,9 @@ final class Qwen4OnDevice {
             Tensor.evaluate(kept);
             Tensor.release(dead, kept);
             dead.clear();
+        }
+        if (row.draft != null) {
+            row.hidden.add(x);   // for the draft block; row.deviceTensors() keeps it
         }
         int rows = each ? n : 1;
         Tensor last = rows == n ? x : dead(dead, x.slice(0, n - rows, n));
@@ -182,6 +232,88 @@ final class Qwen4OnDevice {
             }
         }
         return result;
+    }
+
+    /**
+     * The draft block over {@code n} pairs from the draft memory's position: the streams {@code h}
+     * and the tokens' normalized embeddings {@code e}, once per stream. See {@link Qwen4Draft}.
+     */
+    float[] draft(Qwen4 model, Qwen4.Row row, Tensor h, float[] e, int n, boolean best, boolean want) {
+        int d = c.embd();
+        int s = c.streams();
+        Qwen4.Row memory = row.draft;
+        Qwen4.Block b = draft.block();
+        Weights w = draftWeights;
+        List<Tensor> dead = new ArrayList<>();
+        Tensor own = dead(dead, Tensor.of(Shape.of(n * s, d), e, device));
+        Tensor normed = dead(dead, Qwen35.rmsNorm(h, draftNorm, c.eps()));
+        Tensor streams = dead(dead, normed.reshape(n * s, d));
+        Tensor joined = dead(dead, Tensor.concat(1, own, streams));
+        Tensor each = dead(dead, joined.matmul(draft.eh().w()));
+        Tensor x = dead(dead, each.reshape(n, c.wide()));
+        Tensor[] rope = rope(memory.position, n);
+        dead.addAll(Arrays.asList(rope));
+
+        Tensor[] mixed = mix(b.attnMix(), x, w.attnGain(), n, dead);
+        Tensor y = attention(b.attention(), mixed[0], n, memory.attentionOnDevice(0), rope, w, dead);
+        x = dead(dead, combine(x, y, mixed[1], n, dead));
+        Tensor[] f = mix(b.ffnMix(), x, w.ffnGain(), n, dead);
+        Tensor out = experts(b.ffn(), c.layers(), f[0], n, w, dead);
+        x = dead(dead, combine(x, out, f[1], n, dead));
+
+        float[] result = null;
+        Tensor next = null;
+        if (want) {
+            next = dead(dead, x.slice(0, n - 1, n)).copy();
+            Tensor[] head = mix(draft.head(), next, draftGain, 1, dead);
+            Tensor logits = dead(dead, head[0].matmul(model.output().w()));
+            result = best ? dead(dead, logits.argmax(-1)).toArray() : logits.toArray();
+        }
+        List<Tensor> kept = new ArrayList<>(memory.deviceTensors());
+        kept.add(want ? next : x);
+        Tensor.evaluate(kept);
+        if (want) {
+            if (row.draftHidden != null) {
+                row.draftHidden.release();
+            }
+            row.draftHidden = next;
+        } else {
+            kept.removeLast();   // only evaluated to run the cache's writes; nothing reads it
+        }
+        Tensor.release(dead, kept);
+        return result;
+    }
+
+    /** Keeps the first {@code j} tokens of the last pass of block {@code block}'s delta net. */
+    void rewind(int block, Recurrent state, int j) {
+        Past past = state.past;
+        if (j == past.n) {
+            return;
+        }
+        int cd = c.convDim();
+        int kernel = c.convKernel();
+        Weights w = weights[block];
+        Tensor window = past.window.slice(0, j, j + kernel - 1);
+        Tensor flat = window.reshape((kernel - 1) * cd);
+        Tensor conv = flat.copy();
+        Tensor ssm = j == 0 ? past.ssm : Qwen35Kernels.delta(state.conv, (kernel - 1) * cd, past.ssm, 0, false,
+                past.beta, past.alpha, past.stride, past.alphaAt, w.dtBias(), w.a(), j, c.keyHeads(), c.valueHeads(),
+                c.keyDim(), c.valueDim(), c.eps());
+        Tensor.evaluate(List.of(conv, ssm));
+        List<Tensor> dead = new ArrayList<>(List.of(window, flat, state.conv, state.ssm));
+        if (j > 0) {
+            state.forget(dead);
+        } else {
+            dead.add(past.window);
+            dead.add(past.beta);
+            if (past.alpha != past.beta) {
+                dead.add(past.alpha);
+            }
+            state.past = null;
+        }
+        state.conv = conv;
+        state.ssm = ssm;
+        Tensor.release(dead, List.of(conv, ssm));
     }
 
     /** A mixer: the block's input {@code [n, embd]} and each stream's injection {@code [n, streams]}. */
@@ -261,7 +393,8 @@ final class Qwen4OnDevice {
         return dead(dead, gated.matmul(att.o().w()));
     }
 
-    private Tensor delta(Qwen4.DeltaNet net, Tensor h, int n, Recurrent state, Weights w, List<Tensor> dead) {
+    private Tensor delta(Qwen4.DeltaNet net, Tensor h, int n, Recurrent state, boolean keep, Weights w,
+            List<Tensor> dead) {
         int nk = c.keyHeads();
         int dk = c.keyDim();
         int nv = c.valueHeads();
@@ -298,11 +431,22 @@ final class Qwen4OnDevice {
             baStride = nv;
             alphaAt = 0;
         }
+        state.forget(dead);
+        Tensor window = null;
+        if (keep) {
+            Tensor before = dead(dead, dead(dead, state.conv.slice(0, 0, (kernel - 1) * cd)).reshape(kernel - 1, cd));
+            Tensor raw = mixedStride == cd ? mixed : dead(dead, mixed.slice(1, 0, cd));
+            window = Tensor.concat(0, before, dead(dead, raw.reshape(n, cd)));
+        }
         Tensor xs = Qwen35Kernels.conv(state.conv, mixed, mixedStride, w.conv(), n, cd, kernel);
         Tensor out = Qwen35Kernels.delta(xs, (kernel - 1) * cd, state.ssm, 0, false, bs, as, baStride, alphaAt,
                 w.dtBias(), w.a(), n, nk, nv, dk, dv, c.eps());
         dead.add(state.conv);
-        dead.add(state.ssm);
+        if (keep) {
+            state.past = new Past(window, state.ssm, bs, baStride, as, alphaAt, n);
+        } else {
+            dead.add(state.ssm);
+        }
         state.conv = xs;
         state.ssm = out;
         Tensor reads = dead(dead, out.slice(0, states, states + n * vd));

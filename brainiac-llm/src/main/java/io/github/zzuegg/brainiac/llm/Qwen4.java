@@ -39,7 +39,12 @@ import java.util.stream.IntStream;
  *
  * <p>The attention blocks attend to every earlier position. The reference attends only to the
  * 2048 or so its indexer picks, so the two agree exactly up to that many positions and differ
- * slightly beyond. The multi-token-prediction block some files carry is not used.
+ * slightly beyond.
+ *
+ * <p>With the file of its multi-token-prediction block ({@code -Dbrainiac.llm.mtp=<file>}) the
+ * model drafts its own next tokens ({@link SelfDrafting}); only a {@link #draftingState} keeps
+ * what drafting needs, and only it can {@linkplain LanguageModel.State#truncate go back}, over
+ * its last pass of up to 64 tokens.
  *
  * <p>The model runs on {@code device}, one sequence at a time, as llama.cpp's graph for this
  * architecture computes it. On the CPU the weights are read in place from the file in its
@@ -49,7 +54,7 @@ import java.util.stream.IntStream;
  * other blocks. Such a block waits for the device once, to hand its expert input to the CPU,
  * which runs the experts the device does not hold.
  */
-public final class Qwen4 implements LanguageModel, AutoCloseable {
+public final class Qwen4 implements LanguageModel, SelfDrafting, AutoCloseable {
 
     /** The GGUF {@code general.architecture} of these models. */
     public static final String ARCHITECTURE = "qwen4exp";
@@ -65,6 +70,12 @@ public final class Qwen4 implements LanguageModel, AutoCloseable {
 
     /** Left free on a GPU for the passes' states and intermediate values. */
     private static final long WORKSPACE = 3L << 29;
+
+    /** The longest pass after which a drafting state can go back to any of its tokens. */
+    private static final int MOST_KEPT = 64;
+
+    /** Tokens per pass of the draft block. */
+    private static final int DRAFT_CHUNK = 64;
 
     /** Up to this many tokens a pass, the CPU shares all their experts' products out at once. */
     private static final int FEW = 16;
@@ -145,11 +156,14 @@ public final class Qwen4 implements LanguageModel, AutoCloseable {
     private final Mixer head;
     private final Block[] blocks;
     private final Ple ple;
+    private final Device device;
+    /** The draft block, or {@code null} without one. */
+    private final Qwen4Draft draft;
     /** The blocks' path on a GPU, or {@code null} on the CPU. */
     private final Qwen4OnDevice onDevice;
 
     private Qwen4(Gguf gguf, Config config, GgmlBlocks embed, GgmlBlocks pleTable, Proj output, Mixer head,
-            Block[] blocks, Ple ple, Device device, long cacheBytes) {
+            Block[] blocks, Ple ple, Qwen4Draft draft, Device device, long cacheBytes) {
         this.gguf = gguf;
         this.config = config;
         this.embed = embed;
@@ -158,8 +172,10 @@ public final class Qwen4 implements LanguageModel, AutoCloseable {
         this.head = head;
         this.blocks = blocks;
         this.ple = ple;
+        this.device = device;
+        this.draft = draft;
         this.onDevice = device.equals(Device.cpu()) ? null : new Qwen4OnDevice(config, device, blocks, head,
-                expertCache(cacheBytes, expertBlocksOnDevice(), device));
+                expertCache(cacheBytes, expertBlocksOnDevice(), device), draft);
     }
 
     /**
@@ -188,16 +204,30 @@ public final class Qwen4 implements LanguageModel, AutoCloseable {
     }
 
     /**
-     * Loads a model. The file stays mapped until {@link #close}.
+     * Loads a model, with the draft block of {@code -Dbrainiac.llm.mtp=<file>} if set. The files
+     * stay mapped until {@link #close}.
      *
      * @param path the {@code .gguf} file, or the first file of a split
      * @param device where the products run
      * @return the model
      */
     public static Qwen4 load(Path path, Device device) {
+        return load(path, draftProperty(), device);
+    }
+
+    /**
+     * Loads a model and the file of its multi-token-prediction block. The files stay mapped
+     * until {@link #close}.
+     *
+     * @param path the {@code .gguf} file, or the first file of a split
+     * @param draft the draft block's {@code .gguf} file, or {@code null} for none
+     * @param device where the products run
+     * @return the model
+     */
+    public static Qwen4 load(Path path, Path draft, Device device) {
         Gguf gguf = Gguf.open(path, true);
         try {
-            return load(gguf, device);
+            return load(gguf, draft, device);
         } catch (RuntimeException e) {
             gguf.close();
             throw e;
@@ -212,6 +242,16 @@ public final class Qwen4 implements LanguageModel, AutoCloseable {
      * @return the model
      */
     public static Qwen4 load(Gguf gguf, Device device) {
+        return load(gguf, draftProperty(), device);
+    }
+
+    /** The draft block's file of {@code -Dbrainiac.llm.mtp}, or null without one. */
+    private static Path draftProperty() {
+        String file = System.getProperty("brainiac.llm.mtp", "");
+        return file.endsWith(".gguf") ? Path.of(file) : null;
+    }
+
+    private static Qwen4 load(Gguf gguf, Path draftFile, Device device) {
         if (!reads(gguf)) {
             throw new IllegalArgumentException("not a qwen4exp model: " + gguf.architecture());
         }
@@ -221,7 +261,8 @@ public final class Qwen4 implements LanguageModel, AutoCloseable {
         Proj output = new Proj(weight(gguf, outName, device), c.embd(), c.vocab(), device);
         Mixer head = Mixer.load(gguf, "output_hc_", c, device, false);
         Block[] blocks = new Block[c.layers()];
-        Placement placed = placeExperts(gguf, c, device);
+        Qwen4Draft draft = draftFile == null ? null : Qwen4Draft.load(draftFile, c, device);
+        Placement placed = placeExperts(gguf, c, device, draft == null ? 0 : draftBytes(draft, c));
         for (int i = 0; i < c.layers(); i++) {
             blocks[i] = Block.load(gguf, c, i, device, i < placed.blocks());
         }
@@ -245,7 +286,21 @@ public final class Qwen4 implements LanguageModel, AutoCloseable {
             }
             ple = Ple.load(gguf, c, c.pleLayer(), device);
         }
-        return new Qwen4(gguf, c, embed, table, output, head, blocks, ple, device, placed.cacheBytes());
+        return new Qwen4(gguf, c, embed, table, output, head, blocks, ple, draft, device, placed.cacheBytes());
+    }
+
+    /**
+     * What drafting will take on the device beyond the draft block's experts, which are there
+     * already: its other weights, and the streams it waits to read.
+     */
+    private static long draftBytes(Qwen4Draft draft, Config c) {
+        long bytes = 4L * c.wide() * CHUNK * 8;
+        for (String name : draft.gguf().names()) {
+            if (name.startsWith("blk." + c.layers() + ".") && !name.contains("_exps.")) {
+                bytes += Qwen35.estimatedGpuBytes(draft.gguf(), name);
+            }
+        }
+        return bytes;
     }
 
     /** The routed experts on the GPU: whole blocks, from the first on, and the bytes of a cache for the others. */
@@ -258,7 +313,7 @@ public final class Qwen4 implements LanguageModel, AutoCloseable {
      * most used experts of the other blocks in the rest ({@code -Dbrainiac.llm.expertCache=false}
      * for none).
      */
-    private static Placement placeExperts(Gguf g, Config c, Device device) {
+    private static Placement placeExperts(Gguf g, Config c, Device device, long reserved) {
         if (device.equals(Device.cpu()) || !Tensor.zeros(Shape.of(1, 1), device).hasMatmulPackedIndexed()) {
             return new Placement(0, 0);
         }
@@ -267,7 +322,7 @@ public final class Qwen4 implements LanguageModel, AutoCloseable {
         if (memory == null || memory.budget() <= 0) {
             return new Placement(asked == null ? 0 : Math.clamp(asked, 0, c.layers()), 0);
         }
-        long free = (long) (memory.budget() * GPU_SHARE) - memory.inUse() - WORKSPACE;
+        long free = (long) (memory.budget() * GPU_SHARE) - memory.inUse() - WORKSPACE - reserved;
         for (String name : g.names()) {
             if (!name.contains("_exps.") && !name.startsWith("per_layer_token_embd") && !name.startsWith("token_embd")) {
                 free -= Qwen35.estimatedGpuBytes(g, name);
@@ -357,6 +412,178 @@ public final class Qwen4 implements LanguageModel, AutoCloseable {
     }
 
     @Override
+    public boolean drafts() {
+        return draft != null;
+    }
+
+    @Override
+    public State draftingState() {
+        if (draft == null) {
+            throw new UnsupportedOperationException("this model was loaded without a draft block");
+        }
+        Cache c = new Cache(config, 1);
+        c.model = this;
+        c.rows[0].draft = new Row(1);
+        return c;
+    }
+
+    @Override
+    public float[] draftStart(State state, int[] tokens) {
+        return draftStart(state, tokens, false);
+    }
+
+    @Override
+    public int draftStartBest(State state, int[] tokens) {
+        return (int) draftStart(state, tokens, true)[0];
+    }
+
+    private float[] draftStart(State state, int[] tokens, boolean best) {
+        Row row = draftRow(state);
+        int total = 0;
+        for (Tensor t : row.hidden) {
+            total += t.shape().dim(0);
+        }
+        if (total == 0 || total != tokens.length) {
+            throw new IllegalArgumentException(tokens.length + " tokens for " + total + " states");
+        }
+        row.draft.cutAttention(0, row.draftLength);
+        int at = row.hiddenStart;
+        int offset = 0;
+        float[] logits = null;
+        for (Tensor chunk : row.hidden) {
+            int rows = chunk.shape().dim(0);
+            for (int from = 0; from < rows; from += DRAFT_CHUNK) {
+                int to = Math.min(rows, from + DRAFT_CHUNK);
+                Tensor part = from == 0 && to == rows ? chunk : chunk.slice(0, from, to).copy();
+                int[] ids = Arrays.copyOfRange(tokens, offset, offset + to - from);
+                logits = draftPass(row, part, ids, at + offset, best, offset + to - from == total);
+                if (part != chunk) {
+                    part.release();
+                }
+                offset += to - from;
+            }
+            chunk.release();
+        }
+        row.hidden.clear();
+        row.draftLength = row.draft.attentionLength(0);
+        row.draftNext = at + total;
+        return logits;
+    }
+
+    @Override
+    public float[] draftNext(State state, int token) {
+        Row row = draftRow(state);
+        return draftPass(row, row.draftHidden, new int[] {token}, row.draftNext++, false, true);
+    }
+
+    @Override
+    public int draftNextBest(State state, int token) {
+        Row row = draftRow(state);
+        return (int) draftPass(row, row.draftHidden, new int[] {token}, row.draftNext++, true, true)[0];
+    }
+
+    @Override
+    public void draftRewind(State state) {
+        Row row = draftRow(state);
+        row.draft.cutAttention(0, row.draftLength);
+    }
+
+    private Row draftRow(State state) {
+        Row row = ((Cache) state).rows[0];
+        if (row.draft == null || draft == null) {
+            throw new IllegalArgumentException("not a drafting state of this model");
+        }
+        return row;
+    }
+
+    /**
+     * The draft block over pairs of streams {@code h} {@code [n, streams * embd]} and the tokens
+     * after them, from position {@code at}. With {@code want}, the guess after the last (its
+     * logits, or with {@code best} only the best token's index), keeping the block's streams
+     * there for the next step; else null.
+     */
+    private float[] draftPass(Row row, Tensor h, int[] tokens, int at, boolean best, boolean want) {
+        Config c = config;
+        int n = tokens.length;
+        int d = c.embd();
+        int s = c.streams();
+        int w = c.wide();
+        // the token's embedding, once per stream: [n * streams, embd]
+        float[] e = new float[n * w];
+        float[] one = new float[d];
+        for (int t = 0; t < n; t++) {
+            embed.decodeRow(tokens[t], one);
+            rmsNorm(one, 0, d, draft.enorm(), 0, c.eps());
+            for (int j = 0; j < s; j++) {
+                System.arraycopy(one, 0, e, t * w + j * d, d);
+            }
+        }
+        row.draft.position = at;
+        if (onDevice != null) {
+            return onDevice.draft(this, row, h, e, n, best, want);
+        }
+        float[] streams = h.toArray();
+        for (int t = 0; t < n; t++) {
+            rmsNorm(streams, t * w, w, draft.hnorm(), 0, c.eps());
+        }
+        float[] joined = new float[n * s * 2 * d];
+        for (int i = 0; i < n * s; i++) {
+            System.arraycopy(e, i * d, joined, i * 2 * d, d);
+            System.arraycopy(streams, i * d, joined, i * 2 * d + d, d);
+        }
+        float[] res = draft.eh().apply(joined, n * s);
+        draft.block().forward(res, n, row.draft, 0, c);
+        if (!want) {
+            return null;
+        }
+        float[] last = Arrays.copyOfRange(res, (n - 1) * w, n * w);
+        row.draftHidden = Tensor.of(Shape.of(1, w), last, Device.cpu());
+        float[] logits = output.apply(draft.head().mix(last, 1, c).mixed(), 1);
+        if (!best) {
+            return logits;
+        }
+        int top = 0;
+        for (int i = 1; i < logits.length; i++) {
+            top = logits[i] > logits[top] ? i : top;
+        }
+        return new float[] {top};
+    }
+
+    /** Goes back to just after the first {@code j} tokens of the last pass. */
+    private void rewind(Row row, int j) {
+        Config c = config;
+        int dropped = row.lastN - j;
+        for (int i = 0; i < blocks.length; i++) {
+            if (blocks[i].delta() == null) {
+                row.cutAttention(i, row.attentionLength(i) - dropped);
+            } else if (onDevice != null) {
+                onDevice.rewind(i, row.deltaOnDevice(i, c, device), j);
+            } else {
+                blocks[i].delta().rewind(row.delta(i, c), j, c);
+            }
+        }
+        if (row.pleAll != null) {
+            System.arraycopy(row.pleAll, j * c.wide(), row.pleHistory, 0, row.pleHistory.length);
+            row.pleAll = null;
+        }
+        row.recent = row.recentBefore;
+        row.remember(Arrays.copyOf(row.lastIds, j), c);
+        row.position -= dropped;
+        row.lastLogits = null;
+        row.lastN = 0;
+        if (!row.hidden.isEmpty()) {
+            Tensor last = row.hidden.removeLast();
+            int rows = last.shape().dim(0) - dropped;
+            if (rows > 0) {
+                Tensor kept = last.slice(0, 0, rows).copy();
+                Tensor.evaluate(List.of(kept));
+                row.hidden.add(kept);
+            }
+            last.release();
+        }
+    }
+
+    @Override
     public Tensor next(State state, int[][] tokens, boolean[][] padding) {
         Cache cache = (Cache) state;
         if (tokens.length != cache.rows.length) {
@@ -417,6 +644,13 @@ public final class Qwen4 implements LanguageModel, AutoCloseable {
     private float[] forward(Row row, int[] ids, boolean each) {
         Config c = config;
         int n = ids.length;
+        row.lastN = row.keeps(n) ? n : 0;
+        row.lastIds = ids;
+        row.recentBefore = row.recent;
+        row.pleAll = null;
+        if (row.draft != null && row.hidden.isEmpty()) {
+            row.hiddenStart = row.position;
+        }
         int d = c.embd();
         int s = c.streams();
         // the streams start as copies of the embedding: [n, streams, embd]
@@ -441,6 +675,9 @@ public final class Qwen4 implements LanguageModel, AutoCloseable {
             blocks[i].forward(res, n, row, i, c);
         }
         row.remember(ids, c);
+        if (row.draft != null) {
+            row.hidden.add(Tensor.of(Shape.of(n, s * d), res, Device.cpu()));
+        }
         int rows = each ? n : 1;
         float[] last = Arrays.copyOfRange(res, (n - rows) * s * d, n * s * d);
         float[] h = head.mix(last, rows, c).mixed();
@@ -511,6 +748,9 @@ public final class Qwen4 implements LanguageModel, AutoCloseable {
     public void close() {
         if (cachedExperts() != null) {
             cachedExperts().clear();
+        }
+        if (draft != null) {
+            draft.close();
         }
         gguf.close();
     }
@@ -843,6 +1083,9 @@ public final class Qwen4 implements LanguageModel, AutoCloseable {
                 }
             });
             System.arraycopy(all, n * w, past, 0, hist * w);
+            if (row.keeps(n)) {
+                row.pleAll = all;
+            }
         }
     }
 
@@ -859,7 +1102,7 @@ public final class Qwen4 implements LanguageModel, AutoCloseable {
 
         void forward(float[] res, int n, Row row, int layer, Config c) {
             Mixed a = attnMix.mix(res, n, c);
-            float[] y = delta != null ? delta.forward(a.mixed(), n, row.delta(layer, c), c)
+            float[] y = delta != null ? delta.forward(a.mixed(), n, row.delta(layer, c), row.keeps(n), c)
                     : attention.forward(a.mixed(), n, row.attention(layer), row.position, c);
             combine(res, y, a.inject(), n, c);
             Mixed f = ffnMix.mix(res, n, c);
@@ -1223,7 +1466,7 @@ public final class Qwen4 implements LanguageModel, AutoCloseable {
                     floats(g, p + "ssm_norm.weight"), Proj.of(g, p + "ssm_out.weight", device));
         }
 
-        float[] forward(float[] h, int n, Recurrent state, Config c) {
+        float[] forward(float[] h, int n, Recurrent state, boolean keep, Config c) {
             int nk = c.keyHeads();
             int dk = c.keyDim();
             int nv = c.valueHeads();
@@ -1260,27 +1503,32 @@ public final class Qwen4 implements LanguageModel, AutoCloseable {
                 as = alpha.apply(h, n);
             }
             float[] result = new float[n * vd];
-            float qScale = (float) (1 / Math.sqrt(dk));
             float[] xs = new float[n * cd];
             float[] conv0 = state.conv;
+            float[] window = null;
+            if (keep) {
+                // the convolution's inputs and the state before, to go back to any of these tokens
+                window = Arrays.copyOf(conv0, conv0.length + n * cd);
+                System.arraycopy(mixed, 0, window, conv0.length, n * cd);
+            }
             IntStream blocks = IntStream.range(0, Math.ceilDiv(cd, 64));
             (n > 1 ? blocks.parallel() : blocks).forEach(block -> {
-                float[] window = new float[kernel];
+                float[] last = new float[kernel];
                 for (int ch = 64 * block; ch < Math.min(cd, 64 * block + 64); ch++) {
                     for (int i = 0; i < kernel - 1; i++) {
-                        window[i] = conv0[i * cd + ch];
+                        last[i] = conv0[i * cd + ch];
                     }
                     for (int t = 0; t < n; t++) {
-                        window[kernel - 1] = mixed[t * cd + ch];
+                        last[kernel - 1] = mixed[t * cd + ch];
                         float sum = 0;
                         for (int i = 0; i < kernel; i++) {
-                            sum += conv[ch * kernel + i] * window[i];
+                            sum += conv[ch * kernel + i] * last[i];
                         }
                         xs[t * cd + ch] = silu(sum);
-                        System.arraycopy(window, 1, window, 0, kernel - 1);
+                        System.arraycopy(last, 1, last, 0, kernel - 1);
                     }
                     for (int i = 0; i < kernel - 1; i++) {
-                        conv0[i * cd + ch] = window[i];
+                        conv0[i * cd + ch] = last[i];
                     }
                 }
             });
@@ -1290,9 +1538,36 @@ public final class Qwen4 implements LanguageModel, AutoCloseable {
                     l2Norm(xs, t * cd + j * dk, dk, c.eps());
                 }
             });
+            state.past = keep ? new Past(window, state.ssm.clone(), xs, bs, as, n) : null;
+            recur(state.ssm, xs, bs, as, gate, result, n, c);
+            return out.apply(result, n);
+        }
+
+        /** Keeps the first {@code j} tokens of the last pass, which kept a way back. */
+        void rewind(Recurrent state, int j, Config c) {
+            Past past = state.past;
+            if (j == past.n()) {
+                return;
+            }
+            System.arraycopy(past.window(), j * c.convDim(), state.conv, 0, state.conv.length);
+            System.arraycopy(past.ssm(), 0, state.ssm, 0, state.ssm.length);
+            recur(state.ssm, past.xs(), past.beta(), past.alpha(), null, new float[j * c.valueHeads() * c.valueDim()],
+                    j, c);
+            state.past = null;
+        }
+
+        /** The delta rule over {@code n} tokens, updating {@code m}; its reads go to {@code result}. */
+        private void recur(float[] m, float[] xs, float[] bs, float[] as, float[] gate, float[] result, int n,
+                Config c) {
+            int nk = c.keyHeads();
+            int dk = c.keyDim();
+            int nv = c.valueHeads();
+            int dv = c.valueDim();
+            int cd = c.convDim();
+            int vd = nv * dv;
+            float qScale = (float) (1 / Math.sqrt(dk));
             IntStream.range(0, nv).parallel().forEach(head -> {
                 int kh = head % nk;   // llama.cpp's tiled order of the value heads
-                float[] m = state.ssm;
                 int so = head * dv * dk;
                 for (int tt = 0; tt < n; tt++) {
                     int qo = tt * cd + kh * dk;
@@ -1317,12 +1592,11 @@ public final class Qwen4 implements LanguageModel, AutoCloseable {
                         result[oo + j] = read * qScale;
                     }
                     rmsNorm(result, oo, dv, norm, 0, c.eps());
-                    for (int j = 0; j < dv; j++) {
+                    for (int j = 0; gate != null && j < dv; j++) {
                         result[oo + j] *= sigmoid(gate[oo + j]);
                     }
                 }
             });
-            return out.apply(result, n);
         }
     }
 
@@ -1353,9 +1627,14 @@ public final class Qwen4 implements LanguageModel, AutoCloseable {
         }
     }
 
+    /** What a CPU delta net's last pass left to go back over its tokens. */
+    private record Past(float[] window, float[] ssm, float[] xs, float[] beta, float[] alpha, int n) {
+    }
+
     private static final class Recurrent {
         final float[] conv;
         final float[] ssm;
+        Past past;
 
         Recurrent(Config c) {
             conv = new float[(c.convKernel() - 1) * c.convDim()];
@@ -1377,6 +1656,42 @@ public final class Qwen4 implements LanguageModel, AutoCloseable {
         float[] pleHistory;
         /** The last tokens read, newest last; -1 before the first. */
         int[] recent;
+        /** A drafting state's draft memory (the draft block's cache and position), else null. */
+        Row draft;
+        /** The tokens of the last pass that can be gone back over; 0 for none. */
+        int lastN;
+        int[] lastIds;
+        int[] recentBefore;
+        /** The n-gram convolution's history and inputs of the last pass, to go back over it. */
+        float[] pleAll;
+        /** Streams not yet read by the draft block, from position {@code hiddenStart}. */
+        final List<Tensor> hidden = new ArrayList<>();
+        int hiddenStart;
+        /** The draft cache's length up to the pairs it read, its last streams, its next position. */
+        int draftLength;
+        Tensor draftHidden;
+        int draftNext;
+
+        /** Whether a pass of {@code n} tokens keeps a way back. */
+        boolean keeps(int n) {
+            return draft != null && n <= MOST_KEPT;
+        }
+
+        int attentionLength(int layer) {
+            if (layers[layer] instanceof KvCache k) {
+                return k.length;
+            }
+            return layers[layer] instanceof Qwen35.KvOnDevice k ? k.length : 0;
+        }
+
+        /** Forgets the attention positions past {@code length}. */
+        void cutAttention(int layer, int length) {
+            if (layers[layer] instanceof KvCache k) {
+                k.length = length;
+            } else if (layers[layer] instanceof Qwen35.KvOnDevice k) {
+                k.cut(length);
+            }
+        }
 
         Row(int n) {
             layers = new Object[n];
@@ -1404,9 +1719,15 @@ public final class Qwen4 implements LanguageModel, AutoCloseable {
                     kept.add(k.keys);
                     kept.add(k.values);
                 } else if (layer instanceof Qwen4OnDevice.Recurrent s) {
-                    kept.add(s.conv);
-                    kept.add(s.ssm);
+                    s.tensors(kept);
                 }
+            }
+            kept.addAll(hidden);
+            if (draftHidden != null) {
+                kept.add(draftHidden);
+            }
+            if (draft != null) {
+                kept.addAll(draft.deviceTensors());
             }
             return kept;
         }
@@ -1505,6 +1826,9 @@ public final class Qwen4 implements LanguageModel, AutoCloseable {
             }
         }
 
+        /** The model of a drafting state, which can go back; null for other states. */
+        Qwen4 model;
+
         private Cache(Config config, Row[] rows, int length) {
             this.config = config;
             this.rows = rows;
@@ -1532,6 +1856,25 @@ public final class Qwen4 implements LanguageModel, AutoCloseable {
                 r[i] = rows[i].copy(config);
             }
             return new Cache(config, r, length);
+        }
+
+        @Override
+        public State truncate(int to) {
+            if (model == null) {
+                return State.super.truncate(to);
+            }
+            int dropped = length - to;
+            if (dropped == 0) {
+                return this;
+            }
+            Row row = rows[0];
+            if (dropped < 0 || dropped > row.lastN) {
+                throw new UnsupportedOperationException("a delta net's state can go back only over its last pass"
+                        + " of up to " + MOST_KEPT + " tokens");
+            }
+            model.rewind(row, row.lastN - dropped);
+            length = to;
+            return this;
         }
 
         @Override
