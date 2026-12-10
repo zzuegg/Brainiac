@@ -11,17 +11,31 @@ import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 
 /**
  * {@link Qwen4}'s blocks on a GPU: everything between two products is recorded for the device
  * instead of being computed on the host. A block whose routed experts fit the GPU runs without
  * waiting for it; the others wait once, to hand their expert input to the experts on the CPU.
- * The n-gram embeddings are computed on the host.
+ * A long pass goes through the blocks in two pieces, one half a block behind the other, so that
+ * the CPU runs one piece's experts while the GPU works on the other. The n-gram embeddings are
+ * computed on the host.
  */
 final class Qwen4OnDevice {
 
     private static final int FIRST_REFRESH = 8;
     private static final int REFRESH_EVERY = 64;
+
+    /** Runs a piece's CPU experts while the device works on the other piece. */
+    private static final ExecutorService EXPERTS = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "brainiac-qwen4-experts");
+        t.setDaemon(true);
+        return t;
+    });
 
     /** A delta net's states on the device: the convolution's last inputs and the delta rule's state. */
     static final class Recurrent {
@@ -110,6 +124,11 @@ final class Qwen4OnDevice {
     private final Map<Integer, Integer> used = new LinkedHashMap<>();
     /** Tokens until the cache ranks the experts again: soon at first. */
     private int untilRefresh = FIRST_REFRESH;
+    /**
+     * The least tokens of a pass that goes through the blocks in two pieces,
+     * {@code -Dbrainiac.llm.pipelineFrom}.
+     */
+    private final int pipelineFrom = Math.max(2, Integer.getInteger("brainiac.llm.pipelineFrom", 128));
 
     Qwen4OnDevice(Qwen4.Config c, Device device, Qwen4.Block[] blocks, Qwen4.Mixer head,
             HotCache<Integer, Qwen4.ExpertCopy> cache, Qwen4Draft draft) {
@@ -160,6 +179,43 @@ final class Qwen4OnDevice {
         return t;
     }
 
+    /** One piece of a pass on its way through the blocks. */
+    private static final class Piece {
+        final int[] ids;
+        /** The position of its first token. */
+        final int position;
+        /** What the part of a block being recorded made. */
+        final List<Tensor> dead = new ArrayList<>();
+        /** The streams {@code [n, streams * embd]}. */
+        Tensor x;
+        Tensor[] rope;
+        // between a block's two parts: the experts' weights per stream, their input beside the
+        // router's logits for the CPU, or what the device already computes of their output
+        Tensor inject;
+        Tensor handOff;
+        Tensor out;
+        Future<float[]> experts;
+
+        Piece(int[] ids, int position, Tensor x) {
+            this.ids = ids;
+            this.position = position;
+            this.x = x;
+        }
+
+        int n() {
+            return ids.length;
+        }
+
+        /** Adds what the piece still reads. */
+        void tensors(List<Tensor> into) {
+            for (Tensor t : new Tensor[] {x, inject, handOff, out}) {
+                if (t != null) {
+                    into.add(t);
+                }
+            }
+        }
+    }
+
     /**
      * Reads {@code embedded}, the streams {@code [n, streams * embd]} of {@code ids}, and returns
      * the logits after the last token, or after each.
@@ -167,57 +223,59 @@ final class Qwen4OnDevice {
     float[] forward(Qwen4 model, Qwen4.Row row, float[] embedded, int[] ids, boolean each) {
         int n = ids.length;
         int wide = c.wide();
-        Tensor x = Tensor.of(Shape.of(n, wide), embedded, device);
-        Tensor[] rope = null;
-        List<Tensor> dead = new ArrayList<>();      // what the block being recorded made
         Qwen4.Block[] blocks = model.blocks();
+        boolean two = n >= pipelineFrom && !row.keeps(n);
+        List<Piece> pieces = new ArrayList<>(2);
+        int half = two ? (n + 1) / 2 : n;
+        for (int from = 0; from < n; from += half) {
+            int to = Math.min(n, from + half);
+            float[] part = from == 0 && to == n ? embedded : Arrays.copyOfRange(embedded, from * wide, to * wide);
+            pieces.add(new Piece(from == 0 && to == n ? ids : Arrays.copyOfRange(ids, from, to), row.position + from,
+                    Tensor.of(Shape.of(to - from, wide), part, device)));
+        }
+        int[] history = row.recent;
+        Piece first = pieces.getFirst();
+        Piece second = two ? pieces.get(1) : null;
         for (int i = 0; i < blocks.length; i++) {
-            if (i == c.pleLayer()) {
-                float[] res = x.toArray();
-                x.release();
-                model.addNgrams(res, ids, row);
-                x = Tensor.of(Shape.of(n, wide), res, device);
-            }
-            Qwen4.Block b = blocks[i];
-            Weights w = weights[i];
-
-            Tensor[] mixed = mix(b.attnMix(), x, w.attnGain(), n, dead);
-            Tensor y;
-            if (b.delta() != null) {
-                y = delta(b.delta(), mixed[0], n, row.deltaOnDevice(i, c, device), row.keeps(n), w, dead);
-            } else {
-                if (rope == null) {
-                    rope = rope(row.position, n);
+            begin(model, row, first, i, pieces);
+            handOff(blocks[i].ffn(), first, i, two);
+            if (two) {
+                // the second piece runs half a block behind the first
+                if (i > 0) {
+                    end(row, second, pieces);
                 }
-                y = attention(b.attention(), mixed[0], n, row.attentionOnDevice(i), rope, w, dead);
+                begin(model, row, second, i, pieces);
+                handOff(blocks[i].ffn(), second, i, true);
             }
-            dead.add(x);
-            x = combine(x, y, mixed[1], n, dead);
-
-            Tensor[] f = mix(b.ffnMix(), x, w.ffnGain(), n, dead);
-            Tensor out = experts(b.ffn(), i, f[0], n, w, dead);
-            dead.add(x);
-            x = combine(x, out, f[1], n, dead);
-
-            // the block's results are recorded, so what led to them can go
-            List<Tensor> kept = new ArrayList<>(row.deviceTensors());
-            kept.add(x);
-            Tensor.evaluate(kept);
-            Tensor.release(dead, kept);
-            dead.clear();
+            end(row, first, pieces);
         }
-        if (row.draft != null) {
-            row.hidden.add(x);   // for the draft block; row.deviceTensors() keeps it
+        if (two) {
+            end(row, second, pieces);
         }
-        int rows = each ? n : 1;
-        Tensor last = rows == n ? x : dead(dead, x.slice(0, n - rows, n));
-        Tensor[] h = mix(model.head(), last, headGain, rows, dead);
-        Tensor logits = h[0].matmul(model.output().w());
-        float[] result = logits.toArray();
-        dead.add(logits);
-        dead.add(x);
-        if (rope != null) {
-            dead.addAll(Arrays.asList(rope));
+        row.recent = history;   // the caller notes the whole pass
+
+        int v = c.vocab();
+        float[] result = new float[(each ? n : 1) * v];
+        int at = 0;
+        List<Tensor> dead = new ArrayList<>();
+        for (Piece p : pieces) {
+            if (row.draft != null) {
+                row.hidden.add(p.x);   // for the draft block; row.deviceTensors() keeps it
+            }
+            dead.add(p.x);
+            if (p.rope != null) {
+                dead.addAll(Arrays.asList(p.rope));
+            }
+            if (!each && p != pieces.getLast()) {
+                continue;
+            }
+            int rows = each ? p.n() : 1;
+            Tensor last = rows == p.n() ? p.x : dead(dead, p.x.slice(0, p.n() - rows, p.n()));
+            Tensor[] h = mix(model.head(), last, headGain, rows, dead);
+            Tensor logits = dead(dead, h[0].matmul(model.output().w()));
+            float[] mine = logits.toArray();
+            System.arraycopy(mine, 0, result, at, mine.length);
+            at += mine.length;
         }
         Tensor.release(dead, row.deviceTensors());
         // counted and re-ranked only now: a refresh frees copies, which nothing recorded may
@@ -232,6 +290,85 @@ final class Qwen4OnDevice {
             }
         }
         return result;
+    }
+
+    /** Evaluates what is recorded and releases what the piece no longer needs. */
+    private void settle(Qwen4.Row row, Piece p, List<Piece> pieces) {
+        List<Tensor> kept = new ArrayList<>(row.deviceTensors());
+        for (Piece other : pieces) {
+            other.tensors(kept);
+        }
+        Tensor.evaluate(kept);
+        Tensor.release(p.dead, kept);
+        p.dead.clear();
+    }
+
+    /** Records block {@code i} up to its experts' input. */
+    private void begin(Qwen4 model, Qwen4.Row row, Piece p, int i, List<Piece> pieces) {
+        int n = p.n();
+        List<Tensor> dead = p.dead;
+        if (i == c.pleLayer()) {
+            float[] res = p.x.toArray();
+            p.x.release();
+            model.addNgrams(res, p.ids, row);
+            if (pieces.size() > 1) {
+                row.remember(p.ids, c);   // the next piece's n-grams look back into this one
+            }
+            p.x = Tensor.of(Shape.of(n, c.wide()), res, device);
+        }
+        Qwen4.Block b = model.blocks()[i];
+        Weights w = weights[i];
+
+        Tensor[] mixed = mix(b.attnMix(), p.x, w.attnGain(), n, dead);
+        Tensor y;
+        if (b.delta() != null) {
+            y = delta(b.delta(), mixed[0], n, row.deltaOnDevice(i, c, device), row.keeps(n), w, dead);
+        } else {
+            if (p.rope == null) {
+                p.rope = rope(p.position, n);
+            }
+            y = attention(b.attention(), mixed[0], n, row.attentionOnDevice(i), p.rope, w, dead);
+        }
+        dead.add(p.x);
+        p.x = combine(p.x, y, mixed[1], n, dead);
+
+        Tensor[] f = mix(b.ffnMix(), p.x, w.ffnGain(), n, dead);
+        p.inject = f[1];
+        experts(b.ffn(), p, f[0], w);
+        settle(row, p, pieces);
+    }
+
+    /** Records the rest of the block whose experts' output the piece waits for. */
+    private void end(Qwen4.Row row, Piece p, List<Piece> pieces) {
+        List<Tensor> dead = p.dead;
+        Tensor out = p.out;
+        if (p.experts != null) {
+            Tensor rest = dead(dead, Tensor.of(Shape.of(p.n(), c.embd()), join(p.experts), device));
+            if (out != null) {
+                dead.add(out);
+            }
+            out = out == null ? rest : dead(dead, rest.add(out));
+            p.experts = null;
+        } else {
+            dead.add(out);
+        }
+        dead.add(p.x);
+        dead.add(p.inject);
+        p.x = combine(p.x, out, p.inject, p.n(), dead);
+        p.inject = null;
+        p.out = null;
+        settle(row, p, pieces);
+    }
+
+    private static float[] join(Future<float[]> experts) {
+        try {
+            return experts.get();
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException(e);
+        } catch (ExecutionException e) {
+            throw new IllegalStateException("the CPU experts failed", e.getCause());
+        }
     }
 
     /**
@@ -258,8 +395,10 @@ final class Qwen4OnDevice {
         Tensor y = attention(b.attention(), mixed[0], n, memory.attentionOnDevice(0), rope, w, dead);
         x = dead(dead, combine(x, y, mixed[1], n, dead));
         Tensor[] f = mix(b.ffnMix(), x, w.ffnGain(), n, dead);
-        Tensor out = experts(b.ffn(), c.layers(), f[0], n, w, dead);
-        x = dead(dead, combine(x, out, f[1], n, dead));
+        Piece piece = new Piece(new int[n], memory.position, null);
+        experts(b.ffn(), piece, f[0], w);
+        dead.addAll(piece.dead);
+        x = dead(dead, combine(x, dead(dead, piece.out), f[1], n, dead));
 
         float[] result = null;
         Tensor next = null;
@@ -459,13 +598,16 @@ final class Qwen4OnDevice {
     }
 
     /**
-     * The experts. With the routed ones on the device too, nothing is read back; else they run on
-     * the CPU, which waits for the expert input and the router's logits.
+     * Records the experts of {@code h}. With the routed ones on the device too, that is all of
+     * them; else the shared expert, and the experts' input beside the router's logits for
+     * {@link #handOff}.
      */
-    private Tensor experts(Qwen4.Experts ffn, int block, Tensor h, int n, Weights w, List<Tensor> dead) {
+    private void experts(Qwen4.Experts ffn, Piece p, Tensor h, Weights w) {
+        int n = p.n();
         int d = c.embd();
         int e = c.experts();
         int k = c.expertsUsed();
+        List<Tensor> dead = p.dead;
         Tensor logits = dead(dead, h.matmul(ffn.router().w()));
         if (ffn.stackedGateUp() != null) {
             Tensor routed = dead(dead, Qwen35Kernels.moeRoute(logits, n, e, k, c.expertScale()));
@@ -474,10 +616,30 @@ final class Qwen4OnDevice {
             Tensor gateUp = dead(dead, h.matmulPackedIndexed(ffn.stackedGateUp(), routed, n * k, d));
             Tensor act = dead(dead, Qwen35Kernels.swiglu(gateUp, ff));
             Tensor each = dead(dead, act.matmulPackedIndexed(ffn.stackedDown(), routed, n * k, ff));
-            return dead(dead, Qwen35Kernels.moeCombine(each, routed, shared, n, k, d));
+            p.out = Qwen35Kernels.moeCombine(each, routed, shared, n, k, d);
+            return;
         }
-        float[] host = dead(dead, Tensor.concat(1, h, logits)).toArray();
-        Tensor shared = shared(ffn, h, w, dead);
+        p.handOff = Tensor.concat(1, h, logits);
+        // the input itself is read again by the cached experts
+        p.out = shared(ffn, h, w, dead);
+        dead.add(h);
+    }
+
+    /**
+     * Waits for the experts' input of block {@code block}, records the experts the device holds
+     * and runs the others on the CPU: here, or beside the caller with {@code aside}.
+     */
+    private void handOff(Qwen4.Experts ffn, Piece p, int block, boolean aside) {
+        if (p.handOff == null) {
+            return;
+        }
+        int n = p.n();
+        int d = c.embd();
+        int e = c.experts();
+        List<Tensor> dead = p.dead;
+        float[] host = p.handOff.toArray();
+        p.handOff.release();
+        p.handOff = null;
         float[] input = new float[n * d];
         float[] scores = new float[n * e];
         for (int t = 0; t < n; t++) {
@@ -486,7 +648,8 @@ final class Qwen4OnDevice {
         }
         Qwen4.Picks picks = Qwen4.Experts.route(scores, n, c);
         boolean[] cached = new boolean[e];
-        Tensor near = shared;
+        Tensor near = p.out;
+        Tensor h = null;
         int missed = 0;
         for (int x = 0; x < e; x++) {
             List<Integer> tokens = picks.tokens().get(x);
@@ -504,18 +667,28 @@ final class Qwen4OnDevice {
                 continue;
             }
             cached[x] = true;
+            if (h == null) {
+                h = dead(dead, Tensor.of(Shape.of(n, d), input, device));
+            }
             Tensor y = onCopy(copy, ffn.down()[x].in(), h, n, tokens, picks.weights().get(x), dead);
-            near = near == null ? y : dead(dead, near.add(y));
+            if (near != null) {
+                dead.add(near);
+            }
+            near = near == null ? y : near.add(y);
         }
+        p.out = near;
         if (near != null && missed > 0) {
             Tensor.evaluate(List.of(near));
             device.flush();   // the device works on it while the CPU runs the other experts
         }
         if (missed == 0) {
-            return near;
+            return;
         }
-        Tensor rest = dead(dead, Tensor.of(Shape.of(n, d), ffn.run(input, n, picks, cached, c), device));
-        return near == null ? rest : dead(dead, rest.add(near));
+        if (aside) {
+            p.experts = EXPERTS.submit(() -> ffn.run(input, n, picks, cached, c));
+        } else {
+            p.experts = CompletableFuture.completedFuture(ffn.run(input, n, picks, cached, c));
+        }
     }
 
     /** A cached expert's weighted output for its tokens, added into rows of zeros {@code [n, embd]}. */

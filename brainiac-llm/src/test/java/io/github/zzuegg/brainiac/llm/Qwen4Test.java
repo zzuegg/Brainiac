@@ -134,6 +134,23 @@ class Qwen4Test {
         }
     }
 
+    @Test
+    void aPassInTwoPiecesGivesWhatOnePassGives() {
+        assumeFalse(DEVICE.equals(Device.cpu()), "needs -PtestDevice with a GPU");
+        String key = "brainiac.llm.pipelineFrom";
+        String before = System.getProperty(key);
+        try {
+            for (int blocks : new int[] {0, 4}) {
+                System.setProperty(key, "1000000");
+                float[] whole = quantized(blocks, "false");
+                System.setProperty(key, "2");
+                assertArrayEquals(whole, quantized(blocks, "false"), 0.01f);
+            }
+        } finally {
+            restore(key, before);
+        }
+    }
+
     private static void restore(String key, String value) {
         if (value == null) {
             System.clearProperty(key);
