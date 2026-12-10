@@ -1697,6 +1697,11 @@ final class VkContext {
      * at {@code at[i]}. The block is pooled or freed once the copies are done.
      */
     void uploadStaged(Block from, Slot[] to, long[] at, long[] bytes) {
+        uploadStaged(from, to, at, bytes, new long[to.length]);
+    }
+
+    /** As {@link #uploadStaged(Block, Slot[], long[], long[])}, part {@code i} into its slot at {@code into[i]}. */
+    void uploadStaged(Block from, Slot[] to, long[] at, long[] bytes, long[] into) {
         if (to.length == 0) {
             recycleStagingBlock(from);
             return;
@@ -1709,7 +1714,7 @@ final class VkContext {
             b = recording();
             try (MemoryStack st = stackPush()) {
                 vkCmdCopyBuffer(b.commands, from.buffer, to[i].block.buffer,
-                        VkBufferCopy.calloc(1, st).srcOffset(at[i]).dstOffset(to[i].offset).size(bytes[i]));
+                        VkBufferCopy.calloc(1, st).srcOffset(at[i]).dstOffset(to[i].offset + into[i]).size(bytes[i]));
             }
             if (i < to.length - 1) {
                 recorded(b);

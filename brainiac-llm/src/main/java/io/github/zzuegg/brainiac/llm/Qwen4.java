@@ -9,6 +9,7 @@ import io.github.zzuegg.brainiac.tensor.Tensor;
 import io.github.zzuegg.brainiac.tensor.spi.GgmlBlocks;
 
 import java.nio.file.Path;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
@@ -159,6 +160,8 @@ public final class Qwen4 implements LanguageModel, SelfDrafting, AutoCloseable {
     private final Device device;
     /** The draft block, or {@code null} without one. */
     private final Qwen4Draft draft;
+    /** The cached experts' weights, or {@code null} where each cached expert has tensors of its own. */
+    private CopyStacks stacks;
     /** The blocks' path on a GPU, or {@code null} on the CPU. */
     private final Qwen4OnDevice onDevice;
 
@@ -175,7 +178,7 @@ public final class Qwen4 implements LanguageModel, SelfDrafting, AutoCloseable {
         this.device = device;
         this.draft = draft;
         this.onDevice = device.equals(Device.cpu()) ? null : new Qwen4OnDevice(config, device, blocks, head,
-                expertCache(cacheBytes, expertBlocksOnDevice(), device), draft);
+                expertCache(cacheBytes, expertBlocksOnDevice(), device), stacks, draft);
     }
 
     /**
@@ -346,8 +349,51 @@ public final class Qwen4 implements LanguageModel, SelfDrafting, AutoCloseable {
         return new Placement(layers, rest ? Math.max(0, free) : 0);
     }
 
+    /**
+     * The cached experts' weights in one stack for each of an expert's two matrices, a part per
+     * copy, so that one product can run the experts of a block together.
+     */
+    record CopyStacks(Tensor gateUp, Tensor down, ArrayDeque<Integer> free) {
+    }
+
     /** A copy on the GPU of expert {@code key}, numbered {@code block * experts + expert}; null if unpackable. */
     private ExpertCopy copyExpert(int key, Device device) {
+        Tensor[] w = packedExpert(key, device);
+        Tensor gateUp = w[0];
+        Tensor down = w[1];
+        CopyStacks into = stacks;
+        if (into != null) {
+            Integer slot;
+            synchronized (into.free()) {
+                slot = into.free().poll();
+            }
+            if (slot == null) {
+                gateUp.release();
+                down.release();
+                throw new IllegalStateException("every place of the expert cache is taken");   // tried again later
+            }
+            Runnable back = () -> {
+                synchronized (into.free()) {
+                    into.free().add(slot);
+                }
+            };
+            if (into.gateUp().setPackedPart(slot, gateUp) && into.down().setPackedPart(slot, down)) {
+                ExpertCopy copy = new ExpertCopy(into.gateUp().packedPart(slot, gateUp.shape().dim(0)),
+                        into.down().packedPart(slot, down.shape().dim(0)), slot, back);
+                gateUp.release();
+                down.release();
+                return copy;
+            }
+            back.run();   // packed unlike the others: a copy of its own
+        }
+        ExpertCopy copy = new ExpertCopy(gateUp, down, -1, () -> {
+        });
+        Tensor.prefetchNow(List.of(gateUp, down));
+        return copy;
+    }
+
+    /** Expert {@code key}'s gate and up joined and its down, packed for the device but not yet there. */
+    private Tensor[] packedExpert(int key, Device device) {
         String p = "blk." + key / config.experts() + ".";
         int x = key % config.experts();
         Tensor gateUp = Experts.join(gguf, gguf.slice(p + "ffn_gate_exps.weight", x),
@@ -356,9 +402,7 @@ public final class Qwen4 implements LanguageModel, SelfDrafting, AutoCloseable {
         if (gateUp == null || !gguf.packable(down)) {
             throw new UnsupportedOperationException("expert " + x + " of " + p + " cannot be packed");
         }
-        ExpertCopy copy = new ExpertCopy(gateUp, gguf.packedTransposed(down, device, null, true));
-        Tensor.prefetchNow(List.of(copy.gateUp(), copy.down()));
-        return copy;
+        return new Tensor[] {gateUp, gguf.packedTransposed(down, device, null, true)};
     }
 
     /** The cache of the most used experts, or null when there is no memory for one. */
@@ -371,6 +415,26 @@ public final class Qwen4 implements LanguageModel, SelfDrafting, AutoCloseable {
         for (int i = 0; i < size.length; i++) {
             size[i] = Qwen35.estimateLayerExperts(gguf, i) * 11 / 10 / config.experts();
         }
+        Tensor[] like = packedExpert(fullBlocks * config.experts(), device);
+        long gateBytes = like[0].packedPartBytes();
+        long downBytes = like[1].packedPartBytes();
+        if (gateBytes > 0 && downBytes > 0) {
+            int count = (int) Math.min(bytes / (gateBytes + downBytes), cachedBlocks * config.experts());
+            Tensor gateUp = count > 0 ? like[0].packedStack(count) : null;
+            Tensor down = gateUp == null ? null : like[1].packedStack(count);
+            if (down != null) {
+                ArrayDeque<Integer> free = new ArrayDeque<>(count);
+                for (int i = 0; i < count; i++) {
+                    free.add(i);
+                }
+                stacks = new CopyStacks(gateUp, down, free);
+                Arrays.fill(size, gateBytes + downBytes);
+            } else if (gateUp != null) {
+                gateUp.release();
+            }
+        }
+        like[0].release();
+        like[1].release();
         // refreshed between passes only (see Qwen4OnDevice), never by a use
         return new HotCache<>(bytes, key -> size[key / config.experts()], key -> copyExpert(key, device),
                 ExpertCopy::release, Long.MAX_VALUE, Long.MAX_VALUE, Math.max(1, bytes / 8), EXPERT_LOADER);
@@ -379,6 +443,11 @@ public final class Qwen4 implements LanguageModel, SelfDrafting, AutoCloseable {
     /** The cache of experts on the GPU, or null. */
     HotCache<Integer, ExpertCopy> cachedExperts() {
         return onDevice == null ? null : onDevice.cache();
+    }
+
+    /** Whether the cached experts' weights are places in stacks, which short passes run together. */
+    boolean cachesInStacks() {
+        return stacks != null;
     }
 
     /** What the GPU holds of the routed experts. */
@@ -748,6 +817,10 @@ public final class Qwen4 implements LanguageModel, SelfDrafting, AutoCloseable {
     public void close() {
         if (cachedExperts() != null) {
             cachedExperts().clear();
+        }
+        if (stacks != null) {
+            stacks.gateUp().release();
+            stacks.down().release();
         }
         if (draft != null) {
             draft.close();
@@ -1342,11 +1415,15 @@ public final class Qwen4 implements LanguageModel, SelfDrafting, AutoCloseable {
     record Picks(List<List<Integer>> tokens, List<List<Float>> weights) {
     }
 
-    /** A cached expert's weights on the GPU: gate and up side by side, and down. */
-    record ExpertCopy(Tensor gateUp, Tensor down) {
+    /**
+     * A cached expert's weights: its place {@code slot} in the {@link CopyStacks}, as views of
+     * them, or -1 for tensors of its own.
+     */
+    record ExpertCopy(Tensor gateUp, Tensor down, int slot, Runnable freed) {
         void release() {
             gateUp.release();
             down.release();
+            freed.run();
         }
     }
 

@@ -1232,6 +1232,58 @@ public final class Tensor {
         return packed(PackedMatrix.stackRows(host), first.device);
     }
 
+    /**
+     * @return the bytes each part of a {@linkplain #packedStack stack} of matrices like this
+     *         {@linkplain #packed packed} one takes on its device, or 0 if the device writes no
+     *         such stacks
+     */
+    public long packedPartBytes() {
+        return storage instanceof PackedStorage p && shape.rank() == 2 ? backend().packedPartBytes(p) : 0;
+    }
+
+    /**
+     * An unwritten {@code [parts * rows, cols]} packed matrix on this tensor's device for
+     * {@code parts} matrices shaped and packed like this one, to be filled with
+     * {@link #setPackedPart}: a stack for {@link #matmulPackedIndexed} whose parts change.
+     *
+     * @return the stack, or null if the device writes no such stacks
+     */
+    public Tensor packedStack(int parts) {
+        if (parts <= 0 || shape.rank() != 2 || !(storage instanceof PackedStorage p)) {
+            return null;
+        }
+        Shape stacked = Shape.of(Math.multiplyExact(parts, shape.dim(0)), shape.dim(1));
+        PackedStorage out = backend().packedStack(p, parts);
+        return out == null ? null : new Tensor(stacked, device, out);
+    }
+
+    /**
+     * Writes {@code matrix}, packed and not yet uploaded, into part {@code part} of this
+     * {@linkplain #packedStack stack}.
+     *
+     * @return false, writing nothing, if it is not packed as the stack is
+     */
+    public boolean setPackedPart(int part, Tensor matrix) {
+        if (!(storage instanceof PackedStorage stack) || !(matrix.storage instanceof PackedStorage m)
+                || matrix.shape.rank() != 2 || !device.equals(matrix.device) || matrix.shape.dim(1) != shape.dim(1)
+                || part < 0 || (long) (part + 1) * matrix.shape.dim(0) > shape.dim(0)) {
+            throw new IllegalArgumentException("part " + part + " of " + shape + " cannot hold " + matrix.shape);
+        }
+        return backend().writePacked(stack, part, m);
+    }
+
+    /**
+     * @return part {@code part} of this {@linkplain #packedStack stack} of matrices of
+     *         {@code rows} rows, as a matrix of its own that shares the stack's memory
+     */
+    public Tensor packedPart(int part, int rows) {
+        if (!(storage instanceof PackedStorage stack) || rows <= 0 || part < 0
+                || (long) (part + 1) * rows > shape.dim(0) || shape.dim(0) % rows != 0) {
+            throw new IllegalArgumentException("no part " + part + " of " + rows + " rows in " + shape);
+        }
+        return new Tensor(Shape.of(rows, shape.dim(1)), device, backend().packedPart(stack, part, rows));
+    }
+
     /** @return whether this tensor's device supports {@link #matmulPackedIndexed} natively */
     public boolean hasMatmulPackedIndexed() {
         return backend().hasMatmulPackedIndexed();

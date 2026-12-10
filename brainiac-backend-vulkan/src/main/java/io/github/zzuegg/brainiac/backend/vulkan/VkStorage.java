@@ -35,8 +35,12 @@ final class VkStorage implements Storage {
     long indexBound;
     private final VkContext context;
     private final Holder holder = new Holder();
+    /** Frees the slot; null for a view. */
     private final Cleaner.Cleanable cleanable;
     private boolean released;
+    /** The storage this one is a view into, from byte {@link #from}, or null. */
+    private final VkStorage whole;
+    private final long from;
 
     VkStorage(VulkanBackend owner, long size, DType dtype, float[] host, Cleaner cleaner, VkContext context) {
         this.owner = owner;
@@ -45,6 +49,27 @@ final class VkStorage implements Storage {
         this.host = host;
         this.context = context;
         this.cleanable = cleaner.register(this, new Free(context, holder));
+        this.whole = null;
+        this.from = 0;
+    }
+
+    private VkStorage(VkStorage whole, long from, long size) {
+        this.owner = whole.owner;
+        this.size = size;
+        this.dtype = whole.dtype;
+        this.context = whole.context;
+        this.cleanable = null;
+        this.whole = whole;
+        this.from = from;
+    }
+
+    /**
+     * {@code size} elements of this storage from byte {@code from}, a multiple of 4, sharing its
+     * memory. Accesses are tracked by address: whoever writes through the whole must put
+     * barriers around the write.
+     */
+    VkStorage view(long from, long size) {
+        return new VkStorage(this, from, size);
     }
 
     /** Clears cached host values and index bounds when the device contents are overwritten. */
@@ -80,7 +105,11 @@ final class VkStorage implements Storage {
             throw new IllegalStateException("a released tensor was used");
         }
         VkContext.Slot s = holder.slot;
-        if (s == null) {
+        if (s == null && whole != null) {
+            VkContext.Slot w = whole.slot();
+            s = new VkContext.Slot(w.block(), w.offset() + from, bytes(), w.address() + from);
+            holder.slot = s;
+        } else if (s == null) {
             s = context.allocate(bytes());
             holder.slot = s;
         }
@@ -104,7 +133,9 @@ final class VkStorage implements Storage {
     void release() {
         if (!released) {
             released = true;
-            cleanable.clean();
+            if (cleanable != null) {
+                cleanable.clean();
+            }
         }
     }
 
