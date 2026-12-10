@@ -1312,6 +1312,72 @@ public final class Tensor {
     }
 
     /**
+     * Several small packed products at once, such as the experts a few tokens picked:
+     * {@code a[i] * w[i]}, or with {@code up} the gated {@code silu(a[i] * w[i]) * (a[i] *
+     * up[i])}. The same as one product at a time, but a device that can shares the work of all
+     * of them out together.
+     *
+     * @param a inputs {@code [m_i, k]}, all on one device
+     * @param w packed weights {@code [k, n]}, the gate weights when {@code up} is given
+     * @param up packed up weights {@code [k, n]}, or {@code null} for plain products
+     * @return the results {@code [m_i, n]}, in order
+     */
+    public static java.util.List<Tensor> matmulPackedEach(java.util.List<Tensor> a, java.util.List<Tensor> w,
+            java.util.List<Tensor> up) {
+        int count = a.size();
+        if (w.size() != count || (up != null && up.size() != count)) {
+            throw new IllegalArgumentException("expected " + count + " weights");
+        }
+        java.util.List<Tensor> results = new java.util.ArrayList<>(count);
+        if (count == 0) {
+            return results;
+        }
+        Tensor first = a.get(0);
+        int k = first.shape.dim(1);
+        int n = w.get(0).shape.dim(1);
+        boolean together = first.backend().hasMatmulPackedEach();
+        for (int i = 0; i < count; i++) {
+            for (Tensor weight : up == null ? java.util.List.of(w.get(i)) : java.util.List.of(w.get(i), up.get(i))) {
+                if (a.get(i).rank() != 2 || a.get(i).shape.dim(1) != k || weight.rank() != 2
+                        || weight.shape.dim(0) != k || weight.shape.dim(1) != n) {
+                    throw new IllegalArgumentException("shape mismatch: " + a.get(i).shape + " x " + weight.shape);
+                }
+                if (!a.get(i).device.equals(first.device) || !weight.device.equals(first.device)) {
+                    throw new IllegalArgumentException("tensors must be on the same device");
+                }
+                together &= weight.storage instanceof PackedStorage;
+            }
+        }
+        if (!together) {
+            for (int i = 0; i < count; i++) {
+                Tensor product = a.get(i).matmul(w.get(i));
+                results.add(up == null ? product
+                        : product.activation(io.github.zzuegg.brainiac.tensor.spi.ActivationOp.SILU, 0)
+                                .mul(a.get(i).matmul(up.get(i))));
+            }
+            return results;
+        }
+        Storage[] in = new Storage[count];
+        Storage[] out = new Storage[count];
+        PackedStorage[] weights = new PackedStorage[count];
+        PackedStorage[] ups = up == null ? null : new PackedStorage[count];
+        int[] m = new int[count];
+        for (int i = 0; i < count; i++) {
+            in[i] = a.get(i).storage();
+            weights[i] = (PackedStorage) w.get(i).storage;
+            if (ups != null) {
+                ups[i] = (PackedStorage) up.get(i).storage;
+            }
+            m[i] = a.get(i).shape.dim(0);
+            Shape shape = Shape.of(m[i], n);
+            out[i] = first.backend().allocateUninitialized(shape.size(), first.dtype());
+            results.add(new Tensor(shape, first.device, out[i]));
+        }
+        first.backend().matmulPackedEach(in, weights, ups, m, k, n, out);
+        return results;
+    }
+
+    /**
      * Overwrites part of this tensor in place: along {@code axis}, positions {@code start} to
      * {@code start + values.dim(axis)} take {@code values}. Tensors are otherwise never
      * changed; this is for buffers filled step by step, such as a key/value cache, so a

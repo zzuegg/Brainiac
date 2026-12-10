@@ -597,6 +597,30 @@ public interface Backend {
         throw new UnsupportedOperationException(name() + " does not implement matmulPackedGated");
     }
 
+    /** @return whether this backend implements {@link #matmulPackedEach} */
+    default boolean hasMatmulPackedEach() {
+        return false;
+    }
+
+    /**
+     * Several packed products as one piece of work: {@code out[i] = a[i] * w[i]}, or with
+     * {@code up} the gated {@code silu(a[i] * w[i]) * (a[i] * up[i])}, for small products
+     * that are cheaper to share out together than one at a time. Product {@code i} is
+     * {@code [m[i], k] x [k, n]}; every product has the same {@code k} and {@code n}.
+     *
+     * @param a the inputs
+     * @param w the weights (the gate weights when {@code up} is given)
+     * @param up the up weights, or {@code null} for plain products
+     * @param m each product's rows
+     * @param k inner width
+     * @param n output width
+     * @param out the outputs {@code [m[i], n]}
+     */
+    default void matmulPackedEach(Storage[] a, PackedStorage[] w, PackedStorage[] up, int[] m, int k, int n,
+            Storage[] out) {
+        throw new UnsupportedOperationException(name() + " does not implement matmulPackedEach");
+    }
+
     // ---------------------------------------------------------------- rows quantized to 8 bits
 
     /**

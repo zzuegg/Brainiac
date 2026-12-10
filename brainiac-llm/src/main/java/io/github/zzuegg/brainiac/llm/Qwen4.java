@@ -66,6 +66,9 @@ public final class Qwen4 implements LanguageModel, AutoCloseable {
     /** Left free on a GPU for the passes' states and intermediate values. */
     private static final long WORKSPACE = 3L << 29;
 
+    /** Up to this many tokens a pass, the CPU shares all their experts' products out at once. */
+    private static final int FEW = 16;
+
     /** The share of the experts' GPU memory that goes to whole blocks when not all fit. */
     private static final double WHOLE_BLOCKS_SHARE = 0.78;
 
@@ -972,6 +975,19 @@ public final class Qwen4 implements LanguageModel, AutoCloseable {
             return out;
         }
 
+        /** The rows of {@code h} that {@code tokens} name. */
+        private static float[] rows(float[] h, List<Integer> tokens, int d) {
+            float[] rows = new float[tokens.size() * d];
+            for (int r = 0; r < tokens.size(); r++) {
+                System.arraycopy(h, tokens.get(r) * d, rows, r * d, d);
+            }
+            return rows;
+        }
+
+        private static List<Tensor> weightsOf(Proj[] of, int[] experts) {
+            return Arrays.stream(experts).mapToObj(x -> of[x].w()).toList();
+        }
+
         /** {@code silu(gate) * up} of expert {@code x}, in one pass over its weights where the CPU can. */
         private float[] raised(int x, float[] rows, int m) {
             Tensor input = Tensor.of(Shape.of(m, gate[x].in()), rows, Device.cpu());
@@ -1041,19 +1057,26 @@ public final class Qwen4 implements LanguageModel, AutoCloseable {
             List<List<Integer>> tokens = picks.tokens();
             List<List<Float>> weights = picks.weights();
             float[][] each = new float[e][];
-            // one token: the experts one after another, each product split over the CPU's threads,
-            // which is faster than a thread per expert; more tokens: the experts side by side
-            IntStream used = IntStream.range(0, e)
-                    .filter(x -> !tokens.get(x).isEmpty() && (skip == null || !skip[x]));
-            (n > 1 ? used.parallel() : used).forEach(x -> {
-                List<Integer> mine = tokens.get(x);
-                int m = mine.size();
-                float[] rows = new float[m * d];
-                for (int r = 0; r < m; r++) {
-                    System.arraycopy(h, mine.get(r) * d, rows, r * d, d);
+            int[] used = IntStream.range(0, e)
+                    .filter(x -> !tokens.get(x).isEmpty() && (skip == null || !skip[x])).toArray();
+            // a few tokens: all their experts' products as one piece of work for the CPU's
+            // threads; many tokens: a thread for each expert
+            if (n <= FEW) {
+                List<Tensor> rows = new ArrayList<>(used.length);
+                for (int x : used) {
+                    rows.add(Tensor.of(Shape.of(tokens.get(x).size(), d), rows(h, tokens.get(x), d), Device.cpu()));
                 }
-                each[x] = down[x].apply(raised(x, rows, m), m);
-            });
+                List<Tensor> raised = Tensor.matmulPackedEach(rows, weightsOf(gate, used), weightsOf(up, used));
+                List<Tensor> out = Tensor.matmulPackedEach(raised, weightsOf(down, used), null);
+                for (int i = 0; i < used.length; i++) {
+                    each[used[i]] = out.get(i).toArray();
+                }
+            } else {
+                Arrays.stream(used).parallel().forEach(x -> {
+                    int m = tokens.get(x).size();
+                    each[x] = down[x].apply(raised(x, rows(h, tokens.get(x), d), m), m);
+                });
+            }
             float[] out = new float[n * d];
             for (int x = 0; x < e; x++) {
                 if (each[x] == null) {

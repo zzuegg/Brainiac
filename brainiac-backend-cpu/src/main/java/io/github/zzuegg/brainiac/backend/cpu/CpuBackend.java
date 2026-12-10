@@ -393,6 +393,63 @@ public final class CpuBackend implements Backend {
     }
 
     @Override
+    public boolean hasMatmulPackedEach() {
+        return true;
+    }
+
+    /** One parallel loop over every product's column chunks, instead of a loop per product. */
+    @Override
+    public void matmulPackedEach(Storage[] a, PackedStorage[] w, PackedStorage[] up, int[] m, int k, int n,
+            Storage[] out) {
+        int count = a.length;
+        boolean blocks = true;
+        for (int i = 0; i < count; i++) {
+            blocks &= w[i] instanceof GgmlBlocks && (up == null || up[i] instanceof GgmlBlocks) && m[i] <= BLOCK_ROWS
+                    && !wide(a[i], out[i]);
+        }
+        if (!blocks) {
+            for (int i = 0; i < count; i++) {
+                if (up == null) {
+                    matmulPacked(a[i], w[i], m[i], k, n, out[i]);
+                } else {
+                    matmulPackedGated(a[i], w[i], null, up[i], null, m[i], k, n, 0, out[i]);
+                }
+            }
+            return;
+        }
+        float[][] x = new float[count][];
+        float[][] xUp = new float[count][];
+        float[][] z = new float[count][];
+        int most = 1;
+        for (int i = 0; i < count; i++) {
+            GgmlBlocks weight = (GgmlBlocks) w[i];
+            float[] raw = data(a[i]);
+            x[i] = BlockKernels.inputs(raw, weight, m[i], SIMD);
+            if (up != null) {
+                GgmlBlocks u = (GgmlBlocks) up[i];
+                xUp[i] = weight.format().equals(u.format()) ? x[i] : BlockKernels.inputs(raw, u, m[i], SIMD);
+            }
+            z[i] = data(out[i]);
+            most = Math.max(most, m[i]);
+        }
+        int chunks = Math.ceilDiv(n, BlockKernels.CHUNK);
+        long work = (up == null ? 2L : 4L) * (most + 16) * k * BlockKernels.CHUNK;
+        Parallel.forRange(count * chunks, work, (from, to) -> {
+            for (int c = from; c < to; c++) {
+                int i = c / chunks;
+                int j0 = c % chunks * BlockKernels.CHUNK;
+                int j1 = Math.min(n, j0 + BlockKernels.CHUNK);
+                if (up == null) {
+                    BlockKernels.matmul(x[i], (GgmlBlocks) w[i], z[i], m[i], j0, j1, SIMD);
+                } else {
+                    BlockKernels.matmulGated(x[i], (GgmlBlocks) w[i], null, xUp[i], (GgmlBlocks) up[i], null, z[i],
+                            m[i], j0, j1, 0, SIMD);
+                }
+            }
+        });
+    }
+
+    @Override
     public boolean hasMatmulPackedGated() {
         return true;
     }

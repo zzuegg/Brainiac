@@ -8,13 +8,19 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assumptions.assumeFalse;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
+import io.github.zzuegg.brainiac.io.Gguf;
 import io.github.zzuegg.brainiac.tensor.Device;
+import io.github.zzuegg.brainiac.tensor.Shape;
+import io.github.zzuegg.brainiac.tensor.Tensor;
+import io.github.zzuegg.brainiac.tensor.spi.ActivationOp;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.file.Files;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.List;
 
 import org.junit.jupiter.api.Test;
 
@@ -148,6 +154,34 @@ class Qwen4Test {
         } finally {
             restore(key, before);
             restore("brainiac.llm.expertCache", cached);
+        }
+    }
+
+    @Test
+    void severalExpertsAtOnceGiveWhatOneAtATimeGives() {
+        try (Gguf g = Gguf.open(resource("qwen4/model-q8.gguf"), true)) {
+            List<Tensor> inputs = new ArrayList<>();
+            List<Tensor> gates = new ArrayList<>();
+            List<Tensor> ups = new ArrayList<>();
+            for (int x = 0; x < 3; x++) {
+                Tensor gate = g.blocks(g.slice("blk.0.ffn_gate_exps.weight", x));
+                gates.add(gate);
+                ups.add(g.blocks(g.slice("blk.0.ffn_up_exps.weight", x)));
+                int k = gate.shape().dim(0);
+                float[] values = new float[(x + 1) * k];
+                for (int i = 0; i < values.length; i++) {
+                    values[i] = (float) Math.sin(i + x);
+                }
+                inputs.add(Tensor.of(Shape.of(x + 1, k), values, Device.cpu()));
+            }
+            List<Tensor> plain = Tensor.matmulPackedEach(inputs, gates, null);
+            List<Tensor> gated = Tensor.matmulPackedEach(inputs, gates, ups);
+            for (int x = 0; x < 3; x++) {
+                Tensor gate = inputs.get(x).matmul(gates.get(x));
+                assertArrayEquals(gate.toArray(), plain.get(x).toArray(), 1e-5f, "plain " + x);
+                Tensor one = gate.activation(ActivationOp.SILU, 0).mul(inputs.get(x).matmul(ups.get(x)));
+                assertArrayEquals(one.toArray(), gated.get(x).toArray(), 1e-5f, "gated " + x);
+            }
         }
     }
 
