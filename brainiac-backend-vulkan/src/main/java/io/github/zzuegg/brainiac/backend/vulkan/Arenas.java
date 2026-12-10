@@ -22,6 +22,29 @@ final class Arenas<B> {
     record Range<B>(B block, long offset, long bytes) {
     }
 
+    /**
+     * Ranges given back while commands recorded since the last barrier still use them. A slot cut
+     * anew may start elsewhere in such a range, where tracking accesses by a slot's address does
+     * not see it: it needs a barrier first.
+     */
+    static final class Used {
+        /** Disjoint ranges, start to end. */
+        private final NavigableMap<Long, Long> ranges = new TreeMap<>();
+
+        void add(long from, long bytes) {
+            ranges.put(from, from + bytes);
+        }
+
+        boolean overlaps(long from, long bytes) {
+            Map.Entry<Long, Long> e = ranges.lowerEntry(from + bytes);
+            return e != null && e.getValue() > from;
+        }
+
+        void clear() {
+            ranges.clear();
+        }
+    }
+
     private static final class Arena<B> {
         final B block;
         final long size;

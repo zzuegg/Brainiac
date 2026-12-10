@@ -1,6 +1,7 @@
 package io.github.zzuegg.brainiac.backend.vulkan;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -48,6 +49,17 @@ class ArenasTest {
         assertEquals(List.of("middle"), arenas.removeUnused(20));
         assertTrue(arenas.holds("used") && arenas.holds("small") && !arenas.holds("middle"));
         assertEquals(List.of("small"), arenas.removeUnused(1000));
+    }
+
+    @Test
+    void usedRangesAreFoundByAnyOverlap() {
+        Arenas.Used used = new Arenas.Used();
+        used.add(100, 50);
+        used.add(200, 10);
+        assertTrue(used.overlaps(120, 4) && used.overlaps(90, 11) && used.overlaps(149, 100));
+        assertFalse(used.overlaps(90, 10) || used.overlaps(150, 50) || used.overlaps(210, 1));
+        used.clear();
+        assertFalse(used.overlaps(100, 50));
     }
 
     @Test

@@ -222,6 +222,8 @@ final class VkContext {
     private final ConcurrentLinkedQueue<Slot> released = new ConcurrentLinkedQueue<>();
     /** The device-local blocks the slots above {@link #SMALL_SLOT} are cut from. */
     private final Arenas<Block> arenas = new Arenas<>();
+    /** Ranges of released slots that commands since the last barrier still use. */
+    private final Arenas.Used recycled = new Arenas.Used();
     /** As {@link #arenas}, for blocks that spilled to slower memory. */
     private final Arenas<Block> spillArenas = new Arenas<>();
     /** Every block allocated and not yet destroyed, for {@link #shutdown}. */
@@ -949,7 +951,14 @@ final class VkContext {
 
     private Slot taken(Arenas<Block> from, long size) {
         Arenas.Range<Block> r = from.take(size);
-        return r == null ? null : new Slot(r.block(), r.offset(), size, r.block().address + r.offset());
+        if (r == null) {
+            return null;
+        }
+        long address = r.block().address + r.offset();
+        if (recycled.overlaps(address, size)) {
+            barrier();
+        }
+        return new Slot(r.block(), r.offset(), size, address);
     }
 
     /**
@@ -1010,6 +1019,9 @@ final class VkContext {
     private void pool() {
         for (Slot s : fresh) {
             if (s.bytes > SMALL_SLOT) {
+                if (written.contains(s.address) || read.contains(s.address)) {
+                    recycled.add(s.address, s.bytes);
+                }
                 (s.block.spill ? spillArenas : arenas).give(s.block, s.offset, s.bytes);
             } else {
                 free.computeIfAbsent(s.bytes, k -> new ArrayDeque<>()).add(s);
@@ -1434,6 +1446,7 @@ final class VkContext {
         }
         written.clear();
         read.clear();
+        recycled.clear();
         barriers++;
     }
 
@@ -1953,6 +1966,7 @@ final class VkContext {
         }
         written.clear();
         read.clear();
+        recycled.clear();
     }
 
     /** The first frames outside the Vulkan backend and the tensor core: who asked to wait. */
