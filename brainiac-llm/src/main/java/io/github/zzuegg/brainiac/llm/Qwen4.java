@@ -69,7 +69,7 @@ public final class Qwen4 implements LanguageModel, SelfDrafting, AutoCloseable {
     private static final double GPU_SHARE = 0.9;
 
     /** Left free on a GPU for the passes' states and intermediate values. */
-    private static final long WORKSPACE = 3L << 29;
+    private static final long WORKSPACE = 5L << 29;
 
     /** The longest pass after which a drafting state can go back to any of its tokens. */
     private static final int MOST_KEPT = 64;
