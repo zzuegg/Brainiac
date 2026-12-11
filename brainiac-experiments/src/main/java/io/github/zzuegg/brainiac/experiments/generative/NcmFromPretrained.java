@@ -45,8 +45,10 @@ import java.util.SplittableRandom;
  * (true), {@code dtype} ({@code float32} or {@code bfloat16}), {@code max-chars} (50000000),
  * {@code eval-every} (500), {@code device} ({@code best}, {@code cpu} or {@code gpu}),
  * {@code seed} (1), {@code full-share} (0.5: how often the tokenizer trains on all levels
- * rather than a random prefix), {@code tokenizer-width} (256). With {@code steps 0} only the
- * tokenizer is trained and measured.
+ * rather than a random prefix), {@code tokenizer-width} (256), {@code trim-every} (10: how
+ * many generator steps between handing pooled device memory back, so the pool does not
+ * fragment until the device runs out; 0 never). With {@code steps 0} only the tokenizer is
+ * trained and measured.
  */
 public final class NcmFromPretrained {
     private NcmFromPretrained() {
@@ -164,6 +166,7 @@ public final class NcmFromPretrained {
         long seed = Long.parseLong(a.getOrDefault("seed", "1"));
         float fullShare = Float.parseFloat(a.getOrDefault("full-share", "0.5"));
         int tokenizerWidth = Integer.parseInt(a.getOrDefault("tokenizer-width", "256"));
+        int trimEvery = Integer.parseInt(a.getOrDefault("trim-every", "10"));
         String deviceName = a.getOrDefault("device", "best");
         Device device = deviceName.equals("cpu") ? Device.cpu() : deviceName.equals("gpu") ? Device.gpu() : Device.best();
         Device.setDefault(device);
@@ -209,7 +212,7 @@ public final class NcmFromPretrained {
                 if (s % evalEvery == 0 || s == tokenizerSteps) {
                     log.accept(String.format("tokenizer step %d: loss %.3f, held-out accuracy %.3f (coarser levels %.3f), %.0fs",
                             s, step.reconstruction(), concepts.accuracy(heldBatch, levels.length),
-                            concepts.accuracy(heldBatch, levels.length - 1), (System.nanoTime() - t0) / 1e9));
+                            concepts.accuracy(heldBatch, levels.length - 1), (System.nanoTime() - t0) / 1e9) + memory(device));
                 }
             }
             log.accept("tokenizer round trip: " + text(tokenizer, corpus,
@@ -227,6 +230,7 @@ public final class NcmFromPretrained {
                 models.put("random init", NextConceptModel.pretrained(concepts,
                         PretrainedConceptTrunk.of(random, concepts, true, seed), 0, 0.1f));
             }
+            log.accept("models loaded" + memory(device));
             Map<String, Optimizer> optimizers = new LinkedHashMap<>();
             for (String name : models.keySet()) {
                 optimizers.put(name, Optimizer.adamW(lr, 0.01f));
@@ -237,12 +241,15 @@ public final class NcmFromPretrained {
                 for (Map.Entry<String, NextConceptModel> m : models.entrySet()) {
                     train(m.getValue().loss(x, r), optimizers.get(m.getKey()), m.getValue().parameters());
                 }
+                if (trimEvery > 0 && s % trimEvery == 0) {
+                    device.trim();
+                }
                 if (s % evalEvery == 0 || s == steps) {
                     StringBuilder line = new StringBuilder("generator step " + s + ":");
                     for (Map.Entry<String, NextConceptModel> m : models.entrySet()) {
                         line.append(String.format(" %s val %.3f;", m.getKey(), m.getValue().validationLoss(heldBatch)));
                     }
-                    log.accept(line.append(String.format(" %.0fs", (System.nanoTime() - t0) / 1e9)).toString());
+                    log.accept(line.append(String.format(" %.0fs", (System.nanoTime() - t0) / 1e9)).append(memory(device)).toString());
                 }
             }
             for (Map.Entry<String, NextConceptModel> m : models.entrySet()) {
@@ -275,6 +282,11 @@ public final class NcmFromPretrained {
             kept.add(p.value());
         }
         Tensor.release(replaced, kept);
+    }
+
+    private static String memory(Device device) {
+        return device.memory().map(m -> String.format(" [device memory %,d MB in use, peak %,d MB, reserved %,d MB]",
+                m.inUse() >> 20, m.peak() >> 20, m.reserved() >> 20)).orElse("");
     }
 
     private static String require(Map<String, String> a, String name) {
