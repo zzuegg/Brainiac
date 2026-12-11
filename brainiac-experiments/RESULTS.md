@@ -1367,6 +1367,16 @@ Sources: Run-w5.
 |---|---|---|---|---|
 | BD3-LM, block size 4, grammar sentences | Perplexity; tokens per step; valid share | 1.36; 2.00; 0.94 | Same model as AR (B=1): 1.30; 1.00; 1.00. `MaskedDiffusion` (B=16): 1.42; 1.75; 0.72 | Half the decoding steps at a small perplexity cost, and better than full masked diffusion on every count. |
 
+### NextConceptText (Next-Concept Modeling, NCM, arXiv:2610.14162)
+Sources: test runs of `NextConceptTextTest` (400 tokenizer + 400 generator steps, seeds 1–3) and one longer run (1,500 + 1,500 steps, seed 1) on 2026-12-11, JDK 25.
+
+Grammar of 576 sentences ("owl saw big rat"), 16 characters with padding; every model trains on 432 of them and the other 144 are held out. "Novel" counts grammatical samples from the held-out quarter, so a perfect sampler scores about 0.25 × valid. 64 samples at temperature 0.7. `ConceptTokenizer` levels 2/4/16, 32 codes of size 8, width 32; every model has 2 layers of width 32.
+
+| Technique | Metric | Result | Baseline | Takeaway |
+|---|---|---|---|---|
+| NCM tokenizer (multiscale residual VQ, nested dropout) | Token accuracy on held-out sentences, all levels (first two levels) | 1.000 (0.993); seeds 2, 3: 0.997 (0.993), 0.999 (0.987) | None | The 6 coarse codes already carry almost every sentence, including unseen ones. |
+| NCM generator, 4 calls (3 levels + decoder) | Valid; novel; distinct of 64 | Seed 1: 0.94; 0.23; 56. Seed 2: 0.72; 0.17; 57. Seed 3: 0.73; 0.16; 61. Longer run: 0.94; 0.20; 60 | `MaskedDiffusion`, 4 steps: 0.13; 0.03; 53 / 0.00; 0.00; 52 / 0.11; 0.05; 55 / 0.22; 0.00; 54. `MaskedDiffusion`, 16 steps: 1.00 valid but only 16 / 6 / 10 / 9 distinct. Autoregressive (16 calls): 1.00; 0.14; 56 / 0.98; 0.13; 53 / 1.00; 0.22; 60 / 1.00; 0.11; 59 | At equal calls NCM is far ahead of masked diffusion. It trails autoregressive validity at a quarter of the calls, with as many distinct samples and as many or more held-out ones. Masked diffusion at 16 steps is valid but collapses to a few sentences. |
+
 ### RepaExperiment (W5 6.2: REPA representation alignment)
 Sources: Run-w5.
 
