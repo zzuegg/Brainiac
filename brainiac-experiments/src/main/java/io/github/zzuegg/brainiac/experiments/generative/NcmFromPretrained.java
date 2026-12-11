@@ -43,7 +43,9 @@ import java.util.SplittableRandom;
  * {@code batch} (16), {@code lr} (1e-4), {@code train-blocks} (true), {@code baseline}
  * (true), {@code dtype} ({@code float32} or {@code bfloat16}), {@code max-chars} (50000000),
  * {@code eval-every} (500), {@code device} ({@code best}, {@code cpu} or {@code gpu}),
- * {@code seed} (1).
+ * {@code seed} (1), {@code full-share} (0.5: how often the tokenizer trains on all levels
+ * rather than a random prefix), {@code tokenizer-width} (256). With {@code steps 0} only the
+ * tokenizer is trained and measured.
  */
 public final class NcmFromPretrained {
     private NcmFromPretrained() {
@@ -159,6 +161,8 @@ public final class NcmFromPretrained {
         long maxChars = Long.parseLong(a.getOrDefault("max-chars", "50000000"));
         int evalEvery = Integer.parseInt(a.getOrDefault("eval-every", "500"));
         long seed = Long.parseLong(a.getOrDefault("seed", "1"));
+        float fullShare = Float.parseFloat(a.getOrDefault("full-share", "0.5"));
+        int tokenizerWidth = Integer.parseInt(a.getOrDefault("tokenizer-width", "256"));
         String deviceName = a.getOrDefault("device", "best");
         Device device = deviceName.equals("cpu") ? Device.cpu() : deviceName.equals("gpu") ? Device.gpu() : Device.best();
         Device.setDefault(device);
@@ -191,8 +195,8 @@ public final class NcmFromPretrained {
             int[][] heldBatch = Arrays.copyOfRange(corpus.windows(), split, Math.min(count, split + 64));
 
             SplittableRandom r = new SplittableRandom(seed);
-            ConceptTokenizer concepts = ConceptTokenizer.of(corpus.vocabulary(), length, levels, codes, dim, 256, 2, 4,
-                    seed);
+            ConceptTokenizer concepts = ConceptTokenizer.of(corpus.vocabulary(), length, levels, codes, dim, tokenizerWidth, 2,
+                    4, seed).fullShare(fullShare);
             Optimizer tokOpt = Optimizer.adam(1e-3f);
             long t0 = System.nanoTime();
             for (int s = 1; s <= tokenizerSteps; s++) {
@@ -211,6 +215,9 @@ public final class NcmFromPretrained {
             log.accept("tokenizer round trip: " + text(tokenizer, corpus,
                     concepts.decode(concepts.encode(new int[][] {heldBatch[0]}), levels.length)[0]));
 
+            if (steps == 0) {
+                return;
+            }
             Map<String, NextConceptModel> models = new LinkedHashMap<>();
             Llama pretrained = Llama.load(modelDir, device, dtype);
             models.put("pretrained", NextConceptModel.pretrained(concepts,

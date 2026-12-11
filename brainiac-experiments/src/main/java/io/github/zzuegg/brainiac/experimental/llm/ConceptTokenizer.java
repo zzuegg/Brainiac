@@ -31,7 +31,8 @@ import java.util.random.RandomGenerator;
  * to end with straight-through gradients.
  *
  * <p><b>Nested dropout</b>: during training each sequence decodes from only its first
- * {@code c} levels, {@code c} drawn at random (all levels half of the time), so that every
+ * {@code c} levels, {@code c} drawn at random (all levels a set share of the time, half by
+ * default, see {@link #fullShare}), so that every
  * prefix of the levels is a usable coarse description and the early levels carry the most
  * information. The {@link NextConceptModel} generator relies on that.
  */
@@ -54,6 +55,7 @@ public final class ConceptTokenizer {
     private final List<VectorQuantizer> codebooks = new ArrayList<>();
     private boolean initialized;
     private float[][] hostCodebooks;
+    private float fullShare = 0.5f;
 
     /**
      * What one training step measured.
@@ -115,6 +117,21 @@ public final class ConceptTokenizer {
     public static ConceptTokenizer of(int vocabulary, int length, int[] levels, int codes, int dim, int width,
             int layers, int heads, long seed) {
         return new ConceptTokenizer(vocabulary, length, levels, codes, dim, width, layers, heads, seed);
+    }
+
+    /**
+     * Sets how often a training sequence decodes from all levels; otherwise it decodes from a
+     * uniformly drawn prefix. Lower values push more information into the coarse levels.
+     *
+     * @param share the share, from 0 to 1
+     * @return this tokenizer
+     */
+    public ConceptTokenizer fullShare(float share) {
+        if (share < 0 || share > 1) {
+            throw new IllegalArgumentException("share must be between 0 and 1, got " + share);
+        }
+        this.fullShare = share;
+        return this;
     }
 
     /** @return the level lengths */
@@ -227,7 +244,7 @@ public final class ConceptTokenizer {
         int levelCount = levels.length;
         int[] cutoff = new int[n];
         for (int i = 0; i < n; i++) {
-            cutoff[i] = random.nextBoolean() ? levelCount : 1 + random.nextInt(levelCount);
+            cutoff[i] = random.nextFloat() < fullShare ? levelCount : 1 + random.nextInt(levelCount);
         }
         Var r = encode(tokens, true);
         Var reconstruction = null;
