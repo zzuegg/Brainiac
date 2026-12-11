@@ -54,7 +54,7 @@ class ConceptTokenizerTest {
                 right += back[i][j] == x[i][j] ? 1 : 0;
             }
         }
-        assertTrue(right > 0.9 * 32 * 8, "accuracy " + right / 256.0 + ", last train " + last.accuracy());
+        assertTrue(right > 0.9 * 32 * 8, "accuracy " + right / 256.0 + ", last loss " + last.reconstruction());
     }
 
     @Test

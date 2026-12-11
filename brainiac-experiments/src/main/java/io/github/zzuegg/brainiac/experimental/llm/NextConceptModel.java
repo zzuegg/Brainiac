@@ -22,9 +22,13 @@ import java.util.random.RandomGenerator;
  * {@code K} levels takes {@code K} generator calls and one decoder call however long it is.
  * This is VAR's next-scale prediction carried over to text.
  *
- * <p><b>Training</b> ({@link #loss}) predicts all levels in one forward pass: the inputs of
- * all levels are laid side by side and a block-diagonal attention mask keeps each level to
- * itself, which is exactly what {@link #sample} computes one level at a time. Each level's
+ * <p>The network that reads a level's context and scores its codes is a {@link Trunk}: by
+ * default a small bidirectional transformer ({@link #of}), or a pretrained language model
+ * with its causal mask removed and new input and output layers ({@link #pretrained}).
+ *
+ * <p><b>Training</b> ({@link #loss}) scores every level of every sequence. Each level sees
+ * only itself and the context of the coarser levels, the same as the paper's single pass
+ * with a block-diagonal attention mask, here computed one level at a time. Each level's
  * cross-entropy is weighted by {@code l_k^alpha} (normalized), so {@code alpha = 0} weights
  * every level the same and {@code alpha = 1} every code. <b>Conditioning corruption</b>
  * replaces a share of the coarser codes by random codes before the context is built, so the
@@ -33,52 +37,88 @@ import java.util.random.RandomGenerator;
 public final class NextConceptModel {
     private final ConceptTokenizer tokenizer;
     private final int[] levels;
-    private final int[] offsets;
-    private final int total;
     private final int codes;
     private final int dim;
-    private final int width;
     private final float alpha;
     private final float corruption;
-    private final Dense input;
-    private final Var positions;
-    private final List<TransformerBlock> blocks = new ArrayList<>();
-    private final LayerNorm finalNorm;
-    private final Dense head;
-    private final Tensor blockDiagonal;
+    private final Trunk trunk;
 
-    private NextConceptModel(ConceptTokenizer tokenizer, int width, int layers, int heads, float alpha,
-            float corruption, long seed) {
+    /**
+     * The network of a {@link NextConceptModel}: it maps one level's context to code scores.
+     */
+    public interface Trunk {
+        /**
+         * Scores the codes of one level.
+         *
+         * @param context the pooled reconstruction of the coarser levels, {@code [n, l_k, dim]}
+         * @param level the level {@code k}
+         * @param training whether this is a training pass
+         * @return logits {@code [n, l_k, codes]}, float32
+         */
+        Var run(Var context, int level, boolean training);
+
+        /** @return the parameters to train */
+        List<Var> parameters();
+    }
+
+    private NextConceptModel(ConceptTokenizer tokenizer, Trunk trunk, float alpha, float corruption) {
         this.tokenizer = tokenizer;
         this.levels = tokenizer.levels();
         this.codes = tokenizer.codes();
         this.dim = tokenizer.dim();
-        this.width = width;
         this.alpha = alpha;
         this.corruption = corruption;
-        this.offsets = new int[levels.length];
-        int t = 0;
-        for (int k = 0; k < levels.length; k++) {
-            offsets[k] = t;
-            t += levels[k];
-        }
-        this.total = t;
-        SplittableRandom r = new SplittableRandom(seed);
-        this.input = new Dense(dim, width, Activation.IDENTITY, Init.XAVIER, r);
-        this.positions = Var.param(Tensor.normal(Shape.of(total, width), 0, 0.1f, r));
-        TransformerBlock.Spec spec = TransformerBlock.of(heads).causal(false);
-        for (int l = 0; l < layers; l++) {
-            blocks.add((TransformerBlock) spec.create(Shape.of(total, width), r));
-        }
-        this.finalNorm = LayerNorm.of(width);
-        this.head = new Dense(width, codes, Activation.IDENTITY, Init.XAVIER, r);
-        float[] bias = new float[total * total];
-        for (int i = 0; i < total; i++) {
-            for (int j = 0; j < total; j++) {
-                bias[i * total + j] = levelOf(i) == levelOf(j) ? 0 : -1e9f;
+        this.trunk = trunk;
+    }
+
+    /** The default trunk: a small bidirectional transformer with a learned position per code of every level. */
+    private static final class SmallTrunk implements Trunk {
+        private final Dense input;
+        private final Var positions;
+        private final int[] offsets;
+        private final List<TransformerBlock> blocks = new ArrayList<>();
+        private final LayerNorm finalNorm;
+        private final Dense head;
+
+        SmallTrunk(int[] levels, int dim, int codes, int width, int layers, int heads, long seed) {
+            offsets = new int[levels.length];
+            int total = 0;
+            for (int k = 0; k < levels.length; k++) {
+                offsets[k] = total;
+                total += levels[k];
             }
+            SplittableRandom r = new SplittableRandom(seed);
+            input = new Dense(dim, width, Activation.IDENTITY, Init.XAVIER, r);
+            positions = Var.param(Tensor.normal(Shape.of(total, width), 0, 0.1f, r));
+            TransformerBlock.Spec spec = TransformerBlock.of(heads).causal(false);
+            for (int l = 0; l < layers; l++) {
+                blocks.add((TransformerBlock) spec.create(Shape.of(total, width), r));
+            }
+            finalNorm = LayerNorm.of(width);
+            head = new Dense(width, codes, Activation.IDENTITY, Init.XAVIER, r);
         }
-        this.blockDiagonal = Tensor.of(Shape.of(total, total), bias);
+
+        @Override
+        public Var run(Var context, int level, boolean training) {
+            int t = context.shape().dim(1);
+            Var x = input.forward(context).add(positions.slice(0, offsets[level], offsets[level] + t));
+            for (TransformerBlock b : blocks) {
+                x = b.forward(List.of(x), training);
+            }
+            return head.forward(finalNorm.forward(x));
+        }
+
+        @Override
+        public List<Var> parameters() {
+            List<Var> p = new ArrayList<>(input.parameters());
+            p.add(positions);
+            for (TransformerBlock b : blocks) {
+                p.addAll(b.parameters());
+            }
+            p.addAll(finalNorm.parameters());
+            p.addAll(head.parameters());
+            return p;
+        }
     }
 
     /**
@@ -95,7 +135,25 @@ public final class NextConceptModel {
      */
     public static NextConceptModel of(ConceptTokenizer tokenizer, int width, int layers, int heads, float alpha,
             float corruption, long seed) {
-        return new NextConceptModel(tokenizer, width, layers, heads, alpha, corruption, seed);
+        int[] levels = tokenizer.levels();
+        return new NextConceptModel(tokenizer,
+                new SmallTrunk(levels, tokenizer.dim(), tokenizer.codes(), width, layers, heads, seed), alpha,
+                corruption);
+    }
+
+    /**
+     * Creates a generator whose trunk is a pretrained Llama-family language model (Llama,
+     * Qwen 2 and 3, Mistral): see {@link PretrainedConceptTrunk}.
+     *
+     * @param tokenizer the trained tokenizer; it stays frozen
+     * @param trunk the adapted language model
+     * @param alpha the level weighting exponent
+     * @param corruption the share of coarser codes replaced by random codes in training
+     * @return the generator
+     */
+    public static NextConceptModel pretrained(ConceptTokenizer tokenizer, PretrainedConceptTrunk trunk, float alpha,
+            float corruption) {
+        return new NextConceptModel(tokenizer, trunk, alpha, corruption);
     }
 
     /** @return the tokenizer */
@@ -110,32 +168,7 @@ public final class NextConceptModel {
 
     /** @return every trainable parameter (the tokenizer's are not among them) */
     public List<Var> parameters() {
-        List<Var> p = new ArrayList<>(input.parameters());
-        p.add(positions);
-        for (TransformerBlock b : blocks) {
-            p.addAll(b.parameters());
-        }
-        p.addAll(finalNorm.parameters());
-        p.addAll(head.parameters());
-        return p;
-    }
-
-    private int levelOf(int position) {
-        int k = levels.length - 1;
-        while (offsets[k] > position) {
-            k--;
-        }
-        return k;
-    }
-
-    /** Runs the transformer on contexts {@code [n, t, dim]} at positions {@code start..start+t}. */
-    private Var run(Var context, int start, Tensor bias, boolean training) {
-        int t = context.shape().dim(1);
-        Var x = input.forward(context).add(positions.slice(0, start, start + t));
-        for (TransformerBlock b : blocks) {
-            x = b.forward(List.of(x), bias, training);
-        }
-        return head.forward(finalNorm.forward(x));
+        return trunk.parameters();
     }
 
     /**
@@ -147,6 +180,20 @@ public final class NextConceptModel {
      * @return the scalar loss, ready for {@code backward()}
      */
     public Var loss(int[][] tokens, RandomGenerator random) {
+        return loss(tokens, random, corruption, true);
+    }
+
+    /**
+     * The weighted code cross-entropy on held-out sequences, without corruption or gradients.
+     *
+     * @param tokens sequences of the tokenizer's length
+     * @return the loss in nats per code, levels weighted as in training
+     */
+    public double validationLoss(int[][] tokens) {
+        return Var.noGrad(() -> loss(tokens, new SplittableRandom(0), 0, false)).value().item();
+    }
+
+    private Var loss(int[][] tokens, RandomGenerator random, float corruption, boolean training) {
         int n = tokens.length;
         int[][][] target = tokenizer.encode(tokens);
         double[] weight = new double[levels.length];
@@ -155,30 +202,34 @@ public final class NextConceptModel {
             weight[k] = Math.pow(levels[k], alpha);
             sum += weight[k];
         }
-        float[] ctx = new float[n * total * dim];
-        float[] w = new float[n * total * codes];
+        int[][][] seen = new int[n][levels.length][];
         for (int i = 0; i < n; i++) {
-            int[][] seen = new int[levels.length][];
             for (int k = 0; k < levels.length; k++) {
-                seen[k] = target[i][k].clone();
-                for (int p = 0; p < seen[k].length; p++) {
+                seen[i][k] = target[i][k].clone();
+                for (int p = 0; p < seen[i][k].length; p++) {
                     if (random.nextFloat() < corruption) {
-                        seen[k][p] = random.nextInt(codes);
+                        seen[i][k][p] = random.nextInt(codes);
                     }
                 }
             }
-            for (int k = 0; k < levels.length; k++) {
-                float[] c = tokenizer.context(seen, k);
-                System.arraycopy(c, 0, ctx, (i * total + offsets[k]) * dim, c.length);
-                for (int p = 0; p < levels[k]; p++) {
-                    w[(i * total + offsets[k] + p) * codes + target[i][k][p]] =
-                            (float) (weight[k] / sum / levels[k] / n);
+        }
+        Var total = null;
+        for (int k = 0; k < levels.length; k++) {
+            int l = levels[k];
+            float[] ctx = new float[n * l * dim];
+            float[] idx = new float[n * l];
+            for (int i = 0; i < n; i++) {
+                System.arraycopy(tokenizer.context(seen[i], k), 0, ctx, i * l * dim, l * dim);
+                for (int p = 0; p < l; p++) {
+                    idx[i * l + p] = target[i][k][p];
                 }
             }
+            Var logits = trunk.run(Var.of(Tensor.of(Shape.of(n, l, dim), ctx)), k, training).reshape(n * l, codes);
+            Var ce = logits.logSoftmax(1).takeAlong(Tensor.of(Shape.of(n * l, 1), idx).to(logits.value().device()))
+                    .mean().neg().mul((float) (weight[k] / sum));
+            total = total == null ? ce : total.add(ce);
         }
-        Var logits = run(Var.of(Tensor.of(Shape.of(n, total, dim), ctx)), 0, blockDiagonal, true)
-                .reshape(n * total, codes);
-        return Activation.LOG_SOFTMAX.forward(logits).mul(Tensor.of(Shape.of(n * total, codes), w)).sum().neg();
+        return total;
     }
 
     /**
@@ -210,8 +261,8 @@ public final class NextConceptModel {
             for (int i = 0; i < count; i++) {
                 System.arraycopy(tokenizer.context(out[i], k), 0, ctx, i * l * dim, l * dim);
             }
-            float[] logits = Var.noGrad(() -> run(Var.of(Tensor.of(Shape.of(count, l, dim), ctx)), offsets[level],
-                    null, false)).value().toArray();
+            float[] logits = Var.noGrad(() -> trunk.run(Var.of(Tensor.of(Shape.of(count, l, dim), ctx)), level, false))
+                    .value().toArray();
             for (int i = 0; i < count; i++) {
                 out[i][k] = new int[l];
                 for (int p = 0; p < l; p++) {

@@ -127,17 +127,6 @@ public final class NextConceptText {
         return new Outcome(calls, valid / (double) samples.length, novel / (double) samples.length, distinct.size());
     }
 
-    private static double accuracy(ConceptTokenizer tokenizer, int[][] tokens, int levels) {
-        int[][] back = tokenizer.decode(tokenizer.encode(tokens), levels);
-        int right = 0;
-        for (int i = 0; i < tokens.length; i++) {
-            for (int j = 0; j < LENGTH; j++) {
-                right += back[i][j] == tokens[i][j] ? 1 : 0;
-            }
-        }
-        return right / (double) (tokens.length * LENGTH);
-    }
-
     /**
      * Trains every model on the same training sentences and measures its samples.
      *
@@ -169,8 +158,8 @@ public final class NextConceptText {
         for (int i = 0; i < held.size(); i++) {
             heldTokens[i] = encode(held.get(i));
         }
-        double tokAcc = accuracy(tokenizer, heldTokens, LEVELS.length);
-        double coarseAcc = accuracy(tokenizer, heldTokens, LEVELS.length - 1);
+        double tokAcc = tokenizer.accuracy(heldTokens, LEVELS.length);
+        double coarseAcc = tokenizer.accuracy(heldTokens, LEVELS.length - 1);
 
         NextConceptModel ncm = NextConceptModel.of(tokenizer, WIDTH, 2, 2, 0, 0.1f, seed + 1);
         BlockDiffusionLm ar = BlockDiffusionLm.of(VOCAB, MASK, EOS, LENGTH, 1, WIDTH, 2, 2, seed);

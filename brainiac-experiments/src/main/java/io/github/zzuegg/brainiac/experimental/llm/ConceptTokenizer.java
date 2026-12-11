@@ -53,15 +53,15 @@ public final class ConceptTokenizer {
     private final Dense head;
     private final List<VectorQuantizer> codebooks = new ArrayList<>();
     private boolean initialized;
+    private float[][] hostCodebooks;
 
     /**
      * What one training step measured.
      *
      * @param loss the total loss, ready for {@code backward()}
      * @param reconstruction the token cross-entropy
-     * @param accuracy the share of tokens decoded correctly from the levels used
      */
-    public record Step(Var loss, double reconstruction, double accuracy) {
+    public record Step(Var loss, double reconstruction) {
     }
 
     private ConceptTokenizer(int vocabulary, int length, int[] levels, int codes, int dim, int width, int layers,
@@ -156,15 +156,14 @@ public final class ConceptTokenizer {
         return p;
     }
 
-    private Var oneHot(int[][] tokens) {
-        int n = tokens.length;
-        float[] v = new float[n * length * vocabulary];
-        for (int i = 0; i < n; i++) {
+    private static Tensor ids(int[][] tokens, int length) {
+        float[] v = new float[tokens.length * length];
+        for (int i = 0; i < tokens.length; i++) {
             for (int j = 0; j < length; j++) {
-                v[(i * length + j) * vocabulary + tokens[i][j]] = 1;
+                v[i * length + j] = tokens[i][j];
             }
         }
-        return Var.of(Tensor.of(Shape.of(n * length, vocabulary), v));
+        return Tensor.of(Shape.of(tokens.length * length), v);
     }
 
     private static Var blocks(List<TransformerBlock> stack, Var x, boolean training) {
@@ -177,7 +176,7 @@ public final class ConceptTokenizer {
     /** Encodes tokens to {@code z [n, L, dim]}. */
     private Var encode(int[][] tokens, boolean training) {
         int n = tokens.length;
-        Var x = oneHot(tokens).matmul(embedding).reshape(n, length, width).add(encoderPositions);
+        Var x = embedding.gather(0, ids(tokens, length).to(embedding.value().device())).reshape(n, length, width).add(encoderPositions);
         return toCode.forward(blocks(encoder, x, training));
     }
 
@@ -223,6 +222,7 @@ public final class ConceptTokenizer {
         if (!initialized) {
             initialize(tokens);
         }
+        hostCodebooks = null;   // the codebooks are about to change
         int n = tokens.length;
         int levelCount = levels.length;
         int[] cutoff = new int[n];
@@ -245,22 +245,27 @@ public final class ConceptTokenizer {
             vqLoss = vqLoss == null ? q.loss() : vqLoss.add(q.loss());
         }
         Var logits = decode(reconstruction, true);
-        float[] target = new float[n * length * vocabulary];
-        for (int i = 0; i < n; i++) {
+        Tensor targets = ids(tokens, length).reshape(n * length, 1).to(logits.value().device());
+        Var ce = logits.logSoftmax(1).takeAlong(targets).mean().neg();
+        return new Step(ce.add(vqLoss), ce.value().item());
+    }
+
+    /**
+     * The share of tokens that survive encoding and decoding with the first levels.
+     *
+     * @param tokens sequences of {@code L} tokens
+     * @param count how many levels to decode from
+     * @return the token accuracy
+     */
+    public double accuracy(int[][] tokens, int count) {
+        int[][] back = decode(encode(tokens), count);
+        long right = 0;
+        for (int i = 0; i < tokens.length; i++) {
             for (int j = 0; j < length; j++) {
-                target[(i * length + j) * vocabulary + tokens[i][j]] = 1f / (n * length);
+                right += back[i][j] == tokens[i][j] ? 1 : 0;
             }
         }
-        Var ce = Activation.LOG_SOFTMAX.forward(logits).mul(Tensor.of(Shape.of(n * length, vocabulary), target))
-                .sum().neg();
-        float[] l = logits.value().toArray();
-        int right = 0;
-        for (int i = 0; i < n; i++) {
-            for (int j = 0; j < length; j++) {
-                right += argmax(l, (i * length + j) * vocabulary, vocabulary) == tokens[i][j] ? 1 : 0;
-            }
-        }
-        return new Step(ce.add(vqLoss), ce.value().item(), right / (double) (n * length));
+        return right / (double) (tokens.length * (long) length);
     }
 
     /**
@@ -271,6 +276,7 @@ public final class ConceptTokenizer {
      * @return the number of codes restarted over all levels
      */
     public int restartDeadCodes(int[][] tokens) {
+        hostCodebooks = null;
         return Var.noGrad(() -> {
             Var r = encode(tokens, false);
             int n = tokens.length;
@@ -309,6 +315,18 @@ public final class ConceptTokenizer {
         });
     }
 
+    private float[] hostCodebook(int level) {
+        float[][] cached = hostCodebooks;
+        if (cached == null) {
+            cached = new float[levels.length][];
+            for (int k = 0; k < levels.length; k++) {
+                cached[k] = codebooks.get(k).codebook().value().toArray();
+            }
+            hostCodebooks = cached;
+        }
+        return cached[level];
+    }
+
     /**
      * Adds the repeated code vectors of the first {@code count} levels.
      *
@@ -319,7 +337,7 @@ public final class ConceptTokenizer {
     public float[] reconstruction(int[][] codes, int count) {
         float[] acc = new float[length * dim];
         for (int k = 0; k < count; k++) {
-            float[] book = codebooks.get(k).codebook().value().toArray();
+            float[] book = hostCodebook(k);
             int repeat = length / levels[k];
             for (int p = 0; p < length; p++) {
                 int code = codes[k][p / repeat];
@@ -367,24 +385,15 @@ public final class ConceptTokenizer {
             for (int i = 0; i < n; i++) {
                 System.arraycopy(reconstruction(codes[i], count), 0, rec, i * length * dim, length * dim);
             }
-            float[] l = decode(Var.of(Tensor.of(Shape.of(n, length, dim), rec)), false).value().toArray();
+            float[] best = decode(Var.of(Tensor.of(Shape.of(n, length, dim), rec)), false).value().argmax(1).toArray();
             int[][] out = new int[n][length];
             for (int i = 0; i < n; i++) {
                 for (int j = 0; j < length; j++) {
-                    out[i][j] = argmax(l, (i * length + j) * vocabulary, vocabulary);
+                    out[i][j] = (int) best[i * length + j];
                 }
             }
             return out;
         });
     }
 
-    private static int argmax(float[] v, int offset, int count) {
-        int best = 0;
-        for (int i = 1; i < count; i++) {
-            if (v[offset + i] > v[offset + best]) {
-                best = i;
-            }
-        }
-        return best;
-    }
 }
