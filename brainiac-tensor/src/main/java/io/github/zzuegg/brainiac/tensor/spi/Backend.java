@@ -544,45 +544,6 @@ public interface Backend {
         // not released here: a backend that defers work may not have read it yet
     }
 
-    /**
-     * @param like a packed matrix of this backend or in host memory
-     * @return the bytes each part of a {@linkplain #packedStack stack} of matrices like it takes,
-     *         or 0 if this backend writes no stacks of such matrices
-     */
-    default long packedPartBytes(PackedStorage like) {
-        return 0;
-    }
-
-    /**
-     * An unwritten stack of {@code parts} matrices shaped and packed like {@code like}, for
-     * {@link #matmulPackedIndexed}: {@code [parts * rows, cols]}, written a part at a time by
-     * {@link #writePacked}.
-     *
-     * @return the stack, or null if this backend writes no stacks of such matrices
-     */
-    default PackedStorage packedStack(PackedStorage like, int parts) {
-        return null;
-    }
-
-    /**
-     * Writes {@code matrix}, still in host memory, into part {@code part} of a stack. Whatever
-     * was recorded before reads the part's old values, whatever is recorded after its new ones.
-     *
-     * @return false, writing nothing, if the matrix is not packed as the stack is or is no
-     *         longer in host memory
-     */
-    default boolean writePacked(PackedStorage stack, int part, PackedStorage matrix) {
-        return false;
-    }
-
-    /**
-     * @param rows the rows of one part
-     * @return part {@code part} of a stack as a matrix of its own, sharing its memory
-     */
-    default PackedStorage packedPart(PackedStorage stack, int part, int rows) {
-        throw new UnsupportedOperationException(name() + " does not implement packed stacks");
-    }
-
     /** @return whether this backend implements {@link #matmulPackedIndexed} natively without host sync */
     default boolean hasMatmulPackedIndexed() {
         return false;

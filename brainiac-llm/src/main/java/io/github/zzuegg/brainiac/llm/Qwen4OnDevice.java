@@ -30,13 +30,6 @@ final class Qwen4OnDevice {
     private static final int FIRST_REFRESH = 8;
     private static final int REFRESH_EVERY = 64;
 
-    /**
-     * Passes of up to this many tokens run a block's cached experts in one product over their
-     * {@link Qwen4.CopyStacks}; longer ones one expert after another, where the tokens of an
-     * expert share its weights' decoding.
-     */
-    private static final int TOGETHER = 8;
-
     /** Runs a piece's CPU experts while the device works on the other piece. */
     private static final ExecutorService EXPERTS = Executors.newSingleThreadExecutor(r -> {
         Thread t = new Thread(r, "brainiac-qwen4-experts");
@@ -130,7 +123,6 @@ final class Qwen4OnDevice {
     /** The cached blocks' picks of the pass, per expert, counted when the device has finished it. */
     private final Map<Integer, Integer> used = new LinkedHashMap<>();
     /** Tokens until the cache ranks the experts again: soon at first. */
-    private final Qwen4.CopyStacks stacks;
     private int untilRefresh = FIRST_REFRESH;
     /**
      * The least tokens of a pass that goes through the blocks in two pieces,
@@ -139,9 +131,8 @@ final class Qwen4OnDevice {
     private final int pipelineFrom = Math.max(2, Integer.getInteger("brainiac.llm.pipelineFrom", 128));
 
     Qwen4OnDevice(Qwen4.Config c, Device device, Qwen4.Block[] blocks, Qwen4.Mixer head,
-            HotCache<Integer, Qwen4.ExpertCopy> cache, Qwen4.CopyStacks stacks, Qwen4Draft draft) {
+            HotCache<Integer, Qwen4.ExpertCopy> cache, Qwen4Draft draft) {
         this.cache = cache;
-        this.stacks = stacks;
         this.c = c;
         this.device = device;
         this.weights = new Weights[blocks.length];
@@ -657,7 +648,6 @@ final class Qwen4OnDevice {
         }
         Qwen4.Picks picks = Qwen4.Experts.route(scores, n, c);
         boolean[] cached = new boolean[e];
-        List<Together> together = new ArrayList<>();
         Tensor near = p.out;
         Tensor h = null;
         int missed = 0;
@@ -677,10 +667,6 @@ final class Qwen4OnDevice {
                 continue;
             }
             cached[x] = true;
-            if (n <= TOGETHER && copy.slot() >= 0) {
-                together.add(new Together(copy.slot(), tokens, picks.weights().get(x)));
-                continue;
-            }
             if (h == null) {
                 h = dead(dead, Tensor.of(Shape.of(n, d), input, device));
             }
@@ -689,16 +675,6 @@ final class Qwen4OnDevice {
                 dead.add(near);
             }
             near = near == null ? y : near.add(y);
-        }
-        if (!together.isEmpty()) {
-            if (h == null) {
-                h = dead(dead, Tensor.of(Shape.of(n, d), input, device));
-            }
-            Tensor sum = together(together, ffn.down()[0].in(), h, n, dead);
-            if (near != null) {
-                dead.add(near);
-            }
-            near = near == null ? sum : near.add(sum);
         }
         p.out = near;
         if (near != null && missed > 0) {
@@ -733,45 +709,6 @@ final class Qwen4OnDevice {
         Tensor weighted = dead(dead, out.mul(dead(dead, Tensor.of(Shape.of(m, 1), by, device))));
         return n == 1 ? weighted : dead(dead, weighted.scatterAdd(0, index, n));
     }
-    /** A cached expert in the stacks: its place, and its tokens with their weights. */
-    private record Together(int slot, List<Integer> tokens, List<Float> weights) {
-    }
-
-    /**
-     * The sum of those experts' weighted outputs {@code [n, embd]}, from one product over the
-     * stacked gate and up weights and one over the down weights.
-     */
-    private Tensor together(List<Together> experts, int ff, Tensor h, int n, List<Tensor> dead) {
-        int count = 0;
-        for (Together e : experts) {
-            count += e.tokens().size();
-        }
-        float[] slot = new float[count];
-        float[] token = new float[count];
-        float[] weight = new float[count];
-        int at = 0;
-        for (Together e : experts) {
-            for (int r = 0; r < e.tokens().size(); r++, at++) {
-                slot[at] = e.slot();
-                token[at] = e.tokens().get(r);
-                weight[at] = e.weights().get(r);
-            }
-        }
-        Tensor which = dead(dead, Tensor.of(Shape.of(count), slot, device));
-        Tensor by = dead(dead, Tensor.of(Shape.of(count, 1), weight, device));
-        // one token's experts read the same row; with more, each reads its token's
-        Tensor index = n == 1 ? null : dead(dead, Tensor.of(Shape.of(count), token, device));
-        Tensor rows = n == 1 ? h : dead(dead, h.gather(0, index));
-        Tensor gateUp = dead(dead, rows.matmulPackedIndexed(stacks.gateUp(), which, count, c.embd()));
-        Tensor act = dead(dead, Qwen35Kernels.swiglu(gateUp, ff));
-        Tensor each = dead(dead, act.matmulPackedIndexed(stacks.down(), which, count, ff));
-        Tensor weighted = dead(dead, each.mul(by));
-        if (n > 1) {
-            return dead(dead, weighted.scatterAdd(0, index, n));
-        }
-        return dead(dead, dead(dead, weighted.sum(0)).reshape(1, c.embd()));
-    }
-
     /** The shared expert's gated output, or {@code null} without one. */
     private Tensor shared(Qwen4.Experts ffn, Tensor h, Weights w, List<Tensor> dead) {
         if (ffn.sharedUp() == null) {

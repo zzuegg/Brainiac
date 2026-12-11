@@ -128,19 +128,7 @@ class Qwen4Test {
                 Thread.sleep(100);
             }
             assertTrue(model.cachedExperts().hitRate() > 0, "no expert came from the cache");
-            // a long pass runs the cached experts one after another, from views of the stacks
             assertArrayEquals(onCpu, model.nextAll(model.newState(1), new int[][] {TOKENS}).toArray(), 0.05f);
-            assertTrue(model.cachesInStacks(), "no stacks");
-            // short passes run a block's cached experts together: one token, then three
-            int vocab = model.vocabSize();
-            LanguageModel.State state = model.newState(1);
-            int at = 0;
-            for (int n : new int[] {1, 1, 1, 3, 3, 1}) {
-                float[] got = model.nextAll(state, new int[][] {Arrays.copyOfRange(TOKENS, at, at + n)}).toArray();
-                assertArrayEquals(Arrays.copyOfRange(onCpu, at * vocab, (at + n) * vocab), got, 0.05f,
-                        "tokens " + at + " to " + (at + n));
-                at += n;
-            }
         } finally {
             restore(key, before);
         }
