@@ -89,6 +89,9 @@ void main() {
     uint first = 0;
     uint last = uint(seen);
 #endif
+    const float LOG2E = 1.4426950408889634;
+    const float LN2 = 0.6931471805599453;
+    float scale2 = p.scale * LOG2E;
     float m = uintBitsToFloat(0xff800000u);
     float l = 0;
     float o = 0;
@@ -101,20 +104,21 @@ void main() {
             for (uint d = 0; d < p.dk; d++) {
                 dot = fma(qs[d], float(LOAD(p.k, kr + d)), dot);
             }
-            s = dot * p.scale;
+            s = dot * scale2;
             if (p.hasBias == 1u) {
-                s += float(LOAD(p.bias, b * p.sb + h * p.sh + i * p.si + j * p.sj));
+                s += float(LOAD(p.bias, b * p.sb + h * p.sh + i * p.si + j * p.sj)) * LOG2E;
             }
         }
         float mNew = max(m, reduceMax(s, tid));
         // a block masked to -inf throughout (a float16 bias cannot hold -1e9) adds nothing:
-        // without the guards, exp(-inf - -inf) would make everything NaN
-        float w = j < last && !isinf(s) ? exp(s - mNew) : 0.0;
+        // without the guards, exp2(-inf - -inf) would make everything NaN
+        float w = j < last && !isinf(s) ? exp2(s - mNew) : 0.0;
         weights[tid] = w;
-        float alpha = m == mNew ? 1.0 : exp(m - mNew);
-        l = l * alpha + reduceSum(w, tid);   // its barriers also publish weights
+        bool grown = m != mNew;
+        float alpha = grown ? exp2(m - mNew) : 1.0;
+        l = (grown ? l * alpha : l) + reduceSum(w, tid);   // its barriers also publish weights
         if (tid < p.dv) {
-            float acc = o * alpha;
+            float acc = grown ? o * alpha : o;
             uint n = min(uint(GROUP), last - c);
             uint vr = vBase + c * p.dv + tid;
             for (uint jj = 0; jj < n; jj++) {
@@ -155,7 +159,7 @@ void main() {
     float ot = 0;
     for (uint t = 0; t < p.parts; t++) {
         float mi = p.part.v[first0 + t * stride + p.dv];
-        float w = isinf(mi) && mi < 0 ? 0.0 : exp(mi - mx);
+        float w = isinf(mi) && mi < 0 ? 0.0 : exp2(mi - mx);
         lt += p.part.v[first0 + t * stride + p.dv + 1] * w;
         if (tid < p.dv) {
             ot += p.part.v[first0 + t * stride + tid] * w;
@@ -165,7 +169,7 @@ void main() {
         STORE(p.z, row * p.dv + tid, ACC(lt > 0 ? ot / lt : 0.0));
     }
     if (tid == 0) {
-        STORE(p.lse, row, ACC(lt > 0 ? mx + log(lt) : uintBitsToFloat(0xff800000u)));
+        STORE(p.lse, row, ACC(lt > 0 ? mx * LN2 + log(lt) : uintBitsToFloat(0xff800000u)));
         p.counters.v[row] = 0u;   // ready for the next attention
     }
 #else
@@ -173,7 +177,7 @@ void main() {
         STORE(p.z, row * p.dv + tid, ACC(l > 0 ? o / l : 0.0));
     }
     if (tid == 0) {
-        STORE(p.lse, row, ACC(l > 0 ? m + log(l) : uintBitsToFloat(0xff800000u)));
+        STORE(p.lse, row, ACC(l > 0 ? m * LN2 + log(l) : uintBitsToFloat(0xff800000u)));
     }
 #endif
 }

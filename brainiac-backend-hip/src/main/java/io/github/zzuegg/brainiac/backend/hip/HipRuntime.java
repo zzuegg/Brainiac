@@ -265,7 +265,8 @@ final class HipRuntime {
         try (Arena a = Arena.ofConfined()) {
             MemorySegment node = a.allocate(JAVA_LONG);
             MemorySegment result = a.allocate(JAVA_INT);
-            return (int) hipGraphExecUpdate.invokeExact(exec, graph, node, result) == HIP_SUCCESS;
+            return (int) hipGraphExecUpdate.invokeExact(exec, graph, node, result) == HIP_SUCCESS
+                    && result.get(JAVA_INT, 0) == 0;
         } catch (Throwable t) {
             throw Binder.fail("hipGraphExecUpdate", t);
         }

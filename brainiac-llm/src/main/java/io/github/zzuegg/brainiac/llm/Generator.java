@@ -447,94 +447,103 @@ public final class Generator {
         }
         SplittableRandom random = new SplittableRandom(options.seed());
         PrefixCache cache = prefixes;
-        LanguageModel.State state;
+        LanguageModel.State state = null;
         int active = batch;
         if (options.maxNewTokens() > 0) {
-            Tensor logits;
-            if (cache != null && batch == 1) {
-                PrefixCache.Prefill p = cache.prefill(prompts[0]);
-                state = p.state();
-                logits = p.logits();
-            } else {
-                state = model.newState(batch);
-                logits = model.next(state, first, padded ? pad : null);
-            }
-            // plain greedy decoding reads back only the chosen tokens, which the device finds
-            Sampling sampling = options.sampling();
-            boolean onDevice = options.constraint() == null && sampling.temperature() == 0
-                    && sampling.plain() && options.logprobs() < 0;
-            if (onDevice && model.readsDeviceTokens() && !SERIAL) {
-                // pipelined: the next step is queued from the chosen tokens still on the device
-                // while they are read back, so the device need not wait for the host. A row that
-                // stops is skipped a step late: the step queued past its stop is never read.
-                Tensor ids = logits.argmax(-1);
-                boolean[][] skip = new boolean[batch][1];
-                for (int step = 0; ; step++) {
-                    java.util.function.Supplier<float[]> chosen = ids.toArrayLater();
-                    boolean more = step + 1 < options.maxNewTokens();
-                    Tensor following = more ? model.next(state, ids, active < batch ? copy(skip) : null).argmax(-1)
-                            : null;
-                    float[] all = chosen.get();
-                    for (int b = 0; b < batch; b++) {
-                        if (rows[b].finish == null && rows[b].add((int) all[b], stops)) {
-                            active--;
-                            skip[b][0] = true;
-                        }
-                    }
-                    if (active == 0 || !more) {
-                        break;   // a step queued past the stops is dropped with the state
-                    }
-                    ids = following;
+            try {
+                Tensor logits;
+                if (cache != null && batch == 1) {
+                    PrefixCache.Prefill p = cache.prefill(prompts[0]);
+                    state = p.state();
+                    logits = p.logits();
+                } else {
+                    state = model.newState(batch);
+                    logits = model.next(state, first, padded ? pad : null);
                 }
-                active = 0;
-            }
-            for (int step = 0; active > 0; step++) {
-                float[] all = onDevice ? logits.argmax(-1).toArray() : logits.toArray();
-                int vocab = all.length / batch;
-                int[][] next = new int[batch][1];
-                boolean[][] skip = new boolean[batch][1];
-                for (int b = 0; b < batch; b++) {
-                    Row r = rows[b];
-                    if (r.finish != null) {
-                        skip[b][0] = true;
-                        continue;
+                // plain greedy decoding reads back only the chosen tokens, which the device finds
+                Sampling sampling = options.sampling();
+                boolean onDevice = options.constraint() == null && sampling.temperature() == 0
+                        && sampling.plain() && options.logprobs() < 0;
+                if (onDevice && model.readsDeviceTokens() && !SERIAL) {
+                    // pipelined: the next step is queued from the chosen tokens still on the device
+                    // while they are read back, so the device need not wait for the host. A row that
+                    // stops is skipped a step late: the step queued past its stop is never read.
+                    Tensor ids = logits.argmax(-1);
+                    boolean[][] skip = new boolean[batch][1];
+                    for (int step = 0; ; step++) {
+                        java.util.function.Supplier<float[]> chosen = ids.toArrayLater();
+                        boolean more = step + 1 < options.maxNewTokens();
+                        Tensor following = more ? model.next(state, ids, active < batch ? copy(skip) : null).argmax(-1)
+                                : null;
+                        float[] all = chosen.get();
+                        for (int b = 0; b < batch; b++) {
+                            if (rows[b].finish == null && rows[b].add((int) all[b], stops)) {
+                                active--;
+                                skip[b][0] = true;
+                            }
+                        }
+                        if (active == 0 || !more) {
+                            break;   // a step queued past the stops is dropped with the state
+                        }
+                        ids = following;
                     }
+                    active = 0;
+                }
+                for (int step = 0; active > 0; step++) {
+                    float[] all;
                     if (onDevice) {
-                        next[b][0] = (int) all[b];
-                        if (r.add(next[b][0], stops)) {
+                        Tensor best = logits.argmax(-1);
+                        all = best.toArray();
+                        best.release();
+                    } else {
+                        all = logits.toArray();
+                    }
+                    logits.release();
+                    int vocab = all.length / batch;
+                    int[][] next = new int[batch][1];
+                    boolean[][] skip = new boolean[batch][1];
+                    for (int b = 0; b < batch; b++) {
+                        Row r = rows[b];
+                        if (r.finish != null) {
+                            skip[b][0] = true;
+                            continue;
+                        }
+                        if (onDevice) {
+                            next[b][0] = (int) all[b];
+                            if (r.add(next[b][0], stops)) {
+                                active--;
+                                skip[b][0] = true;
+                            }
+                            continue;
+                        }
+                        float[] row = Arrays.copyOfRange(all, b * vocab, (b + 1) * vocab);
+                        if (r.matcher != null && !constrain(row, r.matcher, stops)) {
+                            r.end();   // accepted and nothing can follow, but no stop token to say so
+                            active--;
+                            skip[b][0] = true;
+                            continue;
+                        }
+                        int token = options.sampling().sample(row, r.seen(), r.count, random);
+                        r.score(row, token);
+                        next[b][0] = token;
+                        if (r.matcher != null && !stops.contains(token)) {
+                            r.matcher = vocabulary(vocab).advance(r.matcher, token);
+                        }
+                        if (r.add(token, stops)) {
                             active--;
                             skip[b][0] = true;
                         }
-                        continue;
                     }
-                    float[] row = Arrays.copyOfRange(all, b * vocab, (b + 1) * vocab);
-                    if (r.matcher != null && !constrain(row, r.matcher, stops)) {
-                        r.end();   // accepted and nothing can follow, but no stop token to say so
-                        active--;
-                        skip[b][0] = true;
-                        continue;
+                    if (active == 0 || step + 1 >= options.maxNewTokens()) {
+                        break;
                     }
-                    int token = options.sampling().sample(row, r.seen(), r.count, random);
-                    r.score(row, token);
-                    next[b][0] = token;
-                    if (r.matcher != null && !stops.contains(token)) {
-                        r.matcher = vocabulary(vocab).advance(r.matcher, token);
-                    }
-                    if (r.add(token, stops)) {
-                        active--;
-                        skip[b][0] = true;
-                    }
+                    logits = model.next(state, next, active < batch ? skip : null);
                 }
-                if (active == 0 || step + 1 >= options.maxNewTokens()) {
-                    break;
+            } finally {
+                if (state != null) {
+                    state.close();
                 }
-                logits = model.next(state, next, active < batch ? skip : null);
             }
-        } else {
-            state = null;
-        }
-        if (state != null) {
-            state.close();
         }
         List<Output> out = new ArrayList<>(batch);
         for (Row r : rows) {
@@ -694,10 +703,11 @@ public final class Generator {
             while (end > emitted && text.charAt(end - 1) == '�') {
                 end--;
             }
+            int base = end;
             for (String s : options.stopStrings()) {
-                for (int k = Math.min(s.length() - 1, end); k > 0; k--) {
-                    if (text.startsWith(s.substring(0, k), end - k)) {
-                        end = Math.min(end, end - k);
+                for (int k = Math.min(s.length() - 1, base); k > 0; k--) {
+                    if (text.startsWith(s.substring(0, k), base - k)) {
+                        end = Math.min(end, base - k);
                         break;
                     }
                 }
@@ -1009,7 +1019,13 @@ public final class Generator {
                             j.future.completeExceptionally(e);
                         }
                         active.clear();
-                        state = null;
+                        if (state != null) {
+                            try {
+                                state.close();
+                            } catch (RuntimeException ignored) {
+                            }
+                            state = null;
+                        }
                         if (e instanceof VirtualMachineError && !(e instanceof OutOfMemoryError)) {
                             throw e;
                         }
@@ -1017,6 +1033,13 @@ public final class Generator {
                 }
             } catch (InterruptedException e) {
                 // closed
+            } finally {
+                if (state != null) {
+                    try {
+                        state.close();
+                    } catch (RuntimeException ignored) {
+                    }
+                }
             }
             for (Job j : active) {
                 j.future.completeExceptionally(new java.util.concurrent.CancellationException("batcher closed"));
@@ -1047,17 +1070,42 @@ public final class Generator {
                 // each prompt from the longest cached prefix, then side by side
                 LanguageModel.State s = null;
                 List<Tensor> logits = new ArrayList<>(n);
-                for (Job j : jobs) {
-                    PrefixCache.Prefill p = cache.prefill(j.row.prompt);
-                    s = s == null ? p.state() : s.join(p.state());
-                    logits.add(p.logits());
+                try {
+                    for (Job j : jobs) {
+                        PrefixCache.Prefill p = cache.prefill(j.row.prompt);
+                        s = s == null ? p.state() : s.join(p.state());
+                        logits.add(p.logits());
+                    }
+                    Tensor combined = logits.size() == 1 ? logits.getFirst()
+                            : Tensor.concat(0, logits.toArray(Tensor[]::new));
+                    spread(combined, jobs);
+                    if (logits.size() > 1) {
+                        for (Tensor t : logits) {
+                            t.release();
+                        }
+                    }
+                    return s;
+                } catch (RuntimeException | Error e) {
+                    if (s != null) {
+                        try {
+                            s.close();
+                        } catch (RuntimeException ignored) {
+                        }
+                    }
+                    for (Tensor t : logits) {
+                        t.release();
+                    }
+                    throw e;
                 }
-                spread(Tensor.concat(0, logits.toArray(Tensor[]::new)), jobs);
-                return s;
             }
             LanguageModel.State s = model.newState(n);
-            spread(model.next(s, first, padded ? pad : null), jobs);
-            return s;
+            try {
+                spread(model.next(s, first, padded ? pad : null), jobs);
+                return s;
+            } catch (RuntimeException | Error e) {
+                s.close();
+                throw e;
+            }
         }
 
         /**
@@ -1072,18 +1120,28 @@ public final class Generator {
                 greedy &= j.row.matcher == null && s.temperature() == 0 && s.plain()
                         && j.row.options.logprobs() < 0;
             }
-            if (greedy) {
-                float[] best = logits.argmax(-1).toArray();
-                for (int i = 0; i < jobs.size(); i++) {
-                    jobs.get(i).logits = null;
-                    jobs.get(i).chosen = (int) best[i];
+            try {
+                if (greedy) {
+                    Tensor argmax = logits.argmax(-1);
+                    float[] best;
+                    try {
+                        best = argmax.toArray();
+                    } finally {
+                        argmax.release();
+                    }
+                    for (int i = 0; i < jobs.size(); i++) {
+                        jobs.get(i).logits = null;
+                        jobs.get(i).chosen = (int) best[i];
+                    }
+                    return;
                 }
-                return;
-            }
-            float[] all = logits.toArray();
-            int vocab = all.length / jobs.size();
-            for (int i = 0; i < jobs.size(); i++) {
-                jobs.get(i).logits = Arrays.copyOfRange(all, i * vocab, (i + 1) * vocab);
+                float[] all = logits.toArray();
+                int vocab = all.length / jobs.size();
+                for (int i = 0; i < jobs.size(); i++) {
+                    jobs.get(i).logits = Arrays.copyOfRange(all, i * vocab, (i + 1) * vocab);
+                }
+            } finally {
+                logits.release();
             }
         }
     }
@@ -1126,6 +1184,9 @@ public final class Generator {
         if (!sampling.plain()) {
             throw new IllegalArgumentException("speculative decoding does not support penalties or a logit bias");
         }
+        if (draft instanceof PromptLookup lookup && sampling.temperature() <= 10.0f) {
+            return speculativeLookup(prompt, lookup, lookahead, options, listener);
+        }
         Set<Integer> stops = stopTokens(options);
         Row row = new Row(0, prompt, options, listener);
         SplittableRandom random = new SplittableRandom(options.seed());
@@ -1134,15 +1195,119 @@ public final class Generator {
         int proposed = 0;
         int accepted = 0;
         int targetSteps = 0;
-        if (options.maxNewTokens() > 0) {
+        if (options.maxNewTokens() > 0 && sampling.temperature() == 0) {
+            // Greedy fast path: read back only argmax token IDs from GPU instead of full vocab float arrays
+            Tensor t0 = model.next(target, new int[][] {prompt}, null);
+            Tensor a0 = t0.argmax(-1);
+            int firstBest = (int) a0.toArray()[0];
+            a0.release();
+            t0.release();
+            Tensor d0 = draft.next(small, new int[][] {prompt}, null);
+            Tensor da0 = d0.argmax(-1);
+            int qBest = (int) da0.toArray()[0];
+            da0.release();
+            d0.release();
+            targetSteps++;
+            int pending = -1;
+            boolean done = false;
+            int[] guess = new int[lookahead];
+            // recurrent draft models (e.g. Qwen35 delta-net) cannot truncate across 1-token steps;
+            // keep a fast on-device fork before drafting when needed
+            boolean forkDraft = draft instanceof Qwen35 && lookahead > 1;
+            while (!done) {
+                int base = target.length();
+                LanguageModel.State draftSaved = forkDraft ? small.fork() : null;
+                for (int i = 0; i < lookahead; i++) {
+                    guess[i] = qBest;
+                    if (i + 1 < lookahead) {
+                        Tensor dt = draft.next(small, new int[][] {{guess[i]}}, null);
+                        Tensor da = dt.argmax(-1);
+                        qBest = (int) da.toArray()[0];
+                        da.release();
+                        dt.release();
+                    }
+                }
+                int skip = pending < 0 ? 0 : 1;
+                int[] read = new int[skip + lookahead];
+                if (skip == 1) {
+                    read[0] = pending;
+                }
+                System.arraycopy(guess, 0, read, skip, lookahead);
+                Tensor allT = model.nextAll(target, new int[][] {read});
+                Tensor bestT = allT.argmax(-1);
+                float[] best = bestT.toArray();
+                bestT.release();
+                allT.release();
+                targetSteps++;
+                int keep = 0;
+                int extra = -1;
+                for (int i = 0; i < lookahead; i++) {
+                    int at = skip + i - 1;
+                    int expected = at < 0 ? firstBest : (int) best[at];
+                    if (guess[i] == expected) {
+                        keep++;
+                    } else {
+                        extra = expected;
+                        break;
+                    }
+                }
+                proposed += lookahead;
+                accepted += keep;
+                if (extra < 0) {
+                    extra = (int) best[skip + lookahead - 1];
+                }
+                for (int i = 0; i < keep && !done; i++) {
+                    done = row.add(guess[i], stops);
+                }
+                if (!done) {
+                    done = row.add(extra, stops);
+                }
+                if (done) {
+                    if (draftSaved != null) {
+                        draftSaved.close();
+                    }
+                    break;
+                }
+                target = target.truncate(base + skip + keep);
+                pending = extra;
+                int draftBase = base + skip;
+                int drafted = Math.min(keep, lookahead - 1);
+                int[] missing;
+                if (draftSaved != null && keep < lookahead - 1) {
+                    small.close();
+                    small = draftSaved;
+                    missing = new int[keep + 1];
+                    System.arraycopy(guess, 0, missing, 0, keep);
+                    missing[keep] = extra;
+                } else {
+                    if (draftSaved != null) {
+                        draftSaved.close();
+                    } else {
+                        small = small.truncate(draftBase + drafted);
+                    }
+                    missing = new int[keep - drafted + 1];
+                    for (int i = drafted; i < keep; i++) {
+                        missing[i - drafted] = guess[i];
+                    }
+                    missing[missing.length - 1] = extra;
+                }
+                Tensor dt = draft.next(small, new int[][] {missing}, null);
+                Tensor da = dt.argmax(-1);
+                qBest = (int) da.toArray()[0];
+                da.release();
+                dt.release();
+            }
+        } else if (options.maxNewTokens() > 0) {
             float[] p = model.next(target, new int[][] {prompt}, null).toArray();
             float[] q = draft.next(small, new int[][] {prompt}, null).toArray();
             targetSteps++;
             int vocab = model.vocabSize();
             int pending = -1;   // the model's last token, which the model has not read yet
             boolean done = false;
+            boolean forkDraft = draft instanceof Qwen35 && lookahead > 1;
             while (!done) {
                 int base = target.length();
+                LanguageModel.State draftSaved = forkDraft ? small.fork() : null;
                 // the draft's guesses, and the distributions it drew them from
                 int[] guess = new int[lookahead];
                 double[][] qs = new double[lookahead][];
@@ -1197,6 +1362,9 @@ public final class Generator {
                     done = row.add(extra, stops);
                 }
                 if (done) {
+                    if (draftSaved != null) {
+                        draftSaved.close();
+                    }
                     break;
                 }
                 // the model keeps its pending token and the accepted guesses; the new token
@@ -1206,13 +1374,227 @@ public final class Generator {
                 // the draft keeps the accepted guesses, then reads the new token
                 int draftBase = base + skip;
                 int drafted = Math.min(keep, lookahead - 1);   // the draft never read its last guess
+                int[] missing;
+                if (draftSaved != null && keep < lookahead - 1) {
+                    small.close();
+                    small = draftSaved;
+                    missing = new int[keep + 1];
+                    System.arraycopy(guess, 0, missing, 0, keep);
+                    missing[keep] = extra;
+                } else {
+                    if (draftSaved != null) {
+                        draftSaved.close();
+                    } else {
+                        small = small.truncate(draftBase + drafted);
+                    }
+                    missing = new int[keep - drafted + 1];
+                    for (int i = drafted; i < keep; i++) {
+                        missing[i - drafted] = guess[i];
+                    }
+                    missing[missing.length - 1] = extra;
+                }
+                q = draft.next(small, new int[][] {missing}, null).toArray();
+            }
+        }
+        target.close();
+        small.close();
+        return new Speculation(row.finish(), proposed, accepted, targetSteps);
+    }
+
+    /**
+     * Zero-logit-allocation fast path of {@link #speculative(int[], LanguageModel, int, Options,
+     * Listener)} for {@link PromptLookup}: queries the O(1) n-gram index directly without
+     * allocating per-step vocabulary logit tensors, and uses on-device argmax when greedy.
+     */
+    private Speculation speculativeLookup(int[] prompt, PromptLookup lookup, int lookahead, Options options,
+            Listener listener) {
+        Sampling sampling = options.sampling();
+        Set<Integer> stops = stopTokens(options);
+        Row row = new Row(0, prompt, options, listener);
+        SplittableRandom random = new SplittableRandom(options.seed());
+        LanguageModel.State target = model.newState(1);
+        LanguageModel.State small = lookup.newState(1);
+        int proposed = 0;
+        int accepted = 0;
+        int targetSteps = 0;
+        if (options.maxNewTokens() > 0 && sampling.temperature() == 0) {
+            Tensor t0 = model.next(target, new int[][] {prompt}, null);
+            Tensor a0 = t0.argmax(-1);
+            int firstBest = (int) a0.toArray()[0];
+            a0.release();
+            t0.release();
+            int g = lookup.draftNext(small, prompt);
+            targetSteps++;
+            int pending = -1;
+            boolean done = false;
+            int[] guess = new int[lookahead];
+            while (!done) {
+                int base = target.length();
+                // only draft while an n-gram matches: guessing 0 on misses wastes MoE experts & NVMe I/O
+                int drafted = 0;
+                while (drafted < lookahead && g >= 0) {
+                    guess[drafted++] = g;
+                    if (drafted < lookahead) {
+                        g = lookup.draftNext(small, guess[drafted - 1]);
+                    }
+                }
+                if (drafted == 0) {
+                    int extra;
+                    if (pending < 0) {
+                        extra = firstBest;
+                    } else {
+                        Tensor nt = model.next(target, new int[][] {{pending}}, null);
+                        Tensor na = nt.argmax(-1);
+                        extra = (int) na.toArray()[0];
+                        na.release();
+                        nt.release();
+                        targetSteps++;
+                    }
+                    done = row.add(extra, stops);
+                    if (done) {
+                        break;
+                    }
+                    pending = extra;
+                    g = lookup.draftNext(small, extra);
+                    continue;
+                }
+                int skip = pending < 0 ? 0 : 1;
+                int[] read = new int[skip + drafted];
+                if (skip == 1) {
+                    read[0] = pending;
+                }
+                System.arraycopy(guess, 0, read, skip, drafted);
+                Tensor allT = model.nextAll(target, new int[][] {read});
+                Tensor bestT = allT.argmax(-1);
+                float[] best = bestT.toArray();
+                bestT.release();
+                allT.release();
+                targetSteps++;
+                int keep = 0;
+                int extra = -1;
+                for (int i = 0; i < drafted; i++) {
+                    int at = skip + i - 1;
+                    int expected = at < 0 ? firstBest : (int) best[at];
+                    if (guess[i] == expected) {
+                        keep++;
+                    } else {
+                        extra = expected;
+                        break;
+                    }
+                }
+                proposed += drafted;
+                accepted += keep;
+                if (extra < 0) {
+                    extra = (int) best[skip + drafted - 1];
+                }
+                for (int i = 0; i < keep && !done; i++) {
+                    done = row.add(guess[i], stops);
+                }
+                if (!done) {
+                    done = row.add(extra, stops);
+                }
+                if (done) {
+                    break;
+                }
+                target = target.truncate(base + skip + keep);
+                pending = extra;
+                int draftBase = base + skip;
+                int pushed = Math.min(keep, drafted - 1);
+                small = small.truncate(draftBase + pushed);
+                int[] missing = new int[keep - pushed + 1];
+                for (int i = pushed; i < keep; i++) {
+                    missing[i - pushed] = guess[i];
+                }
+                missing[missing.length - 1] = extra;
+                g = lookup.draftNext(small, missing);
+            }
+        } else if (options.maxNewTokens() > 0) {
+            float[] p = model.next(target, new int[][] {prompt}, null).toArray();
+            int g = lookup.draftNext(small, prompt);
+            targetSteps++;
+            int vocab = model.vocabSize();
+            double[] uniformQ = null;
+            int pending = -1;
+            boolean done = false;
+            int[] guess = new int[lookahead];
+            boolean[] matched = new boolean[lookahead];
+            while (!done) {
+                int base = target.length();
+                for (int i = 0; i < lookahead; i++) {
+                    if (g >= 0) {
+                        guess[i] = g;
+                        matched[i] = true;
+                    } else {
+                        if (uniformQ == null) {
+                            uniformQ = sampling.probabilities(new float[vocab]);
+                        }
+                        guess[i] = draw(uniformQ, random);
+                        matched[i] = false;
+                    }
+                    if (i + 1 < lookahead) {
+                        g = lookup.draftNext(small, guess[i]);
+                    }
+                }
+                int skip = pending < 0 ? 0 : 1;
+                int[] read = new int[skip + lookahead];
+                if (skip == 1) {
+                    read[0] = pending;
+                }
+                System.arraycopy(guess, 0, read, skip, lookahead);
+                float[] all = model.nextAll(target, new int[][] {read}).toArray();
+                targetSteps++;
+                int keep = 0;
+                int extra = -1;
+                for (int i = 0; i < lookahead; i++) {
+                    int at = skip + i - 1;
+                    float[] logits = at < 0 ? p : Arrays.copyOfRange(all, at * vocab, (at + 1) * vocab);
+                    double[] ps = sampling.probabilities(logits);
+                    int x = guess[i];
+                    double qx = matched[i] ? 1.0 : uniformQ[x];
+                    if (random.nextDouble() * qx < ps[x]) {
+                        keep++;
+                        continue;
+                    }
+                    if (matched[i]) {
+                        // point-mass draft q(x) = 1: residual max(0, ps - q) simply zeroes ps[x]
+                        ps[x] = 0;
+                        extra = draw(ps, random);
+                    } else {
+                        double[] rest = new double[vocab];
+                        for (int t = 0; t < vocab; t++) {
+                            rest[t] = Math.max(0, ps[t] - uniformQ[t]);
+                        }
+                        extra = draw(rest, random);
+                    }
+                    break;
+                }
+                proposed += lookahead;
+                accepted += keep;
+                if (extra < 0) {
+                    int at = skip + lookahead - 1;
+                    extra = draw(sampling.probabilities(Arrays.copyOfRange(all, at * vocab, (at + 1) * vocab)),
+                            random);
+                }
+                for (int i = 0; i < keep && !done; i++) {
+                    done = row.add(guess[i], stops);
+                }
+                if (!done) {
+                    done = row.add(extra, stops);
+                }
+                if (done) {
+                    break;
+                }
+                target = target.truncate(base + skip + keep);
+                pending = extra;
+                int draftBase = base + skip;
+                int drafted = Math.min(keep, lookahead - 1);
                 small = small.truncate(draftBase + drafted);
                 int[] missing = new int[keep - drafted + 1];
                 for (int i = drafted; i < keep; i++) {
                     missing[i - drafted] = guess[i];
                 }
                 missing[missing.length - 1] = extra;
-                q = draft.next(small, new int[][] {missing}, null).toArray();
+                g = lookup.draftNext(small, missing);
             }
         }
         target.close();

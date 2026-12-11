@@ -232,6 +232,107 @@ class GeneratorTest {
     }
 
     @Test
+    void samplingFastPathsMatchBruteForceOnLargerVocab() {
+        SplittableRandom rng = new SplittableRandom(77);
+        int vocab = 2048;
+        float[] logits = new float[vocab];
+        for (int i = 0; i < vocab; i++) {
+            logits[i] = (float) rng.nextGaussian() * 2.5f;
+        }
+        // compare topK, topP, minP, and combined configurations against full-sort reference
+        Sampling[] cases = {
+            Sampling.temperature(0.8f),
+            Sampling.temperature(0.8f).withMinP(0.05f),
+            Sampling.temperature(0.8f).withTopK(40),
+            Sampling.temperature(0.8f).withTopK(40).withTopP(0.9f).withMinP(0.05f),
+            Sampling.temperature(0.8f).withTopP(0.9f),
+            Sampling.temperature(0.8f).withTopP(0.95f).withMinP(0.02f),
+        };
+        for (Sampling s : cases) {
+            double[] got = s.probabilities(logits);
+            double[] want = referenceProbabilities(logits, s);
+            assertArrayEquals(want, got, 1e-12, s.toString());
+        }
+        // sparse penalties on a large vocab match exact per-token formulas
+        float[] pLogits = logits.clone();
+        int[] seen = {5, 12, 5, 100, 12, 5};
+        Sampling pen = Sampling.GREEDY.withRepetitionPenalty(1.5f).withPenalties(0.4f, 0.2f);
+        pen.penalize(pLogits, seen, 4);
+        float expected5 = (logits[5] > 0 ? logits[5] / 1.5f : logits[5] * 1.5f) - (0.4f + 0.2f * 2);
+        float expected12 = (logits[12] > 0 ? logits[12] / 1.5f : logits[12] * 1.5f) - (0.4f + 0.2f * 1);
+        float expected100 = (logits[100] > 0 ? logits[100] / 1.5f : logits[100] * 1.5f) - (0.4f + 0.2f * 1);
+        assertEquals(expected5, pLogits[5], 1e-6f);
+        assertEquals(expected12, pLogits[12], 1e-6f);
+        assertEquals(expected100, pLogits[100], 1e-6f);
+        assertEquals(logits[7], pLogits[7], 0);
+    }
+
+    private static double[] referenceProbabilities(float[] logits, Sampling s) {
+        int n = logits.length;
+        double[] p = new double[n];
+        double max = Double.NEGATIVE_INFINITY;
+        for (float l : logits) {
+            max = Math.max(max, l);
+        }
+        double sum = 0;
+        for (int i = 0; i < n; i++) {
+            p[i] = Math.exp((logits[i] - max) / s.temperature());
+            sum += p[i];
+        }
+        for (int i = 0; i < n; i++) {
+            p[i] /= sum;
+        }
+        Integer[] order = new Integer[n];
+        for (int i = 0; i < n; i++) {
+            order[i] = i;
+        }
+        java.util.Arrays.sort(order, (a, b) -> Double.compare(p[b], p[a]));
+        int keep = s.topK() > 0 ? Math.min(s.topK(), n) : n;
+        if (s.topP() < 1) {
+            double top = 0;
+            for (int i = 0; i < keep; i++) {
+                top += p[order[i]];
+            }
+            double cum = 0;
+            for (int i = 0; i < keep; i++) {
+                cum += p[order[i]];
+                if (cum >= s.topP() * top) {
+                    keep = i + 1;
+                    break;
+                }
+            }
+        }
+        double floor = s.minP() * p[order[0]];
+        double kept = 0;
+        for (int i = 0; i < n; i++) {
+            int t = order[i];
+            if (i >= keep || (i > 0 && p[t] < floor)) {
+                p[t] = 0;
+            } else {
+                kept += p[t];
+            }
+        }
+        for (int i = 0; i < n; i++) {
+            p[i] /= kept;
+        }
+        return p;
+    }
+
+    @Test
+    void multipleStopStringsStreamExactPrefix() {
+        Generator gen = new Generator(letters(3), new CharacterTokenizer(LETTERS));
+        String free = gen.generate("abc", Generator.Options.greedy(20), null);
+        String stopA = free.substring(5, 8);
+        String stopB = free.substring(4, 7);
+        StringBuilder streamed = new StringBuilder();
+        String text = gen.generate("abc", Generator.Options.greedy(20).withStopStrings(stopA, stopB),
+                (row, t) -> streamed.append(t));
+        int cut = Math.min(free.indexOf(stopA), free.indexOf(stopB));
+        assertEquals(free.substring(0, cut), text);
+        assertEquals(text, streamed.toString());
+    }
+
+    @Test
     void samplesFollowTheProbabilities() {
         float[] logits = {1, 0, -1};
         Sampling s = Sampling.temperature(1);

@@ -544,6 +544,83 @@ public interface Backend {
         // not released here: a backend that defers work may not have read it yet
     }
 
+    /** @return whether this backend implements {@link #matmulPackedIndexed} natively without host sync */
+    default boolean hasMatmulPackedIndexed() {
+        return false;
+    }
+
+    /**
+     * Indexed packed matrix product for stacked MoE experts: for each slot {@code s} in
+     * {@code [0, slots)}, multiplies row {@code s / (slots / aRows)} of {@code a} ({@code [aRows, k]})
+     * by expert {@code e = (int) indices[s]} of {@code stacked} ({@code [experts * k, n]}) into row
+     * {@code s} of {@code out} ({@code [slots, n]}).
+     *
+     * @param a input activations {@code [aRows, k]}
+     * @param stacked stacked packed weights {@code [experts * k, n]}
+     * @param indices expert index per slot {@code [slots]} as float values
+     * @param slots total output rows ({@code aRows * perToken})
+     * @param aRows input rows
+     * @param k inner width per expert
+     * @param n output width per expert
+     * @param out output storage {@code [slots, n]}
+     */
+    default void matmulPackedIndexed(Storage a, PackedStorage stacked, Storage indices, int slots, int aRows,
+            int k, int n, Storage out) {
+        throw new UnsupportedOperationException(name() + " does not implement matmulPackedIndexed");
+    }
+
+    /** @return whether this backend implements {@link #matmulPackedGated} natively */
+    default boolean hasMatmulPackedGated() {
+        return false;
+    }
+
+    /**
+     * Fused gated feed-forward projection on packed weights: computes
+     * {@code gate = a * gateW + gateBias}, {@code up = a * upW + upBias}, and writes either
+     * standard SiLU-gated {@code silu(gate) * up} ({@code swigluLimit <= 0}) or clipped
+     * {@code (clamp(up, -L, L) + 1) * (min(gate, L) * sigmoid(1.702 * min(gate, L)))}
+     * ({@code swigluLimit > 0}) into {@code out} in one parallel pass.
+     *
+     * @param a input {@code [m, k]}
+     * @param gateW packed gate weight {@code [k, n]}
+     * @param gateBias optional bias {@code [n]}, or {@code null}
+     * @param upW packed up weight {@code [k, n]}
+     * @param upBias optional bias {@code [n]}, or {@code null}
+     * @param m input rows
+     * @param k inner width
+     * @param n output width
+     * @param swigluLimit positive clip limit for clipped SwiGLU, or {@code <= 0} for standard SiLU
+     * @param out output storage {@code [m, n]}
+     */
+    default void matmulPackedGated(Storage a, PackedStorage gateW, Storage gateBias, PackedStorage upW,
+            Storage upBias, int m, int k, int n, float swigluLimit, Storage out) {
+        throw new UnsupportedOperationException(name() + " does not implement matmulPackedGated");
+    }
+
+    /** @return whether this backend implements {@link #matmulPackedEach} */
+    default boolean hasMatmulPackedEach() {
+        return false;
+    }
+
+    /**
+     * Several packed products as one piece of work: {@code out[i] = a[i] * w[i]}, or with
+     * {@code up} the gated {@code silu(a[i] * w[i]) * (a[i] * up[i])}, for small products
+     * that are cheaper to share out together than one at a time. Product {@code i} is
+     * {@code [m[i], k] x [k, n]}; every product has the same {@code k} and {@code n}.
+     *
+     * @param a the inputs
+     * @param w the weights (the gate weights when {@code up} is given)
+     * @param up the up weights, or {@code null} for plain products
+     * @param m each product's rows
+     * @param k inner width
+     * @param n output width
+     * @param out the outputs {@code [m[i], n]}
+     */
+    default void matmulPackedEach(Storage[] a, PackedStorage[] w, PackedStorage[] up, int[] m, int k, int n,
+            Storage[] out) {
+        throw new UnsupportedOperationException(name() + " does not implement matmulPackedEach");
+    }
+
     // ---------------------------------------------------------------- rows quantized to 8 bits
 
     /**
@@ -557,6 +634,20 @@ public interface Backend {
      */
     default RowQuantizedStorage allocateQuantizedRows(long rows, int cols, DType dtype) {
         return new QuantizedRows(rows, cols, dtype);
+    }
+
+    /**
+     * Allocates rows kept as 8-bit or 4-bit levels with a scale per row (see {@link QuantizedRows}),
+     * all zero.
+     *
+     * @param rows the rows
+     * @param cols the values per row
+     * @param bits the bit width, 8 or 4
+     * @param dtype the type the values are read as
+     * @return the storage
+     */
+    default RowQuantizedStorage allocateQuantizedRows(long rows, int cols, int bits, DType dtype) {
+        return bits == 8 ? allocateQuantizedRows(rows, cols, dtype) : new QuantizedRows(rows, cols, bits, dtype);
     }
 
     /**

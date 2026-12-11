@@ -1,0 +1,62 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+#include "packed.glsl"
+// Per-64-key-block elementwise (min, max) bounds for exact upper-bound sparse attention pruning
+// in attention_tile.comp: one work group per (bh, block), computing [minK[0..dk-1], maxK[0..dk-1]]
+// in dequantized float32 over keys [blk * 64, min(rowsPerHead, (blk + 1) * 64)).
+#define KEYS 64
+layout(local_size_x = GROUP) in;
+layout(push_constant) uniform P {
+    InWords k; InFloats ks; Floats bounds;
+    uint rowsPerHead; uint dk; uint startBlock; uint blocksToBuild; uint totalBlocksPerHead; uint groups;
+} p;
+shared float sc[KEYS];
+void main() {
+    uint id = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+    if (id >= p.groups) return;
+    uint tid = gl_LocalInvocationID.x;
+    uint blkLocal = id % p.blocksToBuild;
+    uint bh = id / p.blocksToBuild;
+    uint blk = p.startBlock + blkLocal;
+    uint row0 = blk * uint(KEYS);
+    uint rowEnd = min(row0 + uint(KEYS), p.rowsPerHead);
+    uint rowBase = bh * p.rowsPerHead;
+    if (tid < uint(KEYS)) {
+        uint j = row0 + tid;
+        sc[tid] = j < rowEnd ? p.ks.v[rowBase + j] : 0.0;
+    }
+    barrier();
+    if (tid < p.dk) {
+        float lo = uintBitsToFloat(0x7f800000u);    // +inf
+        float hi = uintBitsToFloat(0xff800000u);    // -inf
+#ifdef Q4
+        uint words = p.dk >> 3;
+        uint wIdx = tid >> 3;
+        int shift = int((tid & 7u) << 2);
+        for (uint j = row0; j < rowEnd; j++) {
+            int lvl = bitfieldExtract(int(p.k.v[(rowBase + j) * words + wIdx]), shift, 4);
+            float v = float(lvl) * sc[j - row0];
+            lo = min(lo, v);
+            hi = max(hi, v);
+        }
+#else
+        uint words = p.dk >> 2;
+        uint wIdx = tid >> 2;
+        int shift = int((tid & 3u) << 3);
+        for (uint j = row0; j < rowEnd; j++) {
+            int lvl = bitfieldExtract(int(p.k.v[(rowBase + j) * words + wIdx]), shift, 8);
+            float v = float(lvl) * sc[j - row0];
+            lo = min(lo, v);
+            hi = max(hi, v);
+        }
+#endif
+        if (row0 >= rowEnd) {
+            lo = 0.0;
+            hi = 0.0;
+        }
+        uint outBase = (bh * p.totalBlocksPerHead + blk) * 2u * p.dk;
+        p.bounds.v[outBase + tid] = lo;
+        p.bounds.v[outBase + p.dk + tid] = hi;
+    }
+}

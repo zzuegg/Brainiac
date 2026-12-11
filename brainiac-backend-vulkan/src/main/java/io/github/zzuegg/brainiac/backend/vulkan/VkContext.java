@@ -9,6 +9,7 @@ import org.lwjgl.vulkan.KHRShaderIntegerDotProduct;
 import org.lwjgl.vulkan.VkPhysicalDeviceShaderIntegerDotProductFeaturesKHR;
 import org.lwjgl.vulkan.VkPhysicalDeviceShaderIntegerDotProductPropertiesKHR;
 import org.lwjgl.vulkan.VkPhysicalDeviceProperties2;
+import org.lwjgl.vulkan.VkPhysicalDeviceVulkan11Properties;
 import org.lwjgl.vulkan.VkQueryPoolCreateInfo;
 import org.lwjgl.vulkan.VkPhysicalDeviceSubgroupSizeControlFeaturesEXT;
 import org.lwjgl.vulkan.VkPhysicalDeviceSubgroupSizeControlPropertiesEXT;
@@ -97,9 +98,11 @@ final class VkContext {
 
     /** The size of the push constant block every pipeline declares. */
     static final int PUSH_BYTES = 128;
-    /** Slots up to this size are carved from shared chunks; larger ones get their own block. */
+    /** Slots up to this size are carved from shared chunks; larger ones are ranges of {@link Arenas}. */
     private static final long SMALL_SLOT = 4L << 20;
     private static final long CHUNK = 64L << 20;
+    /** The least a new block of {@link #arenas} holds, where the budget leaves that much. */
+    private static final long ARENA = 256L << 20;
     private static final long STAGING_CHUNK = 16L << 20;
     private static final int MAX_IN_FLIGHT = 3;
     /** Commands per submitted batch at most: 128 halved decode's submits for 2-6% (RX 9070 XT, 7B). */
@@ -147,6 +150,10 @@ final class VkContext {
      */
     final boolean capped;
     final int maxGroups;
+    /** Maximum workgroup shared memory in bytes reported by the device. */
+    final int maxSharedMemory;
+    /** Whether compute shaders support subgroup shuffle operations. */
+    final boolean subgroupShuffle;
     /** Whether shaders can use doubles (float64 tensors). */
     final boolean fp64;
     /** Whether storage buffers can hold 16-bit values (float16 tensors). */
@@ -172,6 +179,7 @@ final class VkContext {
      * product took more than that.
      */
     final boolean integerDot;
+    private long debugMessenger;
     private final int family;
     private final long commandPool;
     private final long pipelineLayout;
@@ -212,7 +220,12 @@ final class VkContext {
     private final Map<String, Long> pipelines = new HashMap<>();
     private final java.util.TreeMap<Long, ArrayDeque<Slot>> free = new java.util.TreeMap<>();
     private final ConcurrentLinkedQueue<Slot> released = new ConcurrentLinkedQueue<>();
-    private final List<Block> dedicated = new ArrayList<>();
+    /** The device-local blocks the slots above {@link #SMALL_SLOT} are cut from. */
+    private final Arenas<Block> arenas = new Arenas<>();
+    /** Ranges of released slots that commands since the last barrier still use. */
+    private final Arenas.Used recycled = new Arenas.Used();
+    /** As {@link #arenas}, for blocks that spilled to slower memory. */
+    private final Arenas<Block> spillArenas = new Arenas<>();
     /** Every block allocated and not yet destroyed, for {@link #shutdown}. */
     private final java.util.Set<Block> live = java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
     /** Every batch made, for {@link #shutdown}. */
@@ -347,10 +360,15 @@ final class VkContext {
         vkDestroyPipelineLayout(device, pipelineLayout, null);
         vkDestroyCommandPool(device, commandPool, null);   // frees its command buffers
         vkDestroyDevice(device, null);
+        MemoryUtil.memFree(inline);
     }
 
     /** At exit, last part: after every context's {@link #destroyDevice}. */
     void destroyInstance() {
+        if (debugMessenger != 0) {
+            EXTDebugUtils.vkDestroyDebugUtilsMessengerEXT(instance, debugMessenger, null);
+            debugMessenger = 0;
+        }
         vkDestroyInstance(instance, null);
     }
 
@@ -383,15 +401,22 @@ final class VkContext {
                 LongBuffer lp = st.mallocLong(1);
                 check(EXTDebugUtils.vkCreateDebugUtilsMessengerEXT(instance, mci, null, lp),
                         "vkCreateDebugUtilsMessengerEXT");
+                debugMessenger = lp.get(0);
             }
         }
         try {
             Candidate chosen = choose();
             physical = chosen.device;
             try (MemoryStack ts = stackPush()) {
-                VkPhysicalDeviceProperties tp = VkPhysicalDeviceProperties.calloc(ts);
-                vkGetPhysicalDeviceProperties(physical, tp);
+                VkPhysicalDeviceVulkan11Properties p11 = VkPhysicalDeviceVulkan11Properties.calloc(ts).sType$Default();
+                VkPhysicalDeviceProperties2 p2 = VkPhysicalDeviceProperties2.calloc(ts).sType$Default()
+                        .pNext(p11.address());
+                vkGetPhysicalDeviceProperties2(physical, p2);
+                VkPhysicalDeviceProperties tp = p2.properties();
                 timestampPeriod = tp.limits().timestampPeriod();
+                maxSharedMemory = tp.limits().maxComputeSharedMemorySize();
+                subgroupShuffle = (p11.subgroupSupportedStages() & VK_SHADER_STAGE_COMPUTE_BIT) != 0
+                        && (p11.subgroupSupportedOperations() & VK_SUBGROUP_FEATURE_SHUFFLE_BIT) != 0;
                 deviceKey = (tp.deviceNameString() + "-" + Integer.toHexString(tp.vendorID()) + "-"
                         + Integer.toHexString(tp.deviceID()) + "-driver-" + Integer.toUnsignedString(tp.driverVersion()))
                         .replaceAll("[^A-Za-z0-9._-]+", "_");
@@ -420,7 +445,8 @@ final class VkContext {
                 VkPhysicalDeviceShaderIntegerDotProductFeaturesKHR dot = VkPhysicalDeviceShaderIntegerDotProductFeaturesKHR
                         .calloc(st).sType$Default().shaderIntegerDotProduct(true).pNext(coopMatrix ? coop.address() : 0);
                 VkPhysicalDeviceVulkan12Features f12 = VkPhysicalDeviceVulkan12Features.calloc(st).sType$Default()
-                        .bufferDeviceAddress(true).vulkanMemoryModel(coopMatrix).shaderFloat16(coopMatrix).shaderInt8(coopInt8)
+                        .bufferDeviceAddress(true).vulkanMemoryModel(coopMatrix)
+                        .vulkanMemoryModelDeviceScope(coopMatrix).shaderFloat16(coopMatrix).shaderInt8(coopInt8)
                         .pNext(integerDot ? dot.address() : coopMatrix ? coop.address() : 0);
                 VkPhysicalDeviceVulkan11Features f11 = VkPhysicalDeviceVulkan11Features.calloc(st).sType$Default()
                         .pNext(f12.address()).storageBuffer16BitAccess(storage16);
@@ -579,8 +605,8 @@ final class VkContext {
                 fp64 = f2.features().shaderFloat64();
                 int16 = f2.features().shaderInt16();
                 storage16 = f11.storageBuffer16BitAccess();
-                coopMatrix = storage16 && f12.vulkanMemoryModel() && f12.shaderFloat16()
-                        && cooperativeMatrix(pd);
+                coopMatrix = storage16 && f12.vulkanMemoryModel() && f12.vulkanMemoryModelDeviceScope()
+                        && f12.shaderFloat16() && cooperativeMatrix(pd);
                 if (!f12.bufferDeviceAddress()) {
                     problem = "no buffer device address";
                 } else if (!f2.features().shaderInt64()) {
@@ -851,50 +877,27 @@ final class VkContext {
     Slot allocate(long bytes) {
         long size = bucket(bytes);
         drainReleased();
-        ArrayDeque<Slot> list = free.get(size);
-        Slot s = list == null ? null : list.poll();
-        if (s == null && size > SMALL_SLOT && POOL_LARGER) {
-            // a pooled slot a little larger: buffers sized by the tokens of a step (or a cache's
-            // contents) come in many sizes, and each new one otherwise took new device memory
-            // while freed ones of other sizes sat in the pool, until it spilled
-            s = larger(size, size + size / 4);
-        }
-        if (s == null) {
-            boolean over = allocated + (size > SMALL_SLOT ? size : CHUNK) > budget && allocated > 0;
-            if (over && size > SMALL_SLOT && POOL_LARGER) {
-                s = larger(size, 2 * size);
-            }
-            if (s == null && over && !deviceFull() && collectDue()) {
-                reclaim();
-                list = free.get(size);
-                s = list == null ? null : list.poll();
-            } else if (s == null && over && RECLAIM_WHEN_FULL && pooledDedicated() >= size) {
-                // give back the pooled blocks a new one would go past the budget or spill past.
-                // Without collecting garbage, as reclaim does: at the limit this runs for many
-                // allocations, and collecting each time made reading a conversation many times slower
-                finish();
-                fullReclaims++;
-                destroyPooled();
-                list = free.get(size);
-                s = list == null ? null : list.poll();
-            }
+        Slot s;
+        if (size > SMALL_SLOT) {
+            s = large(size);
+        } else {
+            ArrayDeque<Slot> list = free.get(size);
+            s = list == null ? null : list.poll();
             if (s == null) {
-                s = create(size);
+                if (allocated + CHUNK > budget && allocated > 0 && !deviceFull() && collectDue()) {
+                    reclaim();
+                    list = free.get(size);
+                    s = list == null ? null : list.poll();
+                }
+                if (s == null) {
+                    s = create(size);
+                }
             }
         }
         inUse += s.bytes;
         peakInUse = Math.max(peakInUse, inUse);
         return s;
     }
-
-    /** Whether a slot a little larger than asked may come from the pool, {@code -Dbrainiac.vulkan.poolLarger}. */
-    private static final boolean POOL_LARGER = !"false".equals(System.getProperty("brainiac.vulkan.poolLarger"));
-    /**
-     * Whether pooled blocks are given back once the device filled up, before new ones spill,
-     * {@code -Dbrainiac.vulkan.reclaimWhenFull}.
-     */
-    private static final boolean RECLAIM_WHEN_FULL =
-            !"false".equals(System.getProperty("brainiac.vulkan.reclaimWhenFull"));
 
     /**
      * The least time between garbage collections the pool asks for, {@code
@@ -908,47 +911,79 @@ final class VkContext {
         return System.nanoTime() - lastCollect >= COLLECT_EVERY;
     }
 
-    /** A pooled dedicated slot of {@code size} to {@code most} bytes, or null. */
-    private Slot larger(long size, long most) {
-        for (ArrayDeque<Slot> l : free.subMap(size, false, most, true).values()) {
-            Slot s = l.poll();
-            if (s != null) {
-                return s;
-            }
+    /** A slot above {@link #SMALL_SLOT}. */
+    private Slot large(long size) {
+        Slot s = taken(arenas, size);
+        if (s != null) {
+            return s;
         }
-        return null;
+        boolean over = allocated + size > budget && allocated > 0;
+        if (over && !deviceFull() && collectDue()) {
+            reclaim();
+            s = taken(arenas, size);
+        } else if (over && arenas.unused() > 0) {
+            // give back the unused blocks a new one would go past the budget or spill past,
+            // and only as many as it needs: the others stay for what comes next
+            finish();
+            fullReclaims++;
+            arenas.removeUnused(Math.max(size, ARENA)).forEach(this::destroy);
+        }
+        if (s == null && over) {
+            // a spilled model reuses its spilled blocks without draining the device each time
+            s = taken(spillArenas, size);
+        }
+        if (s != null) {
+            return s;
+        }
+        collectBeforeNew(size);
+        s = taken(arenas, size);
+        if (s != null) {
+            return s;
+        }
+        // a whole arena where it fits, else just what is asked, which may spill
+        boolean whole = allocated + ARENA <= budget && room() >= ARENA + HEADROOM;
+        long bytes = whole ? Math.max(ARENA, size) : size;
+        Block b = block(bytes, deviceLocalType, false);
+        Arenas<Block> into = b.spill ? spillArenas : arenas;
+        into.add(b, bytes);
+        return taken(into, size);
     }
 
-    /** Bytes of unused dedicated blocks in the pool: what {@link #reclaim} can give back. */
-    private long pooledDedicated() {
-        long bytes = 0;
-        for (Map.Entry<Long, ArrayDeque<Slot>> e : free.tailMap(SMALL_SLOT, false).entrySet()) {
-            bytes += e.getKey() * e.getValue().size();
+    private Slot taken(Arenas<Block> from, long size) {
+        Arenas.Range<Block> r = from.take(size);
+        if (r == null) {
+            return null;
         }
-        return bytes;
+        long address = r.block().address + r.offset();
+        if (recycled.overlaps(address, size)) {
+            barrier();
+        }
+        return new Slot(r.block(), r.offset(), size, address);
     }
 
-    private Slot create(long size) {
+    /**
+     * Asks for a garbage collection before the pool grows much: slots return to it only once the
+     * JVM collects their tensors, which can take long when little Java memory is allocated
+     * (inference queues many batches and releases nothing).
+     */
+    private void collectBeforeNew(long size) {
         createdSinceCollect += size;
-        if (createdSinceCollect > Math.min(128L << 20, budget / 16) && collectDue()) {
-            // Slots return to the pool only once the JVM collects their tensors, which can
-            // take long when little Java memory is allocated (inference queues many batches
-            // and releases nothing). Ask for it rather than filling the device with new blocks.
+        if (inUse > budget / 2 && createdSinceCollect > Math.min(256L << 20, budget / 16) && collectDue()) {
             createdSinceCollect = 0;
             collections++;
             lastCollect = System.nanoTime();
             System.gc();
             drainReleased();
-            ArrayDeque<Slot> list = free.get(size);
-            Slot s = list == null ? null : list.poll();
-            if (s != null) {
-                return s;
-            }
         }
-        if (size > SMALL_SLOT) {
-            Block b = block(size, deviceLocalType, false);
-            dedicated.add(b);
-            return new Slot(b, 0, size, b.address);
+    }
+
+    /** A new slot of at most {@link #SMALL_SLOT}, at the end of the current chunk. */
+    private Slot create(long size) {
+        collectBeforeNew(size);
+        ArrayDeque<Slot> list = free.get(size);
+        Slot pooled = list == null ? null : list.poll();
+        if (pooled != null) {
+            return pooled;
         }
         if (chunk == null || chunk.used + size > chunk.size) {
             chunk = block(CHUNK, deviceLocalType, false);
@@ -983,13 +1018,20 @@ final class VkContext {
 
     private void pool() {
         for (Slot s : fresh) {
-            free.computeIfAbsent(s.bytes, k -> new ArrayDeque<>()).add(s);
+            if (s.bytes > SMALL_SLOT) {
+                if (written.contains(s.address) || read.contains(s.address)) {
+                    recycled.add(s.address, s.bytes);
+                }
+                (s.block.spill ? spillArenas : arenas).give(s.block, s.offset, s.bytes);
+            } else {
+                free.computeIfAbsent(s.bytes, k -> new ArrayDeque<>()).add(s);
+            }
         }
         fresh.clear();
     }
 
     /**
-     * Frees unused dedicated blocks, and chunks all of whose slots are unused, after
+     * Frees unused arenas, and chunks all of whose slots are unused, after
      * collecting garbage, to stay within the budget. Freeing chunks matters when one model is
      * closed and another loaded: its small tensors' slots have sizes the next model may never
      * ask for again.
@@ -1013,20 +1055,12 @@ final class VkContext {
         if (between) {
             pool();
         }
-        destroyPooled();
-        reclaimChunks();
-    }
-
-    /** Destroys the dedicated blocks whose slots are pooled; the device must have finished. */
-    private void destroyPooled() {
-        for (var it = dedicated.iterator(); it.hasNext(); ) {
-            Block b = it.next();
-            ArrayDeque<Slot> list = free.get(b.size);
-            if (list != null && list.removeIf(s -> s.block == b)) {
-                destroy(b);
-                it.remove();
-            }
+        arenas.removeUnused(Long.MAX_VALUE).forEach(this::destroy);
+        if (between) {
+            // spilled blocks stay otherwise: a spilled model reuses them
+            spillArenas.removeUnused(Long.MAX_VALUE).forEach(this::destroy);
         }
+        reclaimChunks();
     }
 
     private void reclaimChunks() {
@@ -1127,7 +1161,22 @@ final class VkContext {
      */
     void trim() {
         reclaim(true);
+        destroyIdleHostPool(stagingPool);
+        destroyIdleHostPool(bulkPool);
+        destroyIdleHostPool(stagedPool);
+        destroyIdleHostPool(readbackPool);
+        if (readback != null) {
+            destroy(readback);
+            readback = null;
+        }
         fullAt = -1;
+    }
+
+    private void destroyIdleHostPool(ArrayDeque<Block> pool) {
+        Block b;
+        while ((b = pool.poll()) != null) {
+            destroy(b);
+        }
     }
 
     private boolean deviceFull() {
@@ -1386,7 +1435,7 @@ final class VkContext {
         }
     }
 
-    private void barrier() {
+    void barrier() {
         try (MemoryStack st = stackPush()) {
             VkMemoryBarrier.Buffer mb = VkMemoryBarrier.calloc(1, st).sType$Default()
                     .srcAccessMask(VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT)
@@ -1397,6 +1446,7 @@ final class VkContext {
         }
         written.clear();
         read.clear();
+        recycled.clear();
         barriers++;
     }
 
@@ -1418,11 +1468,14 @@ final class VkContext {
     }
 
     void dispatch(String shader, int x, int y, int z, Slot write, Slot... reads) {
-        dispatch(shader, x, y, z, new Slot[] {write}, reads);
+        dispatchCore(shader, x, y, z, write, null, reads);
     }
 
     /** A dispatch that writes several slots. */
     void dispatch(String shader, long groups, Slot[] writes, Slot... reads) {
+        if (groups == 0) {
+            return;
+        }
         long x = Math.min(groups, maxGroups);
         dispatch(shader, (int) x, (int) ((groups + x - 1) / x), 1, writes, reads);
     }
@@ -1431,6 +1484,13 @@ final class VkContext {
     final java.util.Map<String, Long> perShader = new java.util.HashMap<>();
 
     void dispatch(String shader, int x, int y, int z, Slot[] writes, Slot... reads) {
+        dispatchCore(shader, x, y, z, null, writes, reads);
+    }
+
+    private void dispatchCore(String shader, int x, int y, int z, Slot singleWrite, Slot[] writes, Slot[] reads) {
+        if (x == 0 || y == 0 || z == 0) {
+            return;
+        }
         perShader.merge(shader, 1L, Long::sum);
         long p = pipeline(shader);
         boolean timed = PROFILE && recording().timed.size() < SUBMIT_EVERY;
@@ -1439,16 +1499,42 @@ final class VkContext {
             // tracking, which a barrier clears: this dispatch's own accesses must stay recorded
             barrier();
         }
-        long[] w = addresses(writes);
         boolean hazard = false;
-        for (long a : w) {
-            hazard |= a != 0 && (written.contains(a) || read.contains(a));
+        if (singleWrite != null) {
+            long a = singleWrite.address;
+            hazard = a != 0 && (written.contains(a) || read.contains(a));
+        } else if (writes != null) {
+            for (int i = 0; i < writes.length && !hazard; i++) {
+                long a = writes[i].address;
+                hazard = a != 0 && (written.contains(a) || read.contains(a));
+            }
+        }
+        if (reads != null) {
+            for (int i = 0; i < reads.length && !hazard; i++) {
+                long a = reads[i].address;
+                hazard = a != 0 && written.contains(a);
+            }
         }
         if (hazard) {
             barrier();
         }
-        for (int i = 0; i < w.length; i++) {
-            access(w[i], i == 0 ? addresses(reads) : new long[0]);
+        if (singleWrite != null) {
+            if (singleWrite.address != 0) {
+                written.add(singleWrite.address);
+            }
+        } else if (writes != null) {
+            for (Slot s : writes) {
+                if (s.address != 0) {
+                    written.add(s.address);
+                }
+            }
+        }
+        if (reads != null) {
+            for (Slot s : reads) {
+                if (s.address != 0) {
+                    read.add(s.address);
+                }
+            }
         }
         Batch b = recording();
         if (timed) {
@@ -1464,14 +1550,6 @@ final class VkContext {
         }
         dispatches++;
         recorded(b);
-    }
-
-    private static long[] addresses(Slot[] slots) {
-        long[] a = new long[slots.length];
-        for (int i = 0; i < slots.length; i++) {
-            a[i] = slots[i].address;
-        }
-        return a;
     }
 
     /** Sets {@code bytes} bytes at {@code offset} of a slot to a 32-bit pattern. */
@@ -1530,7 +1608,7 @@ final class VkContext {
                 at = stage(b, bytes);
                 from = staging;
             }
-            writer.accept(MemoryUtil.memByteBuffer(from.mapped + at, (int) bytes).order(ByteOrder.nativeOrder()));
+            writer.accept(MemoryUtil.memByteBuffer(from.mapped + at, Math.toIntExact(bytes)).order(ByteOrder.nativeOrder()));
             try (MemoryStack st = stackPush()) {
                 vkCmdCopyBuffer(b.commands, from.buffer, s.block.buffer,
                         VkBufferCopy.calloc(1, st).srcOffset(at).dstOffset(s.offset).size(bytes));
@@ -1591,9 +1669,27 @@ final class VkContext {
         return block(bytes, bulkType, true);
     }
 
-    /** A staging block's mapped memory. */
-    static MemorySegment mapped(Block b) {
-        return MemorySegment.ofBuffer(MemoryUtil.memByteBuffer(b.mapped, Math.toIntExact(b.size)));
+    /** Returns an unused staging block to the pool or destroys it when its upload was cancelled. */
+    void recycleStagingBlock(Block from) {
+        if (from == null) {
+            return;
+        }
+        if (from.size == STAGED_CHUNK) {
+            stagedPool.add(from);
+        } else {
+            destroy(from);
+        }
+    }
+
+    /** Copies {@code src} into a mapped staging block at {@code offset}, supporting blocks larger than 2 GiB. */
+    static void copyToMapped(Block b, long offset, MemorySegment src) {
+        long len = src.byteSize();
+        long step = 1L << 30;
+        for (long done = 0; done < len; done += step) {
+            int n = (int) Math.min(step, len - done);
+            MemorySegment.ofBuffer(MemoryUtil.memByteBuffer(b.mapped + offset + done, n))
+                    .copyFrom(src.asSlice(done, n));
+        }
     }
 
     /**
@@ -1601,6 +1697,10 @@ final class VkContext {
      * at {@code at[i]}. The block is pooled or freed once the copies are done.
      */
     void uploadStaged(Block from, Slot[] to, long[] at, long[] bytes) {
+        if (to.length == 0) {
+            recycleStagingBlock(from);
+            return;
+        }
         long t = System.nanoTime();
         Batch b = null;
         for (int i = 0; i < to.length; i++) {
@@ -1671,7 +1771,39 @@ final class VkContext {
             }
         }
         finish();
-        return MemoryUtil.memByteBuffer(readback.mapped, (int) bytes).order(ByteOrder.nativeOrder());
+        return MemoryUtil.memByteBuffer(readback.mapped, Math.toIntExact(bytes)).order(ByteOrder.nativeOrder());
+    }
+
+    /** Copies a slot into {@code dst} in bounded chunks, supporting transfers larger than 2 GiB. */
+    void download(Slot s, MemorySegment dst) {
+        long bytes = dst.byteSize();
+        if (bytes == 0) {
+            finish();
+            return;
+        }
+        long chunk = Math.min(bytes, BULK_CHUNK);
+        if (readback == null || readback.size < chunk) {
+            if (readback != null) {
+                finish();
+                destroy(readback);
+            }
+            readback = block(Math.max(bucket(chunk), 1L << 20), readbackType, true);
+        }
+        for (long done = 0; done < bytes; done += chunk) {
+            int n = (int) Math.min(chunk, bytes - done);
+            access(0, s.address);
+            Batch b = recording();
+            try (MemoryStack st = stackPush()) {
+                vkCmdCopyBuffer(b.commands, s.block.buffer, readback.buffer,
+                        VkBufferCopy.calloc(1, st).srcOffset(s.offset + done).dstOffset(0).size(n));
+                VkMemoryBarrier.Buffer mb = VkMemoryBarrier.calloc(1, st).sType$Default()
+                        .srcAccessMask(VK_ACCESS_TRANSFER_WRITE_BIT).dstAccessMask(VK_ACCESS_HOST_READ_BIT);
+                vkCmdPipelineBarrier(b.commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, mb,
+                        null, null);
+            }
+            finish();
+            dst.asSlice(done, n).copyFrom(MemorySegment.ofBuffer(MemoryUtil.memByteBuffer(readback.mapped, n)));
+        }
     }
 
     /** A copy to the host that is done once the batch it was submitted with is. */
@@ -1834,6 +1966,7 @@ final class VkContext {
         }
         written.clear();
         read.clear();
+        recycled.clear();
     }
 
     /** The first frames outside the Vulkan backend and the tensor core: who asked to wait. */

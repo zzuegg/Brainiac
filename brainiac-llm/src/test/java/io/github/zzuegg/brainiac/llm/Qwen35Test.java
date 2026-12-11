@@ -78,7 +78,8 @@ class Qwen35Test {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"qwen35/model.gguf", "qwen35/hadamard.gguf"})
+    @ValueSource(strings = {"qwen35/model.gguf", "qwen35/hadamard.gguf", "qwen35moe/model.gguf",
+        "qwen35moe/hadamard.gguf"})
     void aWholePassOnTheDeviceMatchesTransformers(String file) throws IOException {
         float[] expected = expected(file);
         try (Qwen35 model = full(Qwen35.load(resource(file), DEVICE, true))) {
@@ -96,6 +97,49 @@ class Qwen35Test {
             // the fork left the original where it was
             float[] again = model.next(state, new int[][] {{TOKENS[6]}}, null).toArray();
             assertArrayEquals(Arrays.copyOfRange(expected, 6 * v, 7 * v), again, 2e-4f, "original");
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {0, 2})
+    void expertsOnCpuMatchesTransformers(int gpuExpertLayers) throws IOException {
+        for (String file : new String[] {"qwen35moe/model.gguf", "qwen35moe/hadamard.gguf"}) {
+            float[] expected = expected(file);
+            try (Qwen35 model = full(Qwen35.loadExpertsOnCpu(resource(file), DEVICE, gpuExpertLayers))) {
+                int v = model.vocabSize();
+                float[] all = model.nextAll(model.newState(1), new int[][] {TOKENS}).toArray();
+                assertArrayEquals(expected, all, 2e-4f, file + " gpuExpertLayers=" + gpuExpertLayers + " all");
+                LanguageModel.State state = model.newState(1);
+                float[] last = model.next(state, new int[][] {Arrays.copyOf(TOKENS, 6)}, null).toArray();
+                assertArrayEquals(Arrays.copyOfRange(expected, 5 * v, 6 * v), last, 2e-4f,
+                        file + " gpuExpertLayers=" + gpuExpertLayers + " prompt");
+                for (int t = 6; t < TOKENS.length; t++) {
+                    float[] next = model.next(state, new int[][] {{TOKENS[t]}}, null).toArray();
+                    assertArrayEquals(Arrays.copyOfRange(expected, t * v, (t + 1) * v), next, 2e-4f,
+                            file + " gpuExpertLayers=" + gpuExpertLayers + " token " + t);
+                }
+            }
+        }
+    }
+
+    @Test
+    void expertsOnCpuWithCacheMatchesTransformers() throws IOException {
+        for (String file : new String[] {"qwen35moe/model.gguf", "qwen35moe/hadamard.gguf"}) {
+            float[] expected = expected(file);
+            try (Qwen35 model = full(Qwen35.loadExpertsOnCpu(resource(file), DEVICE, 0))
+                    .cacheExperts(DEVICE, 1 << 20)) {
+                int v = model.vocabSize();
+                float[] all = model.nextAll(model.newState(1), new int[][] {TOKENS}).toArray();
+                assertArrayEquals(expected, all, 2e-4f, file + " cached all");
+                LanguageModel.State state = model.newState(1);
+                float[] last = model.next(state, new int[][] {Arrays.copyOf(TOKENS, 6)}, null).toArray();
+                assertArrayEquals(Arrays.copyOfRange(expected, 5 * v, 6 * v), last, 2e-4f, file + " cached prompt");
+                for (int t = 6; t < TOKENS.length; t++) {
+                    float[] next = model.next(state, new int[][] {{TOKENS[t]}}, null).toArray();
+                    assertArrayEquals(Arrays.copyOfRange(expected, t * v, (t + 1) * v), next, 2e-4f,
+                            file + " cached token " + t);
+                }
+            }
         }
     }
 
@@ -330,6 +374,24 @@ class Qwen35Test {
                 assertArrayEquals(Arrays.copyOfRange(all, t * v, (t + 1) * v), next, 1e-3f, "token " + t);
             }
             state.close();
+        }
+    }
+
+    @Test
+    void speculativeWithQwen35DraftMatchesPlain() {
+        try (Qwen35 target = full(Qwen35.load(resource("qwen35moe/model.gguf"), DEVICE, true));
+                Qwen35 draft = full(Qwen35.load(resource("qwen35/model.gguf"), DEVICE, true))) {
+            Generator gen = new Generator(target, null);
+            int[] prompt = Arrays.copyOf(TOKENS, 4);
+            Generator.Options greedy = Generator.Options.greedy(12).withStopTokens(java.util.Set.of());
+            int[] plain = gen.generate(new int[][] {prompt}, greedy, null).getFirst().tokens();
+            Generator.Speculation spec = gen.speculative(prompt, draft, 4, greedy, null);
+            assertArrayEquals(plain, spec.output().tokens());
+            // sampled path with a recurrent Qwen35 draft also completes cleanly
+            Generator.Options sampled = new Generator.Options(8, new Sampling(0.8f, 0, 1.0f, 0f, 1.0f),
+                    42L, java.util.Set.of(), java.util.List.of());
+            Generator.Speculation sampledSpec = gen.speculative(prompt, draft, 4, sampled, null);
+            assertEquals(8, sampledSpec.output().tokens().length);
         }
     }
 }

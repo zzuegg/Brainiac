@@ -41,12 +41,14 @@ public final class PrefixCache {
 
     private static final class Node {
         int[] edge;
+        Node parent;
         final Map<Integer, Node> children = new HashMap<>();
         LanguageModel.State state;
         long used;
 
-        Node(int[] edge) {
+        Node(int[] edge, Node parent) {
             this.edge = edge;
+            this.parent = parent;
         }
     }
 
@@ -54,7 +56,7 @@ public final class PrefixCache {
     private final int capacity;
     private final long maxBytes;
     private long bytes;
-    private final Node root = new Node(new int[0]);
+    private final Node root = new Node(new int[0], null);
     private int entries;
     private long clock;
     private long reusedTokens;
@@ -153,12 +155,17 @@ public final class PrefixCache {
         if (state == null) {
             state = model.newState(1);
         }
-        int[][] rest = {Arrays.copyOfRange(prompt, matched, prompt.length)};
-        Tensor logits = model.next(state, rest, null);
-        reusedTokens += matched;
-        computedTokens += rest[0].length;
-        insert(prompt, state);
-        return new Prefill(state, logits, matched);
+        try {
+            int[][] rest = {Arrays.copyOfRange(prompt, matched, prompt.length)};
+            Tensor logits = model.next(state, rest, null);
+            reusedTokens += matched;
+            computedTokens += rest[0].length;
+            insert(prompt, state);
+            return new Prefill(state, logits, matched);
+        } catch (RuntimeException | Error e) {
+            state.close();
+            throw e;
+        }
     }
 
     /**
@@ -168,12 +175,16 @@ public final class PrefixCache {
      * @param state the state; the caller keeps it
      */
     public synchronized void insert(int[] tokens, LanguageModel.State state) {
+        long incoming = state.bytes();
+        if (incoming > maxBytes) {
+            return;
+        }
         Node node = root;
         int i = 0;
         while (i < tokens.length) {
             Node child = node.children.get(tokens[i]);
             if (child == null) {
-                child = new Node(Arrays.copyOfRange(tokens, i, tokens.length));
+                child = new Node(Arrays.copyOfRange(tokens, i, tokens.length), node);
                 node.children.put(tokens[i], child);
                 node = child;
                 i = tokens.length;
@@ -185,8 +196,9 @@ public final class PrefixCache {
                 common++;
             }
             if (common < child.edge.length) {   // split the edge where the token ids part
-                Node mid = new Node(Arrays.copyOf(child.edge, common));
+                Node mid = new Node(Arrays.copyOf(child.edge, common), node);
                 child.edge = Arrays.copyOfRange(child.edge, common, child.edge.length);
+                child.parent = mid;
                 mid.children.put(child.edge[0], child);
                 node.children.put(mid.edge[0], mid);
                 child = mid;
@@ -197,14 +209,24 @@ public final class PrefixCache {
         if (node.state != null) {
             bytes -= node.state.bytes();
             node.state.close();
+            node.state = null;
             entries--;
         }
-        node.state = state.fork();
+        // make room BEFORE forking so peak device memory never exceeds the budget by an extra copy
+        while (entries >= capacity || entries > 0 && bytes + incoming > maxBytes) {
+            evictOldest(node);
+        }
+        try {
+            node.state = state.fork();
+        } catch (RuntimeException | Error e) {
+            prune(node, null);
+            throw e;
+        }
         node.used = ++clock;
         entries++;
         bytes += node.state.bytes();
         while (entries > capacity || entries > 0 && bytes > maxBytes) {
-            evictOldest();
+            evictOldest(null);
         }
     }
 
@@ -272,7 +294,7 @@ public final class PrefixCache {
         return best;
     }
 
-    private void evictOldest() {
+    private void evictOldest(Node keep) {
         Node oldest = null;
         Deque<Node> todo = new ArrayDeque<>();
         todo.push(root);
@@ -288,6 +310,20 @@ public final class PrefixCache {
             oldest.state.close();
             oldest.state = null;
             entries--;
+            prune(oldest, keep);
+        }
+    }
+
+    /** Removes empty leaf nodes up toward the root so dead branches never shadow live prefixes. */
+    private void prune(Node cur, Node keep) {
+        while (cur != root && cur != keep && cur.state == null && cur.children.isEmpty()) {
+            Node parent = cur.parent;
+            if (parent == null) {
+                break;
+            }
+            parent.children.remove(cur.edge[0]);
+            cur.parent = null;
+            cur = parent;
         }
     }
 

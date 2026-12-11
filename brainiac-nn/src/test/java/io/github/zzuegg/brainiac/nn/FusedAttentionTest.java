@@ -45,4 +45,29 @@ class FusedAttentionTest {
             assertArrayEquals(plain[i].grad().toArray(), fused[i].grad().toArray(), 1e-5f, "gradient " + i);
         }
     }
+
+    @ParameterizedTest
+    @CsvSource({
+        "2, 4, 2, 5, 7, 16, 16, true",
+        "1, 4, 4, 6, 6, 8, 8, false",
+        "1, 4, 1, 1, 9, 16, 16, true",
+    })
+    void sinkAttentionInferenceMatchesComposite(int batch, int heads, int kvHeads, int tq, int tk, int dk, int dv,
+            boolean causal) {
+        SplittableRandom r = new SplittableRandom(batch * 97L + tk);
+        Tensor q = Tensor.uniform(Shape.of(batch, heads, tq, dk), -1, 1, r);
+        Tensor k = Tensor.uniform(Shape.of(batch, kvHeads, tk, dk), -1, 1, r);
+        Tensor v = Tensor.uniform(Shape.of(batch, kvHeads, tk, dv), -1, 1, r);
+        Tensor sinks = Tensor.uniform(Shape.of(heads), -2, 2, r);
+        Tensor bias = causal ? Functional.causalMask(tq, tk, q.device()) : null;
+        float scale = (float) (1 / Math.sqrt(dk));
+
+        // inference (no grad): eligible for fused attention + LSE sink rescaling
+        Var infer = Functional.sinkAttention(Var.of(q), Var.of(k), Var.of(v), bias, scale, Var.of(sinks));
+        // training (requiresGrad): always takes the composite softmax(concat(scores, sink)) reference
+        Var ref = Functional.sinkAttention(Var.param(q), Var.param(k), Var.param(v), bias, scale, Var.param(sinks));
+
+        assertEquals(ref.shape(), infer.shape());
+        assertArrayEquals(ref.value().toArray(), infer.value().toArray(), 1e-5f);
+    }
 }

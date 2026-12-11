@@ -111,6 +111,11 @@ public final class HotCache<K, V> {
         return v;
     }
 
+    /** The copy held for {@code key}, or null, without counting a use or changing what is held. */
+    public synchronized V peek(K key) {
+        return held.get(key);
+    }
+
     /**
      * Fills the cache with {@code keys}, in order, as far as the budget goes, and waits for the
      * copies: a start for a stream with no uses yet, made while nothing else runs (a model

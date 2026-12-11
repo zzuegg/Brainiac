@@ -1234,4 +1234,75 @@ class VulkanBackendTest {
             }
         }
     }
+
+    /** Stacked indexed packed matmul matches per-expert CPU matmul across 4-bit, 8-bit, and codebook+factored layouts. */
+    @Test
+    void matmulPackedIndexedMatchesPerExpertCpuMatmul() {
+        SplittableRandom r = new SplittableRandom(123);
+        int experts = 6;
+        int k = 256;
+        int n = 144;
+        byte[] book = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
+        for (int mode : new int[] {4, 8, 0}) {
+            Tensor[] cpuExp = new Tensor[experts];
+            Tensor[] gpuExp = new Tensor[experts];
+            for (int e = 0; e < experts; e++) {
+                byte[] lv = new byte[k * n];
+                for (int j = 0; j < lv.length; j++) {
+                    lv[j] = mode == 0 ? book[r.nextInt(16)]
+                            : (byte) (r.nextInt(1 << mode) - (1 << (mode - 1)));
+                }
+                PackedMatrix pm;
+                if (mode == 0) {
+                    byte[] sc = new byte[k / 32 * n];
+                    for (int j = 0; j < sc.length; j++) {
+                        sc[j] = (byte) (r.nextInt(63) - 32);
+                    }
+                    float[] ss = new float[k / 256 * n];
+                    for (int j = 0; j < ss.length; j++) {
+                        ss[j] = 0.002f * (1 + j % 5);
+                    }
+                    pm = PackedMatrix.of(lv, new PackedMatrix.Factors(sc, ss, null, null, 256, 0), k, n, 8, 32);
+                } else {
+                    float[] sc = new float[k / 32 * n];
+                    for (int j = 0; j < sc.length; j++) {
+                        sc[j] = 0.002f * (1 + (j + e) % 7);
+                    }
+                    pm = PackedMatrix.of(lv, sc, k, n, mode, 32);
+                }
+                cpuExp[e] = Tensor.packed(pm, CPU);
+                gpuExp[e] = Tensor.packed(pm, gpu, true);
+            }
+            Tensor stacked = Tensor.stackPacked(gpuExp);
+            for (Tensor t : gpuExp) {
+                t.release();
+            }
+            assertTrue(stacked != null && stacked.hasMatmulPackedIndexed());
+            // Test both aRows = 1 (slots = 3) and aRows = 2 (slots = 6, 3 experts/token)
+            for (int aRows : new int[] {1, 2}) {
+                int perTok = 3;
+                int slots = aRows * perTok;
+                float[] idx = new float[slots];
+                for (int s = 0; s < slots; s++) {
+                    idx[s] = (s * 2 + aRows) % experts;
+                }
+                Tensor aCpu = random(300 + mode * 10 + aRows, aRows, k);
+                Tensor aGpu = aCpu.to(gpu);
+                Tensor idxGpu = Tensor.of(Shape.of(slots), idx, gpu);
+                float[] got = aGpu.matmulPackedIndexed(stacked, idxGpu, slots, k).toArray();
+                for (int s = 0; s < slots; s++) {
+                    int tok = s / perTok;
+                    int ex = (int) idx[s];
+                    float[] want = aCpu.slice(0, tok, tok + 1).matmul(cpuExp[ex]).toArray();
+                    for (int c = 0; c < n; c++) {
+                        assertEquals(want[c], got[s * n + c], 1e-3f,
+                                "mode=" + mode + " aRows=" + aRows + " slot=" + s + " col=" + c);
+                    }
+                }
+                idxGpu.release();
+                aGpu.release();
+            }
+            stacked.release();
+        }
+    }
 }

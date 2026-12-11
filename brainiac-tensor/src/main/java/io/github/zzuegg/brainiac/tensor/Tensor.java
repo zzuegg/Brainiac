@@ -639,11 +639,25 @@ public final class Tensor {
      * @return the tensor
      */
     public static Tensor quantizedRows(Shape shape, DType dtype, Device device) {
+        return quantizedRows(shape, dtype, device, 8);
+    }
+
+    /**
+     * Creates zeros kept as 8-bit or 4-bit levels with a scale for every row (the last axis), as
+     * {@link io.github.zzuegg.brainiac.tensor.spi.QuantizedRows} describes.
+     *
+     * @param shape the shape, of rank 2 or more
+     * @param dtype the type the values are read as
+     * @param device where to keep it
+     * @param bits the bit width, 8 or 4
+     * @return the tensor
+     */
+    public static Tensor quantizedRows(Shape shape, DType dtype, Device device, int bits) {
         if (shape.rank() < 2) {
             throw new IllegalArgumentException("quantized rows need at least two axes, got " + shape);
         }
         int cols = shape.dim(shape.rank() - 1);
-        return new Tensor(shape, device, device.backend().allocateQuantizedRows(shape.size() / cols, cols, dtype));
+        return new Tensor(shape, device, device.backend().allocateQuantizedRows(shape.size() / cols, cols, bits, dtype));
     }
 
     /** @return whether this tensor is kept as {@linkplain #quantizedRows quantized rows} */
@@ -692,8 +706,8 @@ public final class Tensor {
         if (target.equals(device)) {
             return this;
         }
-        if (storage instanceof RowQuantizedStorage) {
-            Tensor t = quantizedRows(shape, dtype(), target);
+        if (storage instanceof RowQuantizedStorage r) {
+            Tensor t = quantizedRows(shape, dtype(), target, r.bits());
             t.write(-2, 0, unpacked().to(target));
             return t;
         }
@@ -1156,6 +1170,18 @@ public final class Tensor {
      * @return the joined {@code [rows, sum of cols_i]} matrix, or null
      */
     public static Tensor concatPacked(Tensor... parts) {
+        return concatPacked(false, parts);
+    }
+
+    /**
+     * As {@link #concatPacked(Tensor...)}; when {@code later} is true, defers device upload until
+     * first use (e.g. when the joined matrices will be {@linkplain #stackPacked stacked} next).
+     *
+     * @param later whether to defer uploading to the device
+     * @param parts {@code [rows, cols_i]} matrices on one device
+     * @return the joined {@code [rows, sum of cols_i]} matrix, or null
+     */
+    public static Tensor concatPacked(boolean later, Tensor... parts) {
         Tensor first = parts[0];
         PackedMatrix[] host = new PackedMatrix[parts.length];
         for (int i = 0; i < parts.length; i++) {
@@ -1170,7 +1196,185 @@ public final class Tensor {
                 return null;
             }
         }
-        return packed(PackedMatrix.concatColumns(host), first.device);
+        return packed(PackedMatrix.concatColumns(host), first.device, later);
+    }
+
+    /**
+     * Stacks {@linkplain #packed packed} matrices of identical shape and layout along axis 0 into
+     * one {@code [parts.length * rows, cols]} packed matrix on their device, or returns {@code null}
+     * if they cannot be stacked (incompatible formats or exceeding 1 GiB of host levels).
+     *
+     * @param parts {@code [rows, cols]} matrices on one device
+     * @return the stacked {@code [parts.length * rows, cols]} matrix, or null
+     */
+    public static Tensor stackPacked(Tensor... parts) {
+        if (parts == null || parts.length == 0) {
+            return null;
+        }
+        Tensor first = parts[0];
+        PackedMatrix[] host = new PackedMatrix[parts.length];
+        for (int i = 0; i < parts.length; i++) {
+            Tensor t = parts[i];
+            if (!(t.storage instanceof PackedStorage p) || t.isQuantizedRows() || t.shape.rank() != 2
+                    || !t.device.equals(first.device) || t.shape.dim(0) != first.shape.dim(0)
+                    || t.shape.dim(1) != first.shape.dim(1)) {
+                return null;
+            }
+            host[i] = t.backend().unpackToHost(p);
+            if (host[i].bits() != host[0].bits() || host[i].group() != host[0].group()
+                    || host[i].nibbles() != host[0].nibbles() || host[i].hasOffsets() != host[0].hasOffsets()) {
+                return null;
+            }
+        }
+        if ((long) parts.length * host[0].data().length > (1L << 30)) {
+            return null;
+        }
+        return packed(PackedMatrix.stackRows(host), first.device);
+    }
+
+    /** @return whether this tensor's device supports {@link #matmulPackedIndexed} natively */
+    public boolean hasMatmulPackedIndexed() {
+        return backend().hasMatmulPackedIndexed();
+    }
+
+    /**
+     * Indexed packed matrix product against a {@linkplain #stackPacked stacked} expert matrix
+     * ({@code [experts * k, n]}): for each slot {@code s} in {@code [0, slots)}, computes
+     * {@code this[s / (slots / aRows)] * stacked[indices[s]]} into row {@code s} of the
+     * {@code [slots, n]} result without synchronizing to the host.
+     *
+     * @param stacked stacked packed matrix {@code [experts * k, n]}
+     * @param indices float tensor holding at least {@code slots} expert indices from offset 0
+     * @param slots number of active (token, expert) slots to evaluate
+     * @param k inner width per expert
+     * @return {@code [slots, n]} output tensor
+     */
+    public Tensor matmulPackedIndexed(Tensor stacked, Tensor indices, int slots, int k) {
+        if (rank() != 2 || shape.dim(1) != k) {
+            throw new IllegalArgumentException("expected [aRows, " + k + "], got " + shape);
+        }
+        if (!(stacked.storage instanceof PackedStorage ps) || stacked.isQuantizedRows() || stacked.rank() != 2
+                || stacked.shape.dim(0) % k != 0) {
+            throw new IllegalArgumentException("expected stacked packed [E * " + k + ", n], got " + stacked.shape);
+        }
+        if (!device.equals(stacked.device) || !device.equals(indices.device)) {
+            throw new IllegalArgumentException("tensors must be on the same device");
+        }
+        int aRows = shape.dim(0);
+        if (slots <= 0 || slots > indices.size() || slots % aRows != 0) {
+            throw new IllegalArgumentException("slots " + slots + " must be in [1, " + indices.size()
+                    + "] and a multiple of aRows " + aRows);
+        }
+        int n = stacked.shape.dim(1);
+        Shape outShape = Shape.of(slots, n);
+        Storage out = backend().allocateUninitialized(outShape.size(), dtype());
+        backend().matmulPackedIndexed(storage(), ps, indices.storage(), slots, aRows, k, n, out);
+        return new Tensor(outShape, device, out);
+    }
+
+    /** @return whether this tensor's device supports {@link #matmulPackedGated} natively */
+    public boolean hasMatmulPackedGated() {
+        return backend().hasMatmulPackedGated();
+    }
+
+    /**
+     * Fused {@code gate} + {@code up} packed projection with optional biases and SiLU / clipped
+     * SwiGLU activation in a single backend pass.
+     *
+     * @param gateW packed gate weight {@code [k, n]}
+     * @param gateBias optional bias {@code [n]}, or {@code null}
+     * @param upW packed up weight {@code [k, n]}
+     * @param upBias optional bias {@code [n]}, or {@code null}
+     * @param swigluLimit positive clip limit for clipped SwiGLU, or {@code <= 0} for standard SiLU
+     * @return {@code [m, n]} activated hidden tensor
+     */
+    public Tensor matmulPackedGated(Tensor gateW, Tensor gateBias, Tensor upW, Tensor upBias, float swigluLimit) {
+        if (rank() != 2 || !(gateW.storage instanceof PackedStorage gp) || !(upW.storage instanceof PackedStorage up)
+                || gateW.rank() != 2 || upW.rank() != 2) {
+            throw new IllegalArgumentException("expected 2D input and packed 2D gate/up weights");
+        }
+        int m = shape.dim(0);
+        int k = shape.dim(1);
+        int n = gateW.shape.dim(1);
+        if (gateW.shape.dim(0) != k || upW.shape.dim(0) != k || upW.shape.dim(1) != n) {
+            throw new IllegalArgumentException("shape mismatch: x=" + shape + ", gate=" + gateW.shape + ", up=" + upW.shape);
+        }
+        if (!device.equals(gateW.device) || !device.equals(upW.device)
+                || (gateBias != null && !device.equals(gateBias.device))
+                || (upBias != null && !device.equals(upBias.device))) {
+            throw new IllegalArgumentException("tensors must be on the same device");
+        }
+        Shape outShape = Shape.of(m, n);
+        Storage out = backend().allocateUninitialized(outShape.size(), dtype());
+        backend().matmulPackedGated(storage(), gp, gateBias == null ? null : gateBias.storage(),
+                up, upBias == null ? null : upBias.storage(), m, k, n, swigluLimit, out);
+        return new Tensor(outShape, device, out);
+    }
+
+    /**
+     * Several small packed products at once, such as the experts a few tokens picked:
+     * {@code a[i] * w[i]}, or with {@code up} the gated {@code silu(a[i] * w[i]) * (a[i] *
+     * up[i])}. The same as one product at a time, but a device that can shares the work of all
+     * of them out together.
+     *
+     * @param a inputs {@code [m_i, k]}, all on one device
+     * @param w packed weights {@code [k, n]}, the gate weights when {@code up} is given
+     * @param up packed up weights {@code [k, n]}, or {@code null} for plain products
+     * @return the results {@code [m_i, n]}, in order
+     */
+    public static java.util.List<Tensor> matmulPackedEach(java.util.List<Tensor> a, java.util.List<Tensor> w,
+            java.util.List<Tensor> up) {
+        int count = a.size();
+        if (w.size() != count || (up != null && up.size() != count)) {
+            throw new IllegalArgumentException("expected " + count + " weights");
+        }
+        java.util.List<Tensor> results = new java.util.ArrayList<>(count);
+        if (count == 0) {
+            return results;
+        }
+        Tensor first = a.get(0);
+        int k = first.shape.dim(1);
+        int n = w.get(0).shape.dim(1);
+        boolean together = first.backend().hasMatmulPackedEach();
+        for (int i = 0; i < count; i++) {
+            for (Tensor weight : up == null ? java.util.List.of(w.get(i)) : java.util.List.of(w.get(i), up.get(i))) {
+                if (a.get(i).rank() != 2 || a.get(i).shape.dim(1) != k || weight.rank() != 2
+                        || weight.shape.dim(0) != k || weight.shape.dim(1) != n) {
+                    throw new IllegalArgumentException("shape mismatch: " + a.get(i).shape + " x " + weight.shape);
+                }
+                if (!a.get(i).device.equals(first.device) || !weight.device.equals(first.device)) {
+                    throw new IllegalArgumentException("tensors must be on the same device");
+                }
+                together &= weight.storage instanceof PackedStorage;
+            }
+        }
+        if (!together) {
+            for (int i = 0; i < count; i++) {
+                Tensor product = a.get(i).matmul(w.get(i));
+                results.add(up == null ? product
+                        : product.activation(io.github.zzuegg.brainiac.tensor.spi.ActivationOp.SILU, 0)
+                                .mul(a.get(i).matmul(up.get(i))));
+            }
+            return results;
+        }
+        Storage[] in = new Storage[count];
+        Storage[] out = new Storage[count];
+        PackedStorage[] weights = new PackedStorage[count];
+        PackedStorage[] ups = up == null ? null : new PackedStorage[count];
+        int[] m = new int[count];
+        for (int i = 0; i < count; i++) {
+            in[i] = a.get(i).storage();
+            weights[i] = (PackedStorage) w.get(i).storage;
+            if (ups != null) {
+                ups[i] = (PackedStorage) up.get(i).storage;
+            }
+            m[i] = a.get(i).shape.dim(0);
+            Shape shape = Shape.of(m[i], n);
+            out[i] = first.backend().allocateUninitialized(shape.size(), first.dtype());
+            results.add(new Tensor(shape, first.device, out[i]));
+        }
+        first.backend().matmulPackedEach(in, weights, ups, m, k, n, out);
+        return results;
     }
 
     /**

@@ -22,7 +22,7 @@ final class HipStorage implements Storage {
     final long size;
     final DType dtype;
     /** The values as uploaded, kept for small uploads so indices can be checked without a download. */
-    final float[] host;
+    float[] host;
     /**
      * Above every value when they are indices made on the device, such as an argmax over rows
      * of this length, or 0: a gather over at least this many entries need not download them to check.
@@ -54,6 +54,12 @@ final class HipStorage implements Storage {
         this.host = host;
         this.context = context;
         this.cleanable = cleaner.register(this, new Free(context, holder, Math.max(1, size) * dtype.bytes()));
+    }
+
+    /** Clears cached host values and index bounds when the device memory is overwritten. */
+    void invalidate() {
+        host = null;
+        indexBound = 0;
     }
 
     /** Runs on the collector's thread (or on release): hands the memory back for the next allocation. */

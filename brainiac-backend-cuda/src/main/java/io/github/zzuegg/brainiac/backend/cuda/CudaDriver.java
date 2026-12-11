@@ -36,6 +36,7 @@ final class CudaDriver {
     static final int ATTR_COMPUTE_CAPABILITY_MINOR = 76;
 
     static final int CU_STREAM_NON_BLOCKING = 1;
+    static final int CU_EVENT_DISABLE_TIMING = 2;
     static final int CU_JIT_ERROR_LOG_BUFFER = 5;
     static final int CU_JIT_ERROR_LOG_BUFFER_SIZE_BYTES = 6;
 
@@ -55,10 +56,15 @@ final class CudaDriver {
     private final MethodHandle cuCtxSynchronize;
     private final MethodHandle cuStreamCreate;
     private final MethodHandle cuStreamSynchronize;
+    private final MethodHandle cuEventCreate;
+    private final MethodHandle cuEventRecord;
+    private final MethodHandle cuEventSynchronize;
+    private final MethodHandle cuEventDestroy;
     private final MethodHandle cuMemAlloc;
     private final MethodHandle cuMemFree;
     private final MethodHandle cuMemGetInfo;
     private final MethodHandle cuMemAllocHost;
+    private final MethodHandle cuMemFreeHost;
     private final MethodHandle cuMemcpyHtoDAsync;
     private final MethodHandle cuMemcpyDtoHAsync;
     private final MethodHandle cuMemcpyDtoDAsync;
@@ -94,10 +100,16 @@ final class CudaDriver {
         cuCtxSynchronize = b.bind("cuCtxSynchronize", FunctionDescriptor.of(JAVA_INT), false);
         cuStreamCreate = b.bind("cuStreamCreate", FunctionDescriptor.of(JAVA_INT, PTR, JAVA_INT), false);
         cuStreamSynchronize = b.bind("cuStreamSynchronize", FunctionDescriptor.of(JAVA_INT, JAVA_LONG), false);
+        cuEventCreate = b.optional("cuEventCreate", FunctionDescriptor.of(JAVA_INT, PTR, JAVA_INT));
+        cuEventRecord = b.optional("cuEventRecord", FunctionDescriptor.of(JAVA_INT, JAVA_LONG, JAVA_LONG));
+        cuEventSynchronize = b.optional("cuEventSynchronize", FunctionDescriptor.of(JAVA_INT, JAVA_LONG));
+        MethodHandle destroy = b.optional("cuEventDestroy_v2", FunctionDescriptor.of(JAVA_INT, JAVA_LONG));
+        cuEventDestroy = destroy != null ? destroy : b.optional("cuEventDestroy", FunctionDescriptor.of(JAVA_INT, JAVA_LONG));
         cuMemAlloc = b.bind("cuMemAlloc_v2", FunctionDescriptor.of(JAVA_INT, PTR, JAVA_LONG), false);
         cuMemFree = b.bind("cuMemFree_v2", FunctionDescriptor.of(JAVA_INT, JAVA_LONG), false);
         cuMemGetInfo = b.bind("cuMemGetInfo_v2", FunctionDescriptor.of(JAVA_INT, PTR, PTR), false);
         cuMemAllocHost = b.bind("cuMemAllocHost_v2", FunctionDescriptor.of(JAVA_INT, PTR, JAVA_LONG), false);
+        cuMemFreeHost = b.bind("cuMemFreeHost", FunctionDescriptor.of(JAVA_INT, PTR), false);
         cuMemcpyHtoDAsync = b.bind("cuMemcpyHtoDAsync_v2",
                 FunctionDescriptor.of(JAVA_INT, JAVA_LONG, PTR, JAVA_LONG, JAVA_LONG), false);
         cuMemcpyDtoHAsync = b.bind("cuMemcpyDtoHAsync_v2",
@@ -285,6 +297,50 @@ final class CudaDriver {
         }
     }
 
+    boolean hasEvents() {
+        return cuEventCreate != null && cuEventRecord != null && cuEventSynchronize != null && cuEventDestroy != null;
+    }
+
+    long createEvent() {
+        try (Arena a = Arena.ofConfined()) {
+            MemorySegment v = a.allocate(JAVA_LONG);
+            check((int) cuEventCreate.invokeExact(v, CU_EVENT_DISABLE_TIMING), "cuEventCreate");
+            return v.get(JAVA_LONG, 0);
+        } catch (Throwable t) {
+            throw Binder.fail("cuEventCreate", t);
+        }
+    }
+
+    void recordEvent(long event, long stream) {
+        int r;
+        try {
+            r = (int) cuEventRecord.invokeExact(event, stream);
+        } catch (Throwable t) {
+            throw Binder.fail("cuEventRecord", t);
+        }
+        check(r, "cuEventRecord");
+    }
+
+    void synchronizeEvent(long event) {
+        int r;
+        try {
+            r = (int) cuEventSynchronize.invokeExact(event);
+        } catch (Throwable t) {
+            throw Binder.fail("cuEventSynchronize", t);
+        }
+        check(r, "cuEventSynchronize");
+    }
+
+    void destroyEvent(long event) {
+        int r;
+        try {
+            r = (int) cuEventDestroy.invokeExact(event);
+        } catch (Throwable t) {
+            throw Binder.fail("cuEventDestroy", t);
+        }
+        check(r, "cuEventDestroy");
+    }
+
     // ------------------------------------------------------------------ memory
 
     /** Allocates device memory; returns the error code (out of memory is expected) and the pointer in {@code out}. */
@@ -318,7 +374,7 @@ final class CudaDriver {
         }
     }
 
-    /** Page-locked host memory, which the device copies to and from at full speed; never freed. */
+    /** Page-locked host memory, which the device copies to and from at full speed. */
     MemorySegment allocateHost(long bytes) {
         try (Arena a = Arena.ofConfined()) {
             MemorySegment v = a.allocate(ADDRESS);
@@ -327,6 +383,16 @@ final class CudaDriver {
         } catch (Throwable t) {
             throw Binder.fail("cuMemAllocHost", t);
         }
+    }
+
+    void freeHost(MemorySegment host) {
+        int r;
+        try {
+            r = (int) cuMemFreeHost.invokeExact(host);
+        } catch (Throwable t) {
+            throw Binder.fail("cuMemFreeHost", t);
+        }
+        check(r, "cuMemFreeHost");
     }
 
     void copyToDevice(long dst, MemorySegment src, long bytes, long stream) {
@@ -410,6 +476,7 @@ final class CudaDriver {
             values.setAtIndex(ADDRESS, 1, MemorySegment.ofAddress(logSize));
             int r = (int) cuModuleLoadDataEx.invokeExact(module, image, 2, options, values);
             if (r != CUDA_SUCCESS) {
+                log.set(JAVA_BYTE, logSize - 1, (byte) 0);
                 String text = log.getString(0);
                 throw new CudaException("cuModuleLoadDataEx: " + errorName(r) + " (" + r + ")"
                         + (text.isBlank() ? "" : ": " + text.strip()), r);

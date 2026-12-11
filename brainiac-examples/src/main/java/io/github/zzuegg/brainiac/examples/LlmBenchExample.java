@@ -10,6 +10,7 @@ import io.github.zzuegg.brainiac.llm.InstructionFollowing;
 import io.github.zzuegg.brainiac.llm.LanguageModel;
 import io.github.zzuegg.brainiac.llm.Llama;
 import io.github.zzuegg.brainiac.llm.Qwen35;
+import io.github.zzuegg.brainiac.llm.Qwen4;
 import io.github.zzuegg.brainiac.llm.bfcl.MultiTurn;
 import io.github.zzuegg.brainiac.tensor.DType;
 import io.github.zzuegg.brainiac.tensor.Device;
@@ -214,6 +215,7 @@ public final class LlmBenchExample {
         }
         long start = System.nanoTime();
         LanguageModel model = Qwen35.reads(path) ? Qwen35.load(path, device)
+                : Qwen4.reads(path) ? Qwen4.load(path, device)
                 : Llama.load(path, device, device.kind() == Device.Kind.GPU ? DType.FLOAT16 : DType.FLOAT32);
         if (model instanceof Qwen35 qwen) {
             if (kv8 != null) {

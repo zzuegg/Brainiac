@@ -1264,6 +1264,32 @@ public final class Functional {
                     + " choices and " + weights.length + " weights");
         }
         Device device = x.device();
+        if (n == 1) {
+            // Single-token decode: run each active expert on the caller thread so CPU block
+            // matmuls use the spinning Parallel.TEAM cleanly without commonPool vs POOL thrashing.
+            float[] sum = null;
+            int out = 0;
+            for (int s = 0; s < k; s++) {
+                int e = chosen[s];
+                if (e < 0) {
+                    continue;
+                }
+                Tensor y = experts.apply(e).apply(x);
+                float[] vals = y.to(DType.FLOAT32).toArray();
+                float w = weights[s];
+                if (sum == null) {
+                    out = y.shape().dim(1);
+                    sum = new float[out];
+                }
+                for (int c = 0; c < out; c++) {
+                    sum[c] += w * vals[c];
+                }
+            }
+            if (sum == null) {
+                throw new IllegalArgumentException("no slot chose an expert");
+            }
+            return Tensor.of(Shape.of(1, out), sum, device);
+        }
         // each expert used, with the slots (token * k + j) that chose it
         java.util.Map<Integer, List<Integer>> slots = new java.util.TreeMap<>();
         for (int s = 0; s < chosen.length; s++) {
@@ -1277,17 +1303,31 @@ public final class Functional {
         List<Integer> used = List.copyOf(slots.keySet());
         float[][] outs = new float[used.size()][];
         int[] width = new int[1];
-        java.util.stream.IntStream.range(0, used.size()).parallel().forEach(i -> {
-            List<Integer> mine = slots.get(used.get(i));
-            float[] rows = new float[mine.size()];
-            for (int r = 0; r < rows.length; r++) {
-                rows[r] = mine.get(r) / k;
+        if (used.size() <= 4) {
+            for (int i = 0; i < used.size(); i++) {
+                List<Integer> mine = slots.get(used.get(i));
+                float[] rows = new float[mine.size()];
+                for (int r = 0; r < rows.length; r++) {
+                    rows[r] = mine.get(r) / k;
+                }
+                Tensor xe = x.gather(0, Tensor.of(Shape.of(rows.length), rows, device));
+                Tensor y = experts.apply(used.get(i)).apply(xe);
+                outs[i] = y.to(DType.FLOAT32).toArray();
+                width[0] = y.shape().dim(1);
             }
-            Tensor xe = n == 1 ? x : x.gather(0, Tensor.of(Shape.of(rows.length), rows, device));
-            Tensor y = experts.apply(used.get(i)).apply(xe);
-            outs[i] = y.to(DType.FLOAT32).toArray();
-            width[0] = y.shape().dim(1);
-        });
+        } else {
+            java.util.stream.IntStream.range(0, used.size()).parallel().forEach(i -> {
+                List<Integer> mine = slots.get(used.get(i));
+                float[] rows = new float[mine.size()];
+                for (int r = 0; r < rows.length; r++) {
+                    rows[r] = mine.get(r) / k;
+                }
+                Tensor xe = x.gather(0, Tensor.of(Shape.of(rows.length), rows, device));
+                Tensor y = experts.apply(used.get(i)).apply(xe);
+                outs[i] = y.to(DType.FLOAT32).toArray();
+                width[0] = y.shape().dim(1);
+            });
+        }
         int out = width[0];
         float[] sum = new float[n * out];
         for (int i = 0; i < used.size(); i++) {
@@ -1721,11 +1761,31 @@ public final class Functional {
         if (sinks.shape().size() != heads) {
             throw new IllegalArgumentException(sinks.shape() + " sinks for " + heads + " heads");
         }
+        int keys = k.shape().dim(2);
+        if (FUSED && queries > 0 && keys > 0
+                && !(q.requiresGrad() || k.requiresGrad() || v.requiresGrad() || sinks.requiresGrad())
+                && q.value().dtype() == k.value().dtype() && q.value().dtype() == v.value().dtype()) {
+            try {
+                Tensor[] r = null;
+                if (bias != null && Tensor.hasAttentionWithBias(q.value(), k.value(), v.value())) {
+                    r = Tensor.attention(q.value(), k.value(), v.value(), bias, scale, false);
+                } else if (bias == null && Tensor.hasAttention(q.value(), k.value(), v.value(), false)) {
+                    r = Tensor.attention(q.value(), k.value(), v.value(), scale, false);
+                }
+                if (r != null) {
+                    DType acc = r[0].dtype() == DType.FLOAT64 ? DType.FLOAT64 : DType.FLOAT32;
+                    Tensor sink = sinks.value().to(acc).reshape(1, heads, 1);
+                    Tensor keep = r[1].to(acc).sub(sink).sigmoid().reshape(batch, heads, queries, 1).to(r[0].dtype());
+                    return Var.of(r[0].mul(keep));
+                }
+            } catch (UnsupportedOperationException | IllegalArgumentException e) {
+                // this backend, type, size or bias shape has no fused kernel
+            }
+        }
         if (kvHeads != heads) {
             k = repeatHeads(k, heads / kvHeads);
             v = repeatHeads(v, heads / kvHeads);
         }
-        int keys = k.shape().dim(2);
         Var scores = q.matmul(k.transpose()).mul(scale);
         if (bias != null) {
             scores = scores.add(bias);

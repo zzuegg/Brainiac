@@ -83,9 +83,16 @@ ACC4 nibbles4(uint w, int h, bool lookup) {
         return ACC4(table[bitfieldExtract(w, h, 4)], table[bitfieldExtract(w, 8 + h, 4)],
                     table[bitfieldExtract(w, 16 + h, 4)], table[bitfieldExtract(w, 24 + h, 4)]);
     }
+#if !defined(TYPE_F64)
+    uint u = (w >> uint(h)) ^ 0x08080808u;
+    uint lo = ((u & 0x0000000Fu) | ((u & 0x00000F00u) << 8)) | 0x64006400u;
+    uint hi = (((u >> 16) & 0x0000000Fu) | (((u >> 16) & 0x00000F00u) << 8)) | 0x64006400u;
+    return vec4(unpackHalf2x16(lo), unpackHalf2x16(hi)) - vec4(1032.0);
+#else
     int s = int(w);
     return ACC4(bitfieldExtract(s, h, 4), bitfieldExtract(s, 8 + h, 4), bitfieldExtract(s, 16 + h, 4),
                 bitfieldExtract(s, 24 + h, 4));
+#endif
 }
 
 void main() {

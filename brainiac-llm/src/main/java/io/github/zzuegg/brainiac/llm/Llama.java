@@ -12,6 +12,7 @@ import io.github.zzuegg.brainiac.nn.Functional;
 import io.github.zzuegg.brainiac.nn.HotCache;
 import io.github.zzuegg.brainiac.tensor.DType;
 import io.github.zzuegg.brainiac.tensor.Device;
+import io.github.zzuegg.brainiac.tensor.Kernel;
 import io.github.zzuegg.brainiac.tensor.Shape;
 import io.github.zzuegg.brainiac.tensor.Tensor;
 import io.github.zzuegg.brainiac.tensor.spi.ActivationOp;
@@ -205,6 +206,88 @@ public final class Llama implements LanguageModel {
     private boolean frozen;
     /** Per block, the joined projections of {@link #fuseProjections()}, or null. */
     private Fused[] fused;
+    /** Per block, whether {@link #foldNorms()} folded the attention query scale into {@code q}. */
+    private boolean[] qScaled;
+    /** Shared unit weights for fused RMSNorm kernels after {@link #foldNorms()} folded norm weights. */
+    private final Map<String, Tensor> unitWeights = new java.util.concurrent.ConcurrentHashMap<>();
+
+    /** Randomized Walsh-Hadamard transform along the last axis (H*D when ints[1]==0, D*H when ints[1]!=0). */
+    private static final Kernel HADAMARD = Kernel.of("llama_hadamard", 1, """
+            shared float sh[GROUP];
+            float rademacher(uint i) {
+                uint m = i ^ 0x5bf03635u;
+                m *= 0x85ebca6bu;
+                m ^= m >> 13;
+                m *= 0xc2b2ae35u;
+                m ^= m >> 16;
+                return (m & 1u) == 0u ? 1.0 : -1.0;
+            }
+            void main() {
+                uint g = gid();
+                uint l = gl_LocalInvocationID.x;
+                uint b = uint(p.ints[0]);
+                bool inv = p.ints[1] != 0;
+                float scale = inversesqrt(float(b));
+                float sgn = rademacher(l & (b - 1u));
+                float x = g < p.n ? float(LOAD(p.x0, g)) : 0.0;
+                sh[l] = inv ? x : x * sgn;
+                barrier();
+                for (uint h = 1u; h < b; h <<= 1) {
+                    float v = (l & h) == 0u ? sh[l] + sh[l + h] : sh[l - h] - sh[l];
+                    barrier();
+                    sh[l] = v;
+                    barrier();
+                }
+                if (g < p.n) {
+                    STORE(p.y, g, ACC(sh[l] * scale * (inv ? sgn : 1.0)));
+                }
+            }""", (in, out, ints, floats) -> {
+                int b = ints[0];
+                boolean inv = ints[1] != 0;
+                float scale = (float) (1.0 / Math.sqrt(b));
+                float[] sgn = new float[b];
+                for (int i = 0; i < b; i++) {
+                    int m = i ^ 0x5bf03635;
+                    m *= 0x85ebca6b;
+                    m ^= m >>> 13;
+                    m *= 0xc2b2ae35;
+                    m ^= m >>> 16;
+                    sgn[i] = (m & 1) == 0 ? 1.0f : -1.0f;
+                }
+                float[] buf = new float[b];
+                for (int o = 0; o < out.length; o += b) {
+                    for (int i = 0; i < b; i++) {
+                        float x = (float) in[0][o + i];
+                        buf[i] = inv ? x : x * sgn[i];
+                    }
+                    for (int h = 1; h < b; h <<= 1) {
+                        for (int i = 0; i < b; i += h << 1) {
+                            for (int j = i; j < i + h; j++) {
+                                float x = buf[j];
+                                float y = buf[j + h];
+                                buf[j] = x + y;
+                                buf[j + h] = x - y;
+                            }
+                        }
+                    }
+                    for (int i = 0; i < b; i++) {
+                        out[o + i] = buf[i] * scale * (inv ? sgn[i] : 1.0f);
+                    }
+                }
+            });
+
+    private static Tensor hadamard(Tensor x, int b, boolean inverse) {
+        return Tensor.custom(HADAMARD, x.shape(), x.dtype(), new int[] {b, inverse ? 1 : 0}, new float[0], x);
+    }
+
+    private Tensor unitWeight(Device dev, DType type, int width) {
+        String key = dev + ":" + type + ":" + width;
+        return unitWeights.computeIfAbsent(key, _ -> {
+            Tensor ones = Tensor.ones(Shape.of(width)).to(dev).to(type);
+            Tensor.evaluate(List.of(ones));
+            return ones;
+        });
+    }
 
     /** A block's q, k and v in one product, and gate and up in another; either may be null. */
     private record Fused(Linear qkv, Linear gateUp) {
@@ -544,20 +627,30 @@ public final class Llama implements LanguageModel {
                 linears.put(p + n[0] + "gate", linear(gguf, g + "ffn_gate_inp.weight", p + n[0] + "gate", null, device,
                         dtype, named, routerBias));
                 boolean inPlace = gpuExpertLayers >= 0 && i >= gpuExpertLayers;
+                Device expertDev = inPlace ? Device.cpu() : device;
+                DType expertType = inPlace ? DType.FLOAT32 : dtype;
+                Tensor[] stackedBiases = new Tensor[3];
+                int[] stackedBiasWidth = new int[3];
+                for (int k = 0; k < 3; k++) {
+                    String stackedBias = g + stored[k] + "_exps.bias";
+                    if (gguf.contains(stackedBias)) {
+                        stackedBiases[k] = gguf.tensor(stackedBias, expertDev, expertType);
+                        stackedBiasWidth[k] = gguf.shape(stackedBias).dim(1);
+                    }
+                }
+                List<Tensor> biasSlices = new ArrayList<>();
                 for (int x = 0; x < moe.experts(); x++) {
                     for (int k = 0; k < 3; k++) {
                         // a stack of all experts, or (older files) one matrix each
                         String stack = g + stored[k] + "_exps.weight";
                         String w = gguf.contains(stack) ? gguf.slice(stack, x) : g + stored[k] + "." + x + ".weight";
                         String hf = p + n[0] + "experts." + x + "." + n[k + 1];
-                        Device on = inPlace ? Device.cpu() : device;
-                        DType as = inPlace ? DType.FLOAT32 : dtype;
                         // gpt-oss: each expert's projections have biases, stacked as [experts, out]
                         Var bias = null;
-                        String stackedBias = g + stored[k] + "_exps.bias";
-                        if (gguf.contains(stackedBias)) {
-                            bias = Var.param(gguf.tensor(stackedBias, on, as).slice(0, x, x + 1)
-                                    .reshape(gguf.shape(stackedBias).dim(1)));
+                        if (stackedBiases[k] != null) {
+                            Tensor slice = stackedBiases[k].slice(0, x, x + 1).reshape(stackedBiasWidth[k]);
+                            biasSlices.add(slice);
+                            bias = Var.param(slice);
                             named.put(hf + ".bias", bias);
                         }
                         if (inPlace && gguf.mappable(w)) {
@@ -570,7 +663,20 @@ public final class Llama implements LanguageModel {
                                     : linear(gguf, name, hf, null, d, t, new LinkedHashMap<>(), null).weight.value();
                             linears.put(hf, l);
                         } else {
-                            linears.put(hf, linear(gguf, w, hf, null, on, as, named, bias));
+                            Linear l = linear(gguf, w, hf, null, expertDev, expertType, named, bias);
+                            if (expertDev.kind() == Device.Kind.GPU && l.weight.value().isPacked()) {
+                                // upload each expert before decoding the next so host copies never pile up in heap
+                                Tensor.prefetchNow(List.of(l.weight.value()));
+                            }
+                            linears.put(hf, l);
+                        }
+                    }
+                }
+                if (!biasSlices.isEmpty()) {
+                    Tensor.evaluate(biasSlices);
+                    for (Tensor sb : stackedBiases) {
+                        if (sb != null) {
+                            sb.release();
                         }
                     }
                 }
@@ -860,8 +966,10 @@ public final class Llama implements LanguageModel {
         }
         headDevice = target;
         headType = dtype;
-        named.put("model.norm.weight", moved(norm, target, dtype));
-        norm = named.get("model.norm.weight");
+        if (norm != null) {
+            named.put("model.norm.weight", moved(norm, target, dtype));
+            norm = named.get("model.norm.weight");
+        }
         if (lmHead != null) {
             move("lm_head", lmHead, target, dtype);
         } else if (!target.equals(device)) {
@@ -967,7 +1075,9 @@ public final class Llama implements LanguageModel {
         }
         if (decoding && FUSED_NORM && x.value().hasRmsNorm() && x.dtype() == delta.dtype()
                 && x.shape().equals(delta.shape()) && x.value().device().equals(delta.value().device())) {
-            Tensor[] t = x.value().addRmsNorm(delta.value(), weight.value(), config.rmsEps());
+            Tensor w = weight != null ? weight.value()
+                    : unitWeight(x.value().device(), x.dtype(), x.shape().dim(-1));
+            Tensor[] t = x.value().addRmsNorm(delta.value(), w, config.rmsEps());
             return new Var[] {Var.of(t[0]), Var.of(t[1])};
         }
         Var sum = x.add(delta);
@@ -981,13 +1091,15 @@ public final class Llama implements LanguageModel {
     private Var rmsNorm(Var x, Var weight, boolean decoding, float eps) {
         if (decoding && FUSED_NORM && x.value().hasRmsNorm()) {
             // no gradients while decoding: one kernel instead of a reduction and its chains
-            return Var.of(x.value().rmsNorm(weight.value(), eps));
+            Tensor w = weight != null ? weight.value()
+                    : unitWeight(x.value().device(), x.dtype(), x.shape().dim(-1));
+            return Var.of(x.value().rmsNorm(w, eps));
         }
-        weight = base(weight);
         Var x32 = x.to(DType.FLOAT32);
         int last = x.shape().rank() - 1;
         Var y = x32.div(x32.square().mean(last, true).add(eps).sqrt());
-        return y.to(x.dtype()).mul(weight);
+        Var out = y.to(x.dtype());
+        return weight == null ? out : out.mul(base(weight));
     }
 
     /**
@@ -1007,11 +1119,14 @@ public final class Llama implements LanguageModel {
         /** Eviction: the first steps and the latest steps kept, or window 0 to keep all. */
         int sinks;
         int window;
-        /** Whether keys and values are kept as 8-bit rows. */
+        /** Bit width of quantized keys and values (0 = unquantized, 8 = Q8, 4 = Hadamard-rotated Q4). */
+        final int kvBits;
+        /** Whether keys and values are kept as quantized rows. */
         final boolean quantized;
 
-        Cache(int layers, int batch, boolean quantized) {
-            this.quantized = quantized;
+        Cache(int layers, int batch, int kvBits) {
+            this.kvBits = kvBits;
+            this.quantized = kvBits > 0;
             keys = new Tensor[layers];
             values = new Tensor[layers];
             padding = new boolean[batch][0];
@@ -1021,6 +1136,17 @@ public final class Llama implements LanguageModel {
         @Override
         public int length() {
             return length;
+        }
+
+        @Override
+        public long bytes() {
+            long total = 0;
+            for (int l = 0; l < keys.length; l++) {
+                if (keys[l] != null) {
+                    total += keys[l].bytes() + values[l].bytes();
+                }
+            }
+            return total;
         }
 
         /**
@@ -1040,13 +1166,25 @@ public final class Llama implements LanguageModel {
             for (int l = 0; l < keys.length; l++) {
                 DType dtype = types.apply(l);
                 Device device = devices.apply(l);
-                Tensor k = quantized ? Tensor.quantizedRows(shape, dtype, device) : Tensor.zeros(shape, dtype, device);
-                Tensor v = quantized ? Tensor.quantizedRows(valueShape, dtype, device)
+                Tensor k = quantized ? Tensor.quantizedRows(shape, dtype, device, kvBits)
+                        : Tensor.zeros(shape, dtype, device);
+                Tensor v = quantized ? Tensor.quantizedRows(valueShape, dtype, device, kvBits)
                         : Tensor.zeros(valueShape, dtype, device);
                 Tensor.evaluate(List.of(k, v));
                 if (length > 0) {
-                    k.write(2, 0, keys[l].slice(2, 0, length));
-                    v.write(2, 0, values[l].slice(2, 0, length));
+                    if (quantized) {
+                        k.copyRows(keys[l], length);
+                        v.copyRows(values[l], length);
+                        Tensor.evaluate(List.of(k, v));
+                    } else {
+                        Tensor ks = keys[l].slice(2, 0, length);
+                        Tensor vs = values[l].slice(2, 0, length);
+                        k.write(2, 0, ks);
+                        v.write(2, 0, vs);
+                        Tensor.evaluate(List.of(k, v));
+                        ks.release();
+                        vs.release();
+                    }
                     keys[l].release();
                     values[l].release();
                 }
@@ -1072,6 +1210,9 @@ public final class Llama implements LanguageModel {
                 Tensor.evaluate(List.of(k, v));   // read before the buffers are written
                 keys[l].write(2, sinks, k);
                 values[l].write(2, sinks, v);
+                Tensor.evaluate(List.of(keys[l], values[l]));
+                k.release();
+                v.release();
             }
             for (int b = 0; b < padding.length; b++) {
                 boolean[] p = java.util.Arrays.copyOf(padding[b], keep);
@@ -1121,17 +1262,28 @@ public final class Llama implements LanguageModel {
 
         /** A new cache of chosen rows; this one stays as it is. */
         private Cache rows(int[] rows) {
-            Cache c = new Cache(keys.length, rows.length, quantized);
+            Cache c = new Cache(keys.length, rows.length, kvBits);
             c.sinks = sinks;
             c.window = window;
             if (capacity > 0) {
+                List<Tensor> temps = new ArrayList<>();
                 for (int l = 0; l < keys.length; l++) {
                     Tensor index = indices(rows, keys[l].device());
-                    c.keys[l] = requantized(keys[l].gather(0, index));
-                    c.values[l] = requantized(values[l].gather(0, index));
+                    temps.add(index);
+                    Tensor gk = keys[l].gather(0, index);
+                    Tensor gv = values[l].gather(0, index);
+                    if (quantized) {
+                        temps.add(gk);
+                        temps.add(gv);
+                    }
+                    c.keys[l] = requantized(gk);
+                    c.values[l] = requantized(gv);
                 }
                 Tensor.evaluate(java.util.Arrays.asList(c.keys));
                 Tensor.evaluate(java.util.Arrays.asList(c.values));
+                for (Tensor t : temps) {
+                    t.release();
+                }
             }
             for (int i = 0; i < rows.length; i++) {
                 c.padding[i] = padding[rows[i]].clone();
@@ -1148,10 +1300,10 @@ public final class Llama implements LanguageModel {
                 throw new IllegalArgumentException("only states of the same model join");
             }
             if (quantized || o.quantized || window > 0 || o.window > 0) {
-                throw new UnsupportedOperationException("8-bit and windowed caches do not join");
+                throw new UnsupportedOperationException("quantized and windowed caches do not join");
             }
             int batch = next.length + o.next.length;
-            Cache c = new Cache(keys.length, batch, false);
+            Cache c = new Cache(keys.length, batch, 0);
             int len = Math.max(length, o.length);
             Tensor any = capacity > 0 ? keys[0] : o.capacity > 0 ? o.keys[0] : null;
             if (any != null) {
@@ -1212,12 +1364,12 @@ public final class Llama implements LanguageModel {
             return out;
         }
 
-        /** Gathered values kept as 8-bit rows again, when this cache keeps them so. */
+        /** Gathered values kept as quantized rows again, when this cache keeps them so. */
         private Tensor requantized(Tensor values) {
             if (!quantized) {
                 return values;
             }
-            Tensor q = Tensor.quantizedRows(values.shape(), values.dtype(), values.device());
+            Tensor q = Tensor.quantizedRows(values.shape(), values.dtype(), values.device(), kvBits);
             q.write(2, 0, values);
             return q;
         }
@@ -1225,7 +1377,7 @@ public final class Llama implements LanguageModel {
 
     @Override
     public State newState(int batch) {
-        return new Cache(config.layers(), batch, quantizedCache && !config.extras().mla().present());
+        return new Cache(config.layers(), batch, config.extras().mla().present() ? 0 : cacheBits);
     }
 
     /** The cache's heads, key size and value size: latent attention keeps one latent and one rotary key. */
@@ -1240,7 +1392,7 @@ public final class Llama implements LanguageModel {
         cache.reserve(steps, s[0], s[1], s[2], this::typeOf, this::deviceOf);
     }
 
-    private volatile boolean quantizedCache;
+    private volatile int cacheBits;
 
     /**
      * Sets whether states made from now on keep their keys and values as 8-bit levels with a
@@ -1252,7 +1404,23 @@ public final class Llama implements LanguageModel {
      * @return this model
      */
     public Llama quantizeCache(boolean quantized) {
-        this.quantizedCache = quantized;
+        return quantizeCache(quantized ? 8 : 0);
+    }
+
+    /**
+     * Sets the bit width for key and value caches made from now on: {@code 0} for unquantized,
+     * {@code 8} for 8-bit per-row levels, or {@code 4} for 4-bit per-row levels (a quarter of
+     * float16's memory) with an orthogonal Walsh-Hadamard rotation on power-of-two head sizes
+     * to spread channel outliers before quantization.
+     *
+     * @param bits {@code 0}, {@code 4}, or {@code 8}
+     * @return this model
+     */
+    public Llama quantizeCache(int bits) {
+        if (bits != 0 && bits != 4 && bits != 8) {
+            throw new IllegalArgumentException("cache bits must be 0, 4, or 8, got " + bits);
+        }
+        this.cacheBits = bits;
         return this;
     }
 
@@ -1307,7 +1475,7 @@ public final class Llama implements LanguageModel {
             throw new IllegalArgumentException("sinks must be at least 0 and window at least 1, got " + sinks + ", "
                     + window);
         }
-        Cache c = new Cache(config.layers(), batch, quantizedCache && !config.extras().mla().present());
+        Cache c = new Cache(config.layers(), batch, config.extras().mla().present() ? 0 : cacheBits);
         c.sinks = sinks;
         c.window = window;
         return c;
@@ -1339,6 +1507,7 @@ public final class Llama implements LanguageModel {
         meta.put("sinks", (long) c.sinks);
         meta.put("window", (long) c.window);
         meta.put("quantized", c.quantized);
+        meta.put("quantizedBits", (long) c.kvBits);
         List<Object> next = new ArrayList<>();
         List<Object> padding = new ArrayList<>();
         for (int b = 0; b < c.next.length; b++) {
@@ -1375,7 +1544,9 @@ public final class Llama implements LanguageModel {
             List<Object> next = Json.array(meta.get("next"));
             List<Object> padding = Json.array(meta.get("padding"));
             int length = (int) Json.integer(meta, "length");
-            Cache c = new Cache(blocks.size(), next.size(), Boolean.TRUE.equals(meta.get("quantized")));
+            int kvBits = meta.containsKey("quantizedBits") ? (int) Json.integer(meta, "quantizedBits")
+                    : (Boolean.TRUE.equals(meta.get("quantized")) ? 8 : 0);
+            Cache c = new Cache(blocks.size(), next.size(), kvBits);
             c.sinks = (int) Json.integer(meta, "sinks");
             c.window = (int) Json.integer(meta, "window");
             for (int b = 0; b < next.size(); b++) {
@@ -1800,7 +1971,7 @@ public final class Llama implements LanguageModel {
 
     @Override
     public boolean readsDeviceTokens() {
-        return true;
+        return headDevice().equals(device);
     }
 
     @Override
@@ -1949,8 +2120,9 @@ public final class Llama implements LanguageModel {
                     }
                 }
                 Tensor[] h = hiddenOut == null ? null : new Tensor[1];
-                Tensor out = readAtOnce(cache, part, pad, everyStep, h);
-                if (everyStep || to == steps) {
+                boolean computeLogits = everyStep || to == steps;
+                Tensor out = readAtOnce(cache, part, pad, everyStep, computeLogits, h);
+                if (computeLogits) {
                     outs.add(out);
                 }
                 if (h != null) {
@@ -1962,34 +2134,40 @@ public final class Llama implements LanguageModel {
             }
             return outs.size() == 1 ? outs.getFirst() : Tensor.concat(1, outs.toArray(Tensor[]::new));
         }
-        return readAtOnce(cache, tokens, padding, everyStep, hiddenOut);
+        return readAtOnce(cache, tokens, padding, everyStep, true, hiddenOut);
     }
 
     private Tensor readAtOnce(Cache cache, int[][] tokens, boolean[][] padding, boolean everyStep,
-            Tensor[] hiddenOut) {
+            boolean computeLogits, Tensor[] hiddenOut) {
         int batch = tokens.length;
         int steps = tokens[0].length;
         if (batch != cache.next.length) {
             throw new IllegalArgumentException("the state holds " + cache.next.length + " sequences, got " + batch);
         }
         reserve(cache, steps);
+        int[] start = cache.next.clone();
         int[][] positions = new int[batch][steps];
         boolean[][] keysPad = new boolean[batch][];
+        boolean hasPadding = false;
         for (int b = 0; b < batch; b++) {
             keysPad[b] = java.util.Arrays.copyOf(cache.padding[b], cache.length + steps);
+            for (int k = 0; k < cache.length; k++) {
+                if (keysPad[b][k]) {
+                    hasPadding = true;
+                }
+            }
             for (int t = 0; t < steps; t++) {
                 boolean pad = padding != null && padding[b][t];
                 keysPad[b][cache.length + t] = pad;
+                if (pad) {
+                    hasPadding = true;
+                }
                 positions[b][t] = pad ? 1 : cache.next[b]++;
             }
         }
         // 3D positions: images move the next position by their larger side, not their size
         int[][][] multi = null;
         if (ropeSections != null) {
-            int[] start = new int[batch];
-            for (int b = 0; b < batch; b++) {
-                start[b] = cache.next[b] - steps;
-            }
             if (insert != null && insert.grids != null) {
                 multi = gridPositions(tokens, start);
                 for (int b = 0; b < batch; b++) {
@@ -1997,35 +2175,57 @@ public final class Llama implements LanguageModel {
                 }
             }
         }
-        // causal, padding and the buffer's unused end: [batch, 1, steps, capacity]; one per window
+        // causal, padding and the buffer's unused end: [batch, 1, steps, capacity]; one per window.
+        // Without padding, sliding windows, bidirectional runs, MLA, or attention softcap, attention
+        // reads the active prefix directly via Tensor.attention(..., cache.length + steps) with no mask.
         int[][] runs = runs(tokens);
+        boolean alwaysMask = hasPadding || runs != null || config.extras().mla().present()
+                || config.extras().attentionSoftcap() > 0;
         Tensor[] masks = new Tensor[blocks.size()];
         Map<String, Tensor> byWindow = new java.util.HashMap<>();
         for (int l = 0; l < masks.length; l++) {
             int window = windowOf(l);
+            if (!alwaysMask && window == 0) {
+                continue;
+            }
             Device d = deviceOf(l);
             DType t = typeOf(l);
             masks[l] = byWindow.computeIfAbsent(window + " " + d + " " + t,
                     k -> cacheMask(cache, keysPad, steps, window, d, t, runs));
         }
-        Var[] hidden = new Var[1];
+        Var x;
         multiPositions = multi;
-        Var logits;
         try {
-            logits = run(tokens, positions, cache, masks, hidden, !everyStep);
+            x = hidden(tokens, positions, cache, masks);
         } finally {
             multiPositions = null;
         }
         cache.padding = keysPad;
         cache.length += steps;
-        Tensor out = everyStep ? logits.value().to(DType.FLOAT32)
-                : logits.value().reshape(batch, config.vocabSize()).to(DType.FLOAT32);   // the last step's only
-        // computed before the next step writes into the cache it read
+        Tensor out = null;
+        if (computeLogits) {
+            // slice the last step BEFORE the vocabulary projection when only next-token logits are needed
+            Var headIn = everyStep || steps == 1 ? x : x.slice(1, steps - 1, steps);
+            Var logits = softcap(head(headIn, true));
+            out = everyStep ? logits.value().to(DType.FLOAT32)
+                    : logits.value().reshape(batch, config.vocabSize()).to(DType.FLOAT32);
+        }
+        // computed before the next step writes into the cache it read, and before masks are released
         if (hiddenOut != null) {
-            hiddenOut[0] = hidden[0].value().to(DType.FLOAT32);
-            Tensor.evaluate(List.of(out, hiddenOut[0]));
-        } else {
+            hiddenOut[0] = x.value().to(DType.FLOAT32);
+            if (out != null) {
+                Tensor.evaluate(List.of(out, hiddenOut[0]));
+            } else {
+                Tensor.evaluate(List.of(hiddenOut[0]));
+            }
+        } else if (out != null) {
             Tensor.evaluate(List.of(out));
+        } else {
+            Tensor.evaluate(List.of(x.value()));
+            x.value().release();
+        }
+        for (Tensor mask : byWindow.values()) {
+            mask.release();
         }
         cache.evict();
         return out;
@@ -2213,7 +2413,8 @@ public final class Llama implements LanguageModel {
         int steps = x.shape().dim(1);
         int hd = config.headDim();
         int rotary = config.rope().dim();
-        float scale = e.queryScale() > 0 ? e.queryScale() : (float) (1 / Math.sqrt(hd));
+        float scale = qScaled != null && qScaled[l] ? 1.0f
+                : (e.queryScale() > 0 ? e.queryScale() : (float) (1 / Math.sqrt(hd)));
         Block blk = blocks.get(l);
         Device layerDev = deviceOf(l);
         Var[] xh = addNorm(x, delta, blk.attnNorm, decoding);
@@ -2251,6 +2452,12 @@ public final class Llama implements LanguageModel {
         Rope r = localRope != null && e.local(l) ? localRope : rope;
         q = rotate(r, q, positions, rotary, hd);
         k = rotate(r, k, positions, rotary, hd);
+        boolean rotateKv = cache != null && cache.kvBits == 4 && hd >= 2 && hd <= 256 && Integer.bitCount(hd) == 1;
+        if (rotateKv) {
+            q = Var.of(hadamard(q.value(), hd, false));
+            k = Var.of(hadamard(k.value(), hd, false));
+            v = Var.of(hadamard(v.value(), hd, false));
+        }
         boolean causal = steps > 1;
         if (cache != null) {
             cache.keys[l].write(2, cache.length, k.value());
@@ -2260,16 +2467,48 @@ public final class Llama implements LanguageModel {
             q = Var.of(q.value());   // decoding has no gradients: lets the fused kernel take the mask
         }
         Tensor bias = masks[l];
-        if (bias == null && e.attentionSoftcap() > 0 && causal) {
-            bias = Functional.causalMask(steps, k.shape().dim(2), layerDev).to(typeOf(l));
+        Var a;
+        if (cache != null && bias == null) {
+            int activeKeys = cache.length + steps;
+            boolean fusedPrefix = q.value().dtype() == cache.keys[l].dtype()
+                    && (cache.quantized ? Tensor.hasAttentionWithBias(q.value(), cache.keys[l], cache.values[l])
+                            : Tensor.hasAttention(q.value(), cache.keys[l], cache.values[l], false));
+            if (fusedPrefix) {
+                Tensor[] res = Tensor.attention(q.value(), cache.keys[l], cache.values[l], scale, causal, activeKeys);
+                if (blk.sinks != null) {
+                    DType acc = res[0].dtype() == DType.FLOAT64 ? DType.FLOAT64 : DType.FLOAT32;
+                    Tensor sink = blk.sinks.value().to(acc).reshape(1, config.heads(), 1);
+                    Tensor keep = res[1].to(acc).sub(sink).sigmoid()
+                            .reshape(batch, config.heads(), steps, 1).to(res[0].dtype());
+                    a = Var.of(res[0].mul(keep));
+                } else {
+                    a = Var.of(res[0]);
+                }
+            } else {
+                Var ks = Var.of(cache.keys[l].slice(2, 0, activeKeys));
+                Var vs = Var.of(cache.values[l].slice(2, 0, activeKeys));
+                if (blk.sinks != null) {
+                    Tensor cm = causal ? Functional.causalMask(steps, activeKeys, layerDev).to(typeOf(l)) : null;
+                    a = Functional.sinkAttention(q, ks, vs, cm, scale, Var.of(blk.sinks.value()));
+                } else {
+                    a = Functional.attention(q, ks, vs, causal, scale);
+                }
+            }
+        } else {
+            if (bias == null && e.attentionSoftcap() > 0 && causal) {
+                bias = Functional.causalMask(steps, k.shape().dim(2), layerDev).to(typeOf(l));
+            }
+            if (bias == null && blk.sinks != null && causal) {
+                bias = Functional.causalMask(steps, k.shape().dim(2), layerDev).to(typeOf(l));
+            }
+            a = blk.sinks != null ? Functional.sinkAttention(q, k, v, bias, scale, Var.of(blk.sinks.value()))
+                    : e.attentionSoftcap() > 0 ? Functional.softCappedAttention(q, k, v, bias, scale, e.attentionSoftcap())
+                    : bias != null ? Functional.attention(q, k, v, bias, scale, 0, null)
+                    : Functional.attention(q, k, v, causal, scale);
         }
-        if (bias == null && blk.sinks != null && causal) {
-            bias = Functional.causalMask(steps, k.shape().dim(2), layerDev).to(typeOf(l));
+        if (rotateKv) {
+            a = Var.of(hadamard(a.value(), hd, true));
         }
-        Var a = blk.sinks != null ? Functional.sinkAttention(q, k, v, bias, scale, Var.of(blk.sinks.value()))
-                : e.attentionSoftcap() > 0 ? Functional.softCappedAttention(q, k, v, bias, scale, e.attentionSoftcap())
-                : bias != null ? Functional.attention(q, k, v, bias, scale, 0, null)
-                : Functional.attention(q, k, v, causal, scale);
         a = a.permute(0, 2, 1, 3).reshape(batch, steps, config.heads() * hd);
         Var attn = blk.o.apply(a);
         if (blk.postAttnNorm != null) {
@@ -2440,6 +2679,9 @@ public final class Llama implements LanguageModel {
         return this;
     }
 
+    /** Cached host copies of MoE routing bias vectors, keyed by their tensor. */
+    private final Map<Tensor, float[]> choiceBiases = new java.util.concurrent.ConcurrentHashMap<>();
+
     /**
      * A mixture of experts over {@code h} {@code [batch, steps, hidden]}: the router's scores
      * pick each token's experts on the host, each expert runs once on its tokens, and a
@@ -2468,8 +2710,9 @@ public final class Llama implements LanguageModel {
         if (split && m.sharedGate() != null) {
             shared = sharedExpert(m, flat);
         }
-        int[] chosen = Functional.chooseExperts(probs.value().toArray(),
-                m.choiceBias() == null ? null : m.choiceBias().value().toArray(), n, count, k, groups(routing));
+        float[] bias = m.choiceBias() == null ? null
+                : choiceBiases.computeIfAbsent(m.choiceBias().value(), Tensor::toArray);
+        int[] chosen = Functional.chooseExperts(probs.value().toArray(), bias, n, count, k, groups(routing));
         int[] picked = new int[n * k];
         for (int i = 0; i < picked.length; i++) {
             picked[i] = i / k * count + chosen[i];
@@ -2524,19 +2767,83 @@ public final class Llama implements LanguageModel {
      * back. One wait for the GPU per block, where routing there and copying the tokens took
      * two. The shared expert stays on the model's device, queued first.
      */
+    private static final boolean MOE_PROFILE = Boolean.getBoolean("brainiac.llm.moeProfile");
+    private static final long[] MOE_NS = new long[16];
+    static {
+        if (MOE_PROFILE) {
+            Runtime.getRuntime().addShutdownHook(new Thread(() -> {
+                System.err.printf(java.util.Locale.ROOT,
+                        "MOE_PROFILE (ms):%n"
+                        + "  prefill (n>1): calls=%d toHome=%.1f router=%.1f gpuCache=%.1f readAhead=%.1f prefetch=%.1f cpuExperts=%.1f toDev=%.1f%n"
+                        + "  decode  (n=1): calls=%d toHome=%.1f router=%.1f gpuCache=%.1f readAhead=%.1f prefetch=%.1f cpuExperts=%.1f toDev=%.1f%n",
+                        MOE_NS[0], MOE_NS[1] / 1e6, MOE_NS[2] / 1e6, MOE_NS[3] / 1e6, MOE_NS[4] / 1e6,
+                        MOE_NS[5] / 1e6, MOE_NS[6] / 1e6, MOE_NS[7] / 1e6,
+                        MOE_NS[8], MOE_NS[9] / 1e6, MOE_NS[10] / 1e6, MOE_NS[11] / 1e6, MOE_NS[12] / 1e6,
+                        MOE_NS[13] / 1e6, MOE_NS[14] / 1e6, MOE_NS[15] / 1e6);
+            }));
+        }
+    }
+
     private Var expertsAtHome(Experts m, Var flat, Device home) {
         LlamaConfig.Moe moe = config.extras().moe();
         LlamaConfig.Routing routing = moe.routing();
         int n = flat.shape().dim(0);
+        int pOff = n == 1 ? 8 : 0;
+        long t0 = MOE_PROFILE ? System.nanoTime() : 0;
+        if (MOE_PROFILE) MOE_NS[pOff]++;
         int count = moe.experts();
         int k = moe.perToken();
         Device dev = flat.value().device();
         Var shared = m.sharedGate() == null ? null : sharedExpert(m, flat);
-        Tensor x = flat.value().to(home).to(DType.FLOAT32);
-        Router r = routers.computeIfAbsent(m, e -> new Router(e.router(), home, e.choiceBias()));
-        float[] p = scores(apply(r.linear, x).to(DType.FLOAT32).toArray(), n, count, routing.sigmoid());
-        int[] chosen = Functional.chooseExperts(p, r.choiceBias, n, count, k, groups(routing));
-        readAhead(m, x, chosen, home);
+        boolean gpuRoute = home.equals(Device.cpu()) && m.router().weight.value().device().equals(dev);
+        Experts next = READ_AHEAD && n <= 4 ? nextExperts(m) : null;
+        boolean gpuNextRoute = gpuRoute && next != null && next.gate()[0].mapped != null
+                && next.router().weight.value().device().equals(dev);
+        Tensor x;
+        float[] p;
+        float[] nextP = null;
+        long t1;
+        if (gpuRoute) {
+            int hidden = flat.shape().dim(1);
+            Tensor xF32 = flat.value().dtype() == DType.FLOAT32 ? flat.value() : flat.value().to(DType.FLOAT32);
+            Tensor rLogits = apply(m.router(), flat.value()).to(DType.FLOAT32);
+            Tensor packed;
+            if (gpuNextRoute) {
+                Tensor nLogits = apply(next.router(), flat.value()).to(DType.FLOAT32);
+                packed = Tensor.concat(-1, xF32, rLogits, nLogits);
+            } else {
+                packed = Tensor.concat(-1, xF32, rLogits);
+            }
+            float[] all = packed.to(home).toArray();
+            t1 = MOE_PROFILE ? System.nanoTime() : 0;
+            if (MOE_PROFILE) MOE_NS[pOff + 1] += t1 - t0;
+            int stride = hidden + count + (gpuNextRoute ? count : 0);
+            float[] xArr = new float[n * hidden];
+            float[] rArr = new float[n * count];
+            float[] nArr = gpuNextRoute ? new float[n * count] : null;
+            for (int t = 0; t < n; t++) {
+                int base = t * stride;
+                System.arraycopy(all, base, xArr, t * hidden, hidden);
+                System.arraycopy(all, base + hidden, rArr, t * count, count);
+                if (nArr != null) {
+                    System.arraycopy(all, base + hidden + count, nArr, t * count, count);
+                }
+            }
+            x = Tensor.of(Shape.of(n, hidden), xArr, home);
+            p = scores(rArr, n, count, routing.sigmoid());
+            if (nArr != null) {
+                nextP = scores(nArr, n, count, routing.sigmoid());
+            }
+        } else {
+            x = flat.value().to(home).to(DType.FLOAT32);
+            t1 = MOE_PROFILE ? System.nanoTime() : 0;
+            if (MOE_PROFILE) MOE_NS[pOff + 1] += t1 - t0;
+            Router r = routers.computeIfAbsent(m, e -> new Router(e.router(), home, e.choiceBias()));
+            p = scores(apply(r.linear, x).to(DType.FLOAT32).toArray(), n, count, routing.sigmoid());
+        }
+        float[] choiceBias = m.choiceBias() == null ? null
+                : choiceBiases.computeIfAbsent(m.choiceBias().value(), Tensor::toArray);
+        int[] chosen = Functional.chooseExperts(p, choiceBias, n, count, k, groups(routing));
         float[] w = new float[n * k];
         for (int t = 0; t < n; t++) {
             double total = 0;
@@ -2552,45 +2859,113 @@ public final class Llama implements LanguageModel {
                 w[t * k + j] *= routing.scale();
             }
         }
-        // experts with a copy here run here, queued before the rest start on the CPU
+        long t2 = MOE_PROFILE ? System.nanoTime() : 0;
+        if (MOE_PROFILE) MOE_NS[pOff + 2] += t2 - t1;
+        // experts with a copy here run here, queued and flushed BEFORE readAhead/prefetch/CPU work
         int[] rest = chosen;
         Tensor near = null;
+        boolean anyCold = true;
         HotCache<ExpertKey, Linear[]> cache = dev.equals(cacheDevice) ? expertCache : null;
         if (cache != null) {
-            rest = chosen.clone();
-            Map<Integer, List<Integer>> slots = new java.util.TreeMap<>();
-            for (int i = 0; i < chosen.length; i++) {
-                slots.computeIfAbsent(chosen[i], e -> new ArrayList<>()).add(i);
-            }
             Tensor xd = flat.value();
-            for (Map.Entry<Integer, List<Integer>> e : slots.entrySet()) {
-                Linear[] copy = cache.use(new ExpertKey(m, e.getKey()), e.getValue().size());
-                if (copy == null) {
-                    continue;
+            if (n == 1) {
+                rest = chosen.clone();
+                anyCold = false;
+                for (int j = 0; j < k; j++) {
+                    Linear[] copy = cache.use(new ExpertKey(m, chosen[j]), 1);
+                    if (copy == null) {
+                        anyCold = true;
+                        continue;
+                    }
+                    rest[j] = -1;
+                    Tensor ye = apply(copy[2], gated(apply(copy[0], xd), apply(copy[1], xd))).mul(w[j]);
+                    near = near == null ? ye : near.add(ye);
                 }
-                int[] rows = new int[e.getValue().size()];
-                float[] ws = new float[rows.length];
-                for (int j = 0; j < rows.length; j++) {
-                    int slot = e.getValue().get(j);
-                    rows[j] = slot / k;
-                    ws[j] = w[slot];
-                    rest[slot] = -1;
+            } else {
+                rest = chosen.clone();
+                Map<Integer, List<Integer>> slots = new java.util.TreeMap<>();
+                for (int i = 0; i < chosen.length; i++) {
+                    slots.computeIfAbsent(chosen[i], e -> new ArrayList<>()).add(i);
                 }
-                Tensor xe = n == 1 ? xd : xd.gather(0, indices(rows, dev));
-                Tensor ye = apply(copy[2], gated(apply(copy[0], xe), apply(copy[1], xe)));
-                ye = ye.mul(Tensor.of(Shape.of(rows.length, 1), ws, dev).to(ye.dtype()));
-                if (n != 1) {
+                for (Map.Entry<Integer, List<Integer>> e : slots.entrySet()) {
+                    Linear[] copy = cache.use(new ExpertKey(m, e.getKey()), e.getValue().size());
+                    if (copy == null) {
+                        continue;
+                    }
+                    int[] rows = new int[e.getValue().size()];
+                    float[] ws = new float[rows.length];
+                    for (int j = 0; j < rows.length; j++) {
+                        int slot = e.getValue().get(j);
+                        rows[j] = slot / k;
+                        ws[j] = w[slot];
+                        rest[slot] = -1;
+                    }
+                    Tensor xe = xd.gather(0, indices(rows, dev));
+                    Tensor ye = apply(copy[2], gated(apply(copy[0], xe), apply(copy[1], xe)));
+                    ye = ye.mul(Tensor.of(Shape.of(rows.length, 1), ws, dev).to(ye.dtype()));
                     ye = ye.scatterAdd(0, indices(rows, dev), n);
+                    near = near == null ? ye : near.add(ye);
                 }
-                near = near == null ? ye : near.add(ye);
+                anyCold = java.util.Arrays.stream(rest).anyMatch(e -> e >= 0);
             }
         }
+        if (near != null) {
+            // submit GPU-cached expert work before readAhead/prefetch/CPU work so GPU and CPU/IO overlap
+            Tensor.evaluate(List.of(near));
+            dev.flush();
+        }
+        long t3 = MOE_PROFILE ? System.nanoTime() : 0;
+        if (MOE_PROFILE) MOE_NS[pOff + 3] += t3 - t2;
+        readAhead(m, x, nextP, chosen, home);
+        long t4 = MOE_PROFILE ? System.nanoTime() : 0;
+        if (MOE_PROFILE) MOE_NS[pOff + 4] += t4 - t3;
         Var out = null;
-        if (near == null || java.util.Arrays.stream(rest).anyMatch(e -> e >= 0)) {
+        if (anyCold) {
             prefetch(m, rest);
-            Tensor y = Functional.routedExpertsAtOnce(x, rest, w, k, e -> xe -> apply(m.down()[e],
-                    gated(apply(m.gate()[e], xe), apply(m.up()[e], xe))));
+            long t5 = MOE_PROFILE ? System.nanoTime() : 0;
+            if (MOE_PROFILE) MOE_NS[pOff + 5] += t5 - t4;
+            boolean fuseCpu = home.equals(Device.cpu())
+                    && (moe.swigluLimit() > 0 || config.extras().activation() == ActivationOp.SILU);
+            Tensor y;
+            if (n == 1 && fuseCpu) {
+                float[] sum = null;
+                int outDim = 0;
+                for (int s = 0; s < k; s++) {
+                    int e = rest[s];
+                    if (e < 0) {
+                        continue;
+                    }
+                    Tensor h = gatedLinearCpu(x, m.gate()[e], m.up()[e]);
+                    Linear down = m.down()[e];
+                    float[] vals = h.matmul(down.weight.value()).toArray();
+                    float[] db = down.bias == null ? null
+                            : cpuBiases.computeIfAbsent(down.bias.value(), Tensor::toArray);
+                    float ws = w[s];
+                    if (sum == null) {
+                        outDim = vals.length;
+                        sum = new float[outDim];
+                    }
+                    if (db != null) {
+                        for (int c = 0; c < outDim; c++) {
+                            sum[c] = Math.fma(ws, vals[c] + db[c], sum[c]);
+                        }
+                    } else {
+                        for (int c = 0; c < outDim; c++) {
+                            sum[c] = Math.fma(ws, vals[c], sum[c]);
+                        }
+                    }
+                }
+                y = Tensor.of(Shape.of(1, outDim), sum, home);
+            } else {
+                y = Functional.routedExpertsAtOnce(x, rest, w, k, e -> xe -> fuseCpu
+                        ? downLinearCpu(gatedLinearCpu(xe, m.gate()[e], m.up()[e]), m.down()[e])
+                        : apply(m.down()[e], gated(apply(m.gate()[e], xe), apply(m.up()[e], xe))));
+            }
+            long t6 = MOE_PROFILE ? System.nanoTime() : 0;
+            if (MOE_PROFILE) MOE_NS[pOff + 6] += t6 - t5;
             out = Var.of(y.to(dev).to(flat.value().dtype()));
+            long t7 = MOE_PROFILE ? System.nanoTime() : 0;
+            if (MOE_PROFILE) MOE_NS[pOff + 7] += t7 - t6;
         }
         if (near != null) {
             Var v = Var.of(near.to(flat.value().dtype()));
@@ -2761,9 +3136,105 @@ public final class Llama implements LanguageModel {
     /** Copies of the routers of blocks whose experts are elsewhere, made on first use. */
     private final Map<Experts, Router> routers = new java.util.concurrent.ConcurrentHashMap<>();
 
+    /** Cached host copies of CPU expert bias vectors, keyed by their tensor. */
+    private final Map<Tensor, float[]> cpuBiases = new java.util.concurrent.ConcurrentHashMap<>();
+
+    /** Cached float32 CPU bias tensors for fused packed gated matmul. */
+    private final Map<Tensor, Tensor> cpuBiasTensors = new java.util.concurrent.ConcurrentHashMap<>();
+
+    /** Fuses gate/up projections, bias addition, and SwiGLU/clipped-SwiGLU into one parallel CPU pass. */
+    private Tensor gatedLinearCpu(Tensor xe, Linear gate, Linear up) {
+        float limit = config.extras().moe().swigluLimit();
+        Tensor gw = gate.weight.value();
+        Tensor uw = up.weight.value();
+        if (xe.hasMatmulPackedGated() && gw.isPacked() && uw.isPacked()) {
+            Tensor gb = gate.bias == null ? null : cpuBiasTensors.computeIfAbsent(gate.bias.value(),
+                    t -> t.dtype() == DType.FLOAT32 ? t : t.to(DType.FLOAT32));
+            Tensor ub = up.bias == null ? null : cpuBiasTensors.computeIfAbsent(up.bias.value(),
+                    t -> t.dtype() == DType.FLOAT32 ? t : t.to(DType.FLOAT32));
+            return xe.matmulPackedGated(gw, gb, uw, ub, limit);
+        }
+        Tensor gt = xe.matmul(gw);
+        Tensor ut = xe.matmul(uw);
+        float[] g = gt.toArray();
+        float[] u = ut.toArray();
+        float[] gb = gate.bias == null ? null : cpuBiases.computeIfAbsent(gate.bias.value(), Tensor::toArray);
+        float[] ub = up.bias == null ? null : cpuBiases.computeIfAbsent(up.bias.value(), Tensor::toArray);
+        int cols = gt.shape().dim(1);
+        int rows = gt.shape().dim(0);
+        float[] out = new float[g.length];
+        if (limit > 0) {
+            for (int r = 0; r < rows; r++) {
+                int base = r * cols;
+                for (int i = 0; i < cols; i++) {
+                    float gv = g[base + i] + (gb == null ? 0f : gb[i]);
+                    if (gv > limit) {
+                        gv = limit;
+                    }
+                    float uv = u[base + i] + (ub == null ? 0f : ub[i]);
+                    if (uv < -limit) {
+                        uv = -limit;
+                    } else if (uv > limit) {
+                        uv = limit;
+                    }
+                    out[base + i] = (uv + 1f) * (gv / (1f + (float) Math.exp(-1.702f * gv)));
+                }
+            }
+        } else {
+            for (int r = 0; r < rows; r++) {
+                int base = r * cols;
+                for (int i = 0; i < cols; i++) {
+                    float gv = g[base + i] + (gb == null ? 0f : gb[i]);
+                    float uv = u[base + i] + (ub == null ? 0f : ub[i]);
+                    out[base + i] = (gv / (1f + (float) Math.exp(-gv))) * uv;
+                }
+            }
+        }
+        return Tensor.of(gt.shape(), out, Device.cpu());
+    }
+
+    /** Down projection on CPU with bias fused directly into a single pass without a separate Tensor.add dispatch. */
+    private Tensor downLinearCpu(Tensor xe, Linear down) {
+        Tensor y = xe.matmul(down.weight.value());
+        if (down.bias == null) {
+            return y;
+        }
+        float[] vals = y.toArray();
+        float[] db = cpuBiases.computeIfAbsent(down.bias.value(), Tensor::toArray);
+        int cols = db.length;
+        int rows = vals.length / cols;
+        for (int r = 0; r < rows; r++) {
+            int base = r * cols;
+            for (int c = 0; c < cols; c++) {
+                vals[base + c] += db[c];
+            }
+        }
+        return Tensor.of(y.shape(), vals, Device.cpu());
+    }
+
     /** As {@link #gated(Var, Var)}, on plain tensors. */
     private Tensor gated(Tensor gate, Tensor up) {
         float limit = config.extras().moe().swigluLimit();
+        if (gate.device().equals(Device.cpu())) {
+            float[] g = gate.to(DType.FLOAT32).toArray();
+            float[] u = up.to(DType.FLOAT32).toArray();
+            float[] out = new float[g.length];
+            if (limit > 0) {
+                for (int i = 0; i < g.length; i++) {
+                    float gv = Math.min(g[i], limit);
+                    float uv = Math.max(-limit, Math.min(limit, u[i])) + 1f;
+                    out[i] = uv * (gv / (1f + (float) Math.exp(-1.702f * gv)));
+                }
+                return Tensor.of(gate.shape(), out, Device.cpu());
+            }
+            if (config.extras().activation() == ActivationOp.SILU) {
+                for (int i = 0; i < g.length; i++) {
+                    float gv = g[i];
+                    out[i] = (gv / (1f + (float) Math.exp(-gv))) * u[i];
+                }
+                return Tensor.of(gate.shape(), out, Device.cpu());
+            }
+        }
         if (limit > 0) {
             Tensor g = gate.minimum(limit);
             return up.clamp(-limit, limit).add(1f).mul(g.mul(g.mul(1.702f).sigmoid()));
@@ -2794,7 +3265,7 @@ public final class Llama implements LanguageModel {
      * for experts read when chosen. Only while decoding a few tokens at once, where a step
      * waits on a few experts; {@code -Dbrainiac.expertReadAhead=false} turns it off.
      */
-    private void readAhead(Experts m, Tensor x, int[] chosen, Device home) {
+    private void readAhead(Experts m, Tensor x, float[] nextP, int[] chosen, Device home) {
         int[] guess = guessed.remove(m);
         if (guess != null) {
             boolean[] was = new boolean[m.gate().length];
@@ -2816,9 +3287,18 @@ public final class Llama implements LanguageModel {
         LlamaConfig.Moe moe = config.extras().moe();
         LlamaConfig.Routing routing = moe.routing();
         int count = moe.experts();
-        Router r = routers.computeIfAbsent(next, e -> new Router(e.router(), home, e.choiceBias()));
-        float[] p = scores(apply(r.linear, x).to(DType.FLOAT32).toArray(), n, count, routing.sigmoid());
-        int[] g = Functional.chooseExperts(p, r.choiceBias, n, count, moe.perToken(), groups(routing));
+        float[] p;
+        float[] nextBias;
+        if (nextP != null) {
+            p = nextP;
+            nextBias = next.choiceBias() == null ? null
+                    : choiceBiases.computeIfAbsent(next.choiceBias().value(), Tensor::toArray);
+        } else {
+            Router r = routers.computeIfAbsent(next, e -> new Router(e.router(), home, e.choiceBias()));
+            p = scores(apply(r.linear, x).to(DType.FLOAT32).toArray(), n, count, routing.sigmoid());
+            nextBias = r.choiceBias;
+        }
+        int[] g = Functional.chooseExperts(p, nextBias, n, count, moe.perToken(), groups(routing));
         guessed.put(next, g);
         List<GgmlBlocks> used = new ArrayList<>();
         boolean[] seen = new boolean[count];
@@ -3239,6 +3719,167 @@ public final class Llama implements LanguageModel {
         }
         Tensor.evaluate(weights);
         return this;
+    }
+
+    /**
+     * Folds RMSNorm weights ({@code attnNorm}, {@code ffnNorm}, and untied {@code norm}) and the
+     * attention query scale ({@code 1 / sqrt(headDim)} or {@code queryScale}) algebraically into
+     * the adjacent dense projection weights for inference. Packed weights, MoE blocks, latent
+     * attention norms, LoRA projections, tied output heads, and QK-normed query scales are left
+     * untouched. Calling this method is idempotent and works either before or after
+     * {@link #fuseProjections()} and before {@link #quantizeWeights(int, int)}.
+     *
+     * @return this model
+     */
+    public Llama foldNorms() {
+        LlamaConfig.Extras e = config.extras();
+        int hd = config.headDim();
+        float qScale = e.queryScale() > 0 ? e.queryScale() : (float) (1 / Math.sqrt(hd));
+        if (qScaled == null) {
+            qScaled = new boolean[blocks.size()];
+        }
+        String post = e.postNorms() ? "pre_feedforward_layernorm" : "post_attention_layernorm";
+        for (int i = 0; i < blocks.size(); i++) {
+            Block b = blocks.get(i);
+            String p = "model.layers." + i + ".";
+            Fused f = fused == null ? null : fused[i];
+            Var attnNorm = b.attnNorm;
+            Var ffnNorm = b.ffnNorm;
+
+            // 1. Fold attnNorm into dense qkv (or q, k, v)
+            if (attnNorm != null && b.latent == null) {
+                if (f != null && f.qkv() != null) {
+                    if (foldable(f.qkv())) {
+                        foldInputScale(f.qkv(), p + "self_attn.qkv_proj", attnNorm.value());
+                        attnNorm.value().release();
+                        named.remove(p + "input_layernorm.weight");
+                        attnNorm = null;
+                    }
+                } else if (foldable(b.q) && foldable(b.k) && foldable(b.v)) {
+                    Tensor g = attnNorm.value();
+                    foldInputScale(b.q, p + "self_attn.q_proj", g);
+                    foldInputScale(b.k, p + "self_attn.k_proj", g);
+                    foldInputScale(b.v, p + "self_attn.v_proj", g);
+                    g.release();
+                    named.remove(p + "input_layernorm.weight");
+                    attnNorm = null;
+                }
+            }
+
+            // 2. Fold query scale 1/sqrt(hd) into dense q (or q slice of qkv) when qNorm is absent
+            if (!qScaled[i] && b.latent == null && b.qNorm == null && qScale != 1.0f) {
+                if (f != null && f.qkv() != null) {
+                    if (foldable(f.qkv())) {
+                        foldOutputScale(f.qkv(), p + "self_attn.qkv_proj", config.heads() * hd, qScale);
+                        qScaled[i] = true;
+                    }
+                } else if (foldable(b.q)) {
+                    foldOutputScale(b.q, p + "self_attn.q_proj", config.heads() * hd, qScale);
+                    qScaled[i] = true;
+                }
+            }
+
+            // 3. Fold ffnNorm into dense gateUp (or gate, up)
+            if (ffnNorm != null && b.experts == null) {
+                if (f != null && f.gateUp() != null) {
+                    if (foldable(f.gateUp())) {
+                        foldInputScale(f.gateUp(), p + "mlp.gate_up_proj", ffnNorm.value());
+                        ffnNorm.value().release();
+                        named.remove(p + post + ".weight");
+                        ffnNorm = null;
+                    }
+                } else if (foldable(b.gate) && foldable(b.up)) {
+                    Tensor g = ffnNorm.value();
+                    foldInputScale(b.gate, p + "mlp.gate_proj", g);
+                    foldInputScale(b.up, p + "mlp.up_proj", g);
+                    g.release();
+                    named.remove(p + post + ".weight");
+                    ffnNorm = null;
+                }
+            }
+
+            if (attnNorm != b.attnNorm || ffnNorm != b.ffnNorm) {
+                blocks.set(i, new Block(attnNorm, b.q, b.k, b.v, b.o, ffnNorm, b.gate, b.up, b.down,
+                        b.qNorm, b.kNorm, b.postAttnNorm, b.postFfnNorm, b.experts, b.latent, b.sinks));
+            }
+        }
+        // 4. Fold final norm into untied dense lmHead
+        if (norm != null && !config.tieEmbeddings() && foldable(lmHead)) {
+            foldInputScale(lmHead, "lm_head", norm.value());
+            norm.value().release();
+            named.remove("model.norm.weight");
+            norm = null;
+        }
+        return this;
+    }
+
+    private static boolean foldable(Linear l) {
+        return l != null && l.weight != null && !l.weight.value().isPacked() && l.mapped == null && l.loraA == null;
+    }
+
+    /** Multiplies each input row {@code r} of {@code l.weight} {@code [in, out]} by {@code scale[r]}. */
+    private void foldInputScale(Linear l, String name, Tensor scale) {
+        Tensor w = l.weight.value();
+        Tensor gDev = scale.to(w.device());
+        Tensor g32 = gDev.to(DType.FLOAT32);
+        Tensor folded = w.to(DType.FLOAT32).mul(g32.reshape(scale.shape().dim(0), 1)).to(w.dtype());
+        Tensor.evaluate(List.of(folded));
+        if (g32 != gDev) {
+            g32.release();
+        }
+        if (gDev != scale) {
+            gDev.release();
+        }
+        w.release();
+        l.weight = Var.of(folded);
+        if (named.containsKey(name + ".weight")) {
+            named.put(name + ".weight", l.weight);
+        }
+    }
+
+    /** Multiplies the first {@code firstCols} output columns of {@code l.weight} (and {@code l.bias}) by {@code factor}. */
+    private void foldOutputScale(Linear l, String name, int firstCols, float factor) {
+        Tensor w = l.weight.value();
+        int outCols = w.shape().dim(1);
+        Tensor folded;
+        if (firstCols == outCols) {
+            folded = w.to(DType.FLOAT32).mul(factor).to(w.dtype());
+            Tensor.evaluate(List.of(folded));
+        } else {
+            float[] mask = new float[outCols];
+            java.util.Arrays.fill(mask, 0, firstCols, factor);
+            java.util.Arrays.fill(mask, firstCols, outCols, 1.0f);
+            Tensor colScale = Tensor.of(Shape.of(1, outCols), mask).to(w.device());
+            folded = w.to(DType.FLOAT32).mul(colScale).to(w.dtype());
+            Tensor.evaluate(List.of(folded));
+            colScale.release();
+        }
+        w.release();
+        l.weight = Var.of(folded);
+        if (named.containsKey(name + ".weight")) {
+            named.put(name + ".weight", l.weight);
+        }
+        if (l.bias != null) {
+            Tensor b = l.bias.value();
+            Tensor foldedBias;
+            if (firstCols == outCols) {
+                foldedBias = b.to(DType.FLOAT32).mul(factor).to(b.dtype());
+                Tensor.evaluate(List.of(foldedBias));
+            } else {
+                float[] mask = new float[outCols];
+                java.util.Arrays.fill(mask, 0, firstCols, factor);
+                java.util.Arrays.fill(mask, firstCols, outCols, 1.0f);
+                Tensor colScale = Tensor.of(Shape.of(outCols), mask).to(b.device());
+                foldedBias = b.to(DType.FLOAT32).mul(colScale).to(b.dtype());
+                Tensor.evaluate(List.of(foldedBias));
+                colScale.release();
+            }
+            b.release();
+            l.bias = Var.of(foldedBias);
+            if (named.containsKey(name + ".bias")) {
+                named.put(name + ".bias", l.bias);
+            }
+        }
     }
 
     /** One projection from several with the same input, or null if they cannot be joined. */

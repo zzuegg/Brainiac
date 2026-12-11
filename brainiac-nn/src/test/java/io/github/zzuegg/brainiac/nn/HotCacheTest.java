@@ -22,6 +22,23 @@ class HotCacheTest {
     }
 
     @Test
+    void peekReturnsTheHeldCopyWithoutCountingAUse() {
+        HotCache<String, String> c = new HotCache<>(10, k -> 10, k -> "copy of " + k, k -> { }, 100, 100, 100);
+        c.use("a", 1);
+        c.use("b", 4);
+        assertNull(c.peek("b"));
+        c.refresh();
+        c.use("a", 1);
+        assertEquals("copy of b", c.peek("b"));
+        assertNull(c.peek("a"));
+        for (int i = 0; i < 20; i++) {
+            c.peek("a");
+        }
+        c.refresh();
+        assertEquals("copy of b", c.peek("b"), "peeks do not count");
+    }
+
+    @Test
     void fillsWithTheMostUsedAfterTheWarmup() {
         HotCache<String, String> c = cache(20, 6, 1000, 0);
         assertNull(c.use("a", 3));

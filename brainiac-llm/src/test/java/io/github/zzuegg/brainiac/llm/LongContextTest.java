@@ -128,4 +128,37 @@ class LongContextTest {
         }
         return t;
     }
+
+    @Test
+    void ropeKeepsDoublePrecisionAtLongContextPositions() {
+        Rope.Settings s = new Rope.Settings(8, 10000, "default", 1, 1, 4, 4096, null);
+        Rope rope = new Rope(s);
+        int pos = 131_072;
+        Tensor x = Tensor.of(Shape.of(1, 1, 1, 8), new float[] {1, 1, 1, 1, 0, 0, 0, 0}, DEVICE);
+        float[] out = rope.apply(Var.of(x), new int[][] {{pos}}).value().toArray();
+        double[] inv = rope.frequencies();
+        for (int i = 0; i < 4; i++) {
+            double angle = pos * inv[i];
+            assertEquals((float) Math.cos(angle), out[i], 1e-5f, "cos[" + i + "]");
+            assertEquals((float) Math.sin(angle), out[4 + i], 1e-5f, "sin[" + i + "]");
+        }
+    }
+
+    @Test
+    void ropeAngleTableGrowsAndMatchesDirectRotation() {
+        Rope.Settings s = new Rope.Settings(16, 10000, "default", 1, 1, 4, 4096, null);
+        for (boolean interleaved : new boolean[] {false, true}) {
+            Rope rope = new Rope(s, interleaved);
+            Tensor x = Tensor.normal(Shape.of(1, 2, 5, 16), 0, 1, new SplittableRandom(7)).to(DEVICE);
+            // Position 10 crosses initial 1024 table; position 1050 forces table growth past 1024
+            for (int start : new int[] {10, 1050}) {
+                int[] pos = range(start, start + 5);
+                float[] fromTable = rope.apply(Var.of(x), new int[][] {pos}).value().toArray();
+                // Batch 2 bypasses the single-batch table and computes directly
+                Tensor x2 = Tensor.concat(0, x, x);
+                float[] direct = rope.apply(Var.of(x2), new int[][] {pos, pos}).value().toArray();
+                assertArrayEquals(Arrays.copyOf(direct, fromTable.length), fromTable, 1e-6f);
+            }
+        }
+    }
 }
