@@ -26,7 +26,9 @@ import java.util.SplittableRandom;
  * <ul>
  *   <li>attention is bidirectional: the causal mask is dropped;</li>
  *   <li>the token embedding is replaced by a new layer that maps a level's context vectors
- *       to the hidden size, plus a learned embedding per level;</li>
+ *       to the hidden size, plus a learned embedding per level, the sum RMS-normalized to
+ *       the typical size of the model's own token embeddings, so the first block sees
+ *       inputs of the scale it was trained on;</li>
  *   <li>the vocabulary head is replaced by a new layer that scores the level's codes.</li>
  * </ul>
  *
@@ -44,6 +46,7 @@ public final class PretrainedConceptTrunk implements NextConceptModel.Trunk {
     private final Dense head;
     private final boolean trainBlocks;
     private final boolean qkNorm;
+    private final float inputScale;
 
     private PretrainedConceptTrunk(Llama model, int levels, int dim, int codes, boolean trainBlocks, long seed) {
         this.config = model.config();
@@ -62,6 +65,9 @@ public final class PretrainedConceptTrunk implements NextConceptModel.Trunk {
         this.dtype = model.dtype();
         this.trainBlocks = trainBlocks;
         this.qkNorm = weights.containsKey("model.layers.0.self_attn.q_norm.weight");
+        Var embeddings = weights.get("model.embed_tokens.weight");
+        this.inputScale = embeddings == null ? 1f : Var.noGrad(() -> Var.of(embeddings.value()).to(DType.FLOAT32)
+                .square().mean().sqrt()).value().item();
         SplittableRandom r = new SplittableRandom(seed);
         this.input = new Dense(dim, config.hidden(), Activation.IDENTITY, Init.XAVIER, r);
         this.levelEmbedding = Var.param(Tensor.normal(Shape.of(levels, config.hidden()), 0, 0.02f, r));
@@ -119,7 +125,8 @@ public final class PretrainedConceptTrunk implements NextConceptModel.Trunk {
                 row[t] = t;
             }
         }
-        Var x = input.forward(context).add(levelEmbedding.slice(0, level, level + 1)).to(dtype);
+        Var x = input.forward(context).add(levelEmbedding.slice(0, level, level + 1));
+        x = x.div(x.square().mean(2, true).add(1e-6f).sqrt()).mul(inputScale).to(dtype);
         float scale = config.extras().queryScale() > 0 ? config.extras().queryScale() : (float) (1 / Math.sqrt(hd));
         for (int l = 0; l < config.layers(); l++) {
             String p = "model.layers." + l + ".";
@@ -143,6 +150,14 @@ public final class PretrainedConceptTrunk implements NextConceptModel.Trunk {
         }
         x = rmsNorm(x, w("model.norm.weight"));
         return head.forward(x.to(DType.FLOAT32));
+    }
+
+    /** @return the parameters of the new input, level and output layers only */
+    public List<Var> newParameters() {
+        List<Var> p = new ArrayList<>(input.parameters());
+        p.add(levelEmbedding);
+        p.addAll(head.parameters());
+        return p;
     }
 
     @Override

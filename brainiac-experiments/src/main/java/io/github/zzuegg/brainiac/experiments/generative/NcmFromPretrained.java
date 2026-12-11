@@ -41,7 +41,8 @@ import java.util.SplittableRandom;
  * {@code text} (a UTF-8 text file, required), {@code out} (default {@code ncm-run}),
  * {@code length} (64), {@code levels} ({@code 4,16,64}), {@code codes} (1024), {@code dim}
  * (32), {@code vocab} (8192), {@code tokenizer-steps} (3000), {@code steps} (3000),
- * {@code batch} (16), {@code lr} (1e-4), {@code train-blocks} (true), {@code baseline}
+ * {@code batch} (16), {@code lr} (1e-4, the model's own blocks), {@code lr-new} (1e-3, the new
+ * input, level and output layers), {@code train-blocks} (true), {@code baseline}
  * (true), {@code dtype} ({@code float32} or {@code bfloat16}), {@code max-chars} (50000000),
  * {@code eval-every} (500), {@code device} ({@code best}, {@code cpu} or {@code gpu}),
  * {@code seed} (1), {@code full-share} (0.5: how often the tokenizer trains on all levels
@@ -158,6 +159,7 @@ public final class NcmFromPretrained {
         int steps = Integer.parseInt(a.getOrDefault("steps", "3000"));
         int batchSize = Integer.parseInt(a.getOrDefault("batch", "16"));
         float lr = Float.parseFloat(a.getOrDefault("lr", "1e-4"));
+        float lrNew = Float.parseFloat(a.getOrDefault("lr-new", "1e-3"));
         boolean trainBlocks = Boolean.parseBoolean(a.getOrDefault("train-blocks", "true"));
         boolean baseline = Boolean.parseBoolean(a.getOrDefault("baseline", "true"));
         DType dtype = a.getOrDefault("dtype", "float32").equals("bfloat16") ? DType.BFLOAT16 : DType.FLOAT32;
@@ -222,19 +224,21 @@ public final class NcmFromPretrained {
                 return;
             }
             Map<String, NextConceptModel> models = new LinkedHashMap<>();
+            Map<String, Optimizer> optimizers = new LinkedHashMap<>();
             Llama pretrained = Llama.load(modelDir, device, dtype);
-            models.put("pretrained", NextConceptModel.pretrained(concepts,
-                    PretrainedConceptTrunk.of(pretrained, concepts, trainBlocks, seed), 0, 0.1f));
+            PretrainedConceptTrunk trunk = PretrainedConceptTrunk.of(pretrained, concepts, trainBlocks, seed);
+            models.put("pretrained", NextConceptModel.pretrained(concepts, trunk, 0, 0.1f));
+            // the new layers start from nothing and learn faster than the pretrained blocks
+            optimizers.put("pretrained", Optimizer.groups(Optimizer.adamW(lr, 0.01f),
+                    Optimizer.Group.of(trunk.newParameters(), Optimizer.adamW(lrNew, 0.01f))));
             if (baseline) {
                 Llama random = Llama.random(pretrained.config(), seed, device, dtype);
-                models.put("random init", NextConceptModel.pretrained(concepts,
-                        PretrainedConceptTrunk.of(random, concepts, true, seed), 0, 0.1f));
+                PretrainedConceptTrunk randomTrunk = PretrainedConceptTrunk.of(random, concepts, true, seed);
+                models.put("random init", NextConceptModel.pretrained(concepts, randomTrunk, 0, 0.1f));
+                optimizers.put("random init", Optimizer.groups(Optimizer.adamW(lr, 0.01f),
+                        Optimizer.Group.of(randomTrunk.newParameters(), Optimizer.adamW(lrNew, 0.01f))));
             }
             log.accept("models loaded" + memory(device));
-            Map<String, Optimizer> optimizers = new LinkedHashMap<>();
-            for (String name : models.keySet()) {
-                optimizers.put(name, Optimizer.adamW(lr, 0.01f));
-            }
             t0 = System.nanoTime();
             for (int s = 1; s <= steps; s++) {
                 int[][] x = batch(corpus.windows(), 0, split, batchSize, r);
