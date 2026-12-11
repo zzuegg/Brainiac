@@ -244,7 +244,9 @@ public final class ConceptTokenizer {
         int levelCount = levels.length;
         int[] cutoff = new int[n];
         for (int i = 0; i < n; i++) {
-            cutoff[i] = random.nextFloat() < fullShare ? levelCount : 1 + random.nextInt(levelCount);
+            // (a coin flip at the default share keeps runs from before the share was settable reproducible)
+            boolean full = fullShare == 0.5f ? random.nextBoolean() : random.nextFloat() < fullShare;
+            cutoff[i] = full ? levelCount : 1 + random.nextInt(levelCount);
         }
         Var r = encode(tokens, true);
         Var reconstruction = null;
@@ -412,5 +414,4 @@ public final class ConceptTokenizer {
             return out;
         });
     }
-
 }

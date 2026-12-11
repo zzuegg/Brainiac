@@ -8,6 +8,7 @@ import io.github.zzuegg.brainiac.io.PretrainedTokenizer;
 import io.github.zzuegg.brainiac.llm.Llama;
 import io.github.zzuegg.brainiac.tensor.DType;
 import io.github.zzuegg.brainiac.tensor.Device;
+import io.github.zzuegg.brainiac.tensor.Tensor;
 import io.github.zzuegg.brainiac.train.Optimizer;
 
 import java.io.IOException;
@@ -201,8 +202,7 @@ public final class NcmFromPretrained {
             long t0 = System.nanoTime();
             for (int s = 1; s <= tokenizerSteps; s++) {
                 ConceptTokenizer.Step step = concepts.loss(batch(corpus.windows(), 0, split, batchSize, r), r);
-                step.loss().backward();
-                tokOpt.step(concepts.parameters());
+                train(step.loss(), tokOpt, concepts.parameters());
                 if (s % 100 == 0) {
                     concepts.restartDeadCodes(batch(corpus.windows(), 0, split, Math.max(batchSize, 64), r));
                 }
@@ -235,9 +235,7 @@ public final class NcmFromPretrained {
             for (int s = 1; s <= steps; s++) {
                 int[][] x = batch(corpus.windows(), 0, split, batchSize, r);
                 for (Map.Entry<String, NextConceptModel> m : models.entrySet()) {
-                    Var loss = m.getValue().loss(x, r);
-                    loss.backward();
-                    optimizers.get(m.getKey()).step(m.getValue().parameters());
+                    train(m.getValue().loss(x, r), optimizers.get(m.getKey()), m.getValue().parameters());
                 }
                 if (s % evalEvery == 0 || s == steps) {
                     StringBuilder line = new StringBuilder("generator step " + s + ":");
@@ -256,6 +254,27 @@ public final class NcmFromPretrained {
         } catch (IOException e) {
             throw new UncheckedIOException(e);
         }
+    }
+
+    /**
+     * One optimizer step that frees the step's device memory at once, as the core trainer
+     * does: the intermediate values of the forward and backward passes and the parameter
+     * values the step replaced. Without it, GPU memory is only returned when the garbage
+     * collector happens to run.
+     */
+    private static void train(Var loss, Optimizer optimizer, List<Var> params) {
+        loss.backward();
+        List<Tensor> replaced = new ArrayList<>(params.size());
+        for (Var p : params) {
+            replaced.add(p.value());
+        }
+        optimizer.step(params);
+        loss.release();
+        List<Tensor> kept = new ArrayList<>(params.size());
+        for (Var p : params) {
+            kept.add(p.value());
+        }
+        Tensor.release(replaced, kept);
     }
 
     private static String require(Map<String, String> a, String name) {
