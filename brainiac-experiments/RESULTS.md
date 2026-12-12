@@ -1380,7 +1380,7 @@ Grammar of 576 sentences ("owl saw big rat"), 16 characters with padding; every 
 ### NcmFromPretrained (NCM generator started from Qwen2.5 0.5B)
 Sources: runs on an AMD RX 9070 XT (Vulkan, bfloat16) on 2026-12-11/12, branch `claude/project-thread-yfh07t`; one seed each, not part of the test suite.
 
-TinyStoriesV2-GPT4-valid (5.4M Qwen tokens, windows of 64, compact vocabulary 8,192). `ConceptTokenizer` levels 8/32/64, 1,024 codes of size 8 (dim 32), width 256, 20,000 steps. Generator: `PretrainedConceptTrunk` over Qwen2.5-0.5B base (bidirectional, new input, level and output layers), 3,000 steps, batch 16, against the same network from random weights.
+TinyStoriesV2-GPT4-valid (5.4M Qwen tokens, windows of 64, compact vocabulary 8,192). `ConceptTokenizer` levels 8/32/64, 1,024 codes of size 32, width 256, 20,000 steps. Generator: `PretrainedConceptTrunk` over Qwen2.5-0.5B base (bidirectional, new input, level and output layers), 3,000 steps, batch 16, against the same network from random weights.
 
 | Technique | Metric | Result | Baseline | Takeaway |
 |---|---|---|---|---|
