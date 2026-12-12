@@ -1377,6 +1377,16 @@ Grammar of 576 sentences ("owl saw big rat"), 16 characters with padding; every 
 | NCM tokenizer (multiscale residual VQ, nested dropout) | Token accuracy on held-out sentences, all levels (first two levels) | 1.000 (0.993); seeds 2, 3: 0.997 (0.993), 0.999 (0.987) | None | The 6 coarse codes already carry almost every sentence, including unseen ones. |
 | NCM generator, 4 calls (3 levels + decoder) | Valid; novel; distinct of 64 | Seed 1: 0.94; 0.23; 56. Seed 2: 0.72; 0.17; 57. Seed 3: 0.73; 0.16; 61. Longer run: 0.94; 0.20; 60 | `MaskedDiffusion`, 4 steps: 0.13; 0.03; 53 / 0.00; 0.00; 52 / 0.11; 0.05; 55 / 0.22; 0.00; 54. `MaskedDiffusion`, 16 steps: 1.00 valid but only 16 / 6 / 10 / 9 distinct. Autoregressive (16 calls): 1.00; 0.14; 56 / 0.98; 0.13; 53 / 1.00; 0.22; 60 / 1.00; 0.11; 59 | At equal calls NCM is far ahead of masked diffusion. It trails autoregressive validity at a quarter of the calls, with as many distinct samples and as many or more held-out ones. Masked diffusion at 16 steps is valid but collapses to a few sentences. |
 
+### NcmFromPretrained (NCM generator started from Qwen2.5 0.5B)
+Sources: runs on an AMD RX 9070 XT (Vulkan, bfloat16) on 2026-12-11/12, branch `claude/project-thread-yfh07t`; one seed each, not part of the test suite.
+
+TinyStoriesV2-GPT4-valid (5.4M Qwen tokens, windows of 64, compact vocabulary 8,192). `ConceptTokenizer` levels 8/32/64, 1,024 codes of size 8 (dim 32), width 256, 20,000 steps. Generator: `PretrainedConceptTrunk` over Qwen2.5-0.5B base (bidirectional, new input, level and output layers), 3,000 steps, batch 16, against the same network from random weights.
+
+| Technique | Metric | Result | Baseline | Takeaway |
+|---|---|---|---|---|
+| Concept tokenizer, levels 8/32/64, 20% of steps on all levels | Held-out token accuracy, all levels (coarse levels only) | 0.925 (0.502) | Levels 4/16/64: 0.899 (0.118) with half the steps on all levels, 0.890 (0.180) with 20% | The coarse levels only carry information when they are wide enough; with 4 and 16 codes per 64 tokens nearly everything went into the finest level. |
+| NCM generator from pretrained Qwen2.5 0.5B, inputs scaled to the embedding size, new layers at lr 1e-3, blocks at 1e-4 | Validation loss per code at step 500 / 1000 / 2000 / 3000 (uniform: 6.93) | 6.83 / 6.37 / 5.91 / 5.75 | Random init, same settings: 6.76 / 6.37 / 5.86 / 5.65. Earlier run without input scaling, one lr of 1e-4: pretrained 6.86 / 6.73 / 6.36, random init 6.27 / 5.98 / 5.70 (stopped at about step 2,400) | Negative: the pretrained weights give no head start and fall behind after step 1,500. Neither model writes coherent text at this budget. |
+
 ### RepaExperiment (W5 6.2: REPA representation alignment)
 Sources: Run-w5.
 
